@@ -42,6 +42,15 @@ copilot skill list
 
 Confirm that `azure-sre` is enabled in the plugin list. In the skill list, check that the five names below appear under the **Plugin** source. If you already have a personal skill with the same name, keep it and check which source Copilot displays.
 
+## Add the routing instructions
+
+The plugin installs the skills but not the routing table. In the benchmark, the routing table raised correct skill selection on open-ended questions from 3/8 to 8/8. Copy [`instructions/azure-sre.instructions.md`](instructions/azure-sre.instructions.md) to `.github/instructions/` in the repository or workspace where you run Copilot:
+
+```bash
+mkdir -p .github/instructions
+curl -fsSL https://raw.githubusercontent.com/pichuang/azure-sre-skills/main/instructions/azure-sre.instructions.md -o .github/instructions/azure-sre.instructions.md
+```
+
 ## Prerequisites
 
 Sign in to the target tenant with Azure CLI. If you're already signed in, confirm the query scope. Pass `--subscription` with each query. Install the corresponding CLI extension when you need to query Resource Graph or Log Analytics.
