@@ -1,0 +1,18 @@
+{
+  "subscriptions": {
+    "sandbox": {"id": "<workload-subscription-id>", "name": "<workload-subscription-name>"},
+    "connectivity": {"id": "<network-subscription-id>", "name": "<network-subscription-name>"},
+    "management": {"id": "<monitoring-subscription-id>", "name": "<monitoring-subscription-name>"}
+  },
+  "firewallResourceId": "/subscriptions/<network-subscription-id>/resourceGroups/<network-resource-group>/providers/Microsoft.Network/azureFirewalls/<firewall-name>",
+  "firewallPolicyResourceId": "/subscriptions/<network-subscription-id>/resourceGroups/<network-resource-group>/providers/Microsoft.Network/firewallPolicies/<firewall-policy-name>",
+  "socWorkspace": {
+    "resourceId": "/subscriptions/<monitoring-subscription-id>/resourceGroups/<monitoring-resource-group>/providers/Microsoft.OperationalInsights/workspaces/<workspace-name>",
+    "customerId": "<workspace-customer-id>"
+  },
+  "hosts": {
+    "<source-ip>": {"name": "<vm-name>", "role": "<host-role>"}
+  },
+  "proxy": {"ip": "<proxy-ip>", "port": 8080},
+  "identities": {}
+}

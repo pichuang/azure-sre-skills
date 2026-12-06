@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>azops</AssemblyName>
+    <RootNamespace>AzOps</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**;out/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Azure.Core" Version="1.64.0" />
+    <PackageReference Include="Azure.Monitor.Query" Version="1.7.1" />
+    <PackageReference Include="Azure.ResourceManager.Compute" Version="1.19.0" />
+    <PackageReference Include="Azure.ResourceManager.OperationalInsights" Version="1.4.0" />
+    <InternalsVisibleTo Include="AzOps.Tests" />
+    <EmbeddedResource Include="NetPathProbe.ps1" LogicalName="AzOps.NetPathProbe.ps1" />
+  </ItemGroup>
+</Project>

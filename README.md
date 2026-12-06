@@ -1,0 +1,97 @@
+# Azure SRE Skills
+
+Azure SRE Skills gives Azure operators five read-only skills for routine checks and incident triage in GitHub Copilot. Use them to route questions to the right diagnostic workflow and gather evidence. In a GitHub Copilot benchmark of eight Azure operations questions, adding skills, routing, and prewritten scenario commands raised `gpt-6.2-sol` accuracy from 0.59 to 0.66 and improved correct skill selection from 3/8 to 8/8.
+
+## Install the plugin
+
+In the GitHub Copilot interactive interface, run:
+
+```text
+/plugin marketplace add pichuang/azure-sre-skills
+/plugin install azure-sre@azure-sre-skills
+```
+
+From a shell, run:
+
+```bash
+copilot plugin marketplace add pichuang/azure-sre-skills
+copilot plugin install azure-sre@azure-sre-skills
+```
+
+In Claude Code, run:
+
+```text
+/plugin marketplace add pichuang/azure-sre-skills
+/plugin install azure-sre@azure-sre-skills
+```
+
+For local development, replace `<local-path>` with the absolute path to the repository:
+
+```bash
+copilot plugin install '<local-path>'
+```
+
+Copilot CLI has deprecated direct installs. To try the plugin for one session, use `copilot --plugin-dir '<local-path>'`.
+
+## Verify the installation
+
+```bash
+copilot plugin list
+copilot skill list
+```
+
+Confirm that `azure-sre` is enabled in the plugin list. In the skill list, check that the five names below appear under the **Plugin** source. If you already have a personal skill with the same name, keep it and check which source Copilot displays.
+
+## Prerequisites
+
+Sign in to the target tenant with Azure CLI. If you're already signed in, confirm the query scope. Pass `--subscription` with each query. Install the corresponding CLI extension when you need to query Resource Graph or Log Analytics.
+
+```bash
+az login --tenant '<tenant-id>'
+az account show --subscription '<subscription-id>'
+az extension add --name resource-graph
+az extension add --name log-analytics
+```
+
+Grant the read-only roles needed for each query. Manage Azure RBAC, Entra directory roles, and Microsoft Graph permissions separately. These diagnostics don't require `Owner`.
+
+| Skill | Recommended roles and scopes |
+| --- | --- |
+| `azops` | Use `Reader` on the target Azure resources. To query firewall or other logs, add `Log Analytics Reader` on the workspace. |
+| `azure-daily-ops` | Use `Reader` on the target subscription or resource group and `Log Analytics Reader` for logs. For costs, backups, or Key Vault metadata, use `Cost Management Reader`, `Backup Reader`, or `Key Vault Reader` at the appropriate scope. |
+| `azure-net-debug` | Use `Reader` on the target network resources and `Log Analytics Reader` on the workspace. Effective routes, effective NSGs, and Network Watcher may require additional permissions for specific diagnostic actions. |
+| `azure-resource-investigate` | Use `Reader` on the target resources and their dependencies. Use `Monitoring Reader` for the subscription Activity Log or `Log Analytics Reader` for workspace logs, according to scope. |
+| `entra-signin-debug` | Use `Log Analytics Reader` on the workspace for exported sign-in logs and Entra `Reports Reader` for tenant sign-in reports. For Conditional Access details, follow your organization's rules for using Entra `Security Reader` or work with someone who already has access. Microsoft Graph requires separate approved API permissions. |
+
+### Build azops (optional)
+
+`azops` is a .NET 10 console application included in this repository. Installing the plugin doesn't build it. With the .NET 10 SDK installed, run these commands from the repository root:
+
+```bash
+dotnet build tools/azops/AzOps.csproj
+dotnet run --project tools/azops -- whoami --subscription '<subscription-id>'
+```
+
+To run `azops` directly on a supported macOS or Linux host, run `bash tools/azops/build.sh` and add the resulting `tools/azops/out` directory to `PATH`. See the [azops tool reference](tools/azops/README.md). If you haven't installed the tool, use the [Azure CLI steps](skills/azops/SKILL.md#use-azure-cli-without-azops).
+
+## Skills
+
+| Skill | What it does | When to use it |
+| --- | --- | --- |
+| [`azops`](skills/azops/SKILL.md) | Queries identity, resources, logs, VM status, firewall denials, and resource changes | `fw-deny`, `changes`, KQL, Resource Graph |
+| [`azure-daily-ops`](skills/azure-daily-ops/SKILL.md) | Checks resource health, alerts, costs, expiration dates, and backups | Daily health checks, Heartbeat, cost spikes, failed backups |
+| [`azure-net-debug`](skills/azure-net-debug/SKILL.md) | Traces connectivity through DNS, routes, NSGs, firewalls, and proxies | DNS, TLS, `HTTP 470`, private endpoints, VPN |
+| [`azure-resource-investigate`](skills/azure-resource-investigate/SKILL.md) | Correlates resource status, change records, and service logs | Who changed a resource, deployment failures, Activity Log, `403` or `5xx` |
+| [`entra-signin-debug`](skills/entra-signin-debug/SKILL.md) | Investigates Entra sign-in issues using a correlation ID | AADSTS, MFA, Conditional Access, PRT, GSA |
+
+## Configure your environment
+
+1. Copy [`profiles/example.md`](profiles/example.md) to a private directory outside the repository. Enter the tenant, subscription, resource group, and Log Analytics workspace you need to query.
+2. When you start a diagnosis, provide only the values you need or ask the assistant to read the private profile. Keep passwords, tokens, and private keys out of the repository, profile templates, and conversations.
+3. To use `azops fw-deny` or `azops changes`, copy [`profiles/azops.example.json`](profiles/azops.example.json). Fill it in and save it at `~/.config/azops/profile.json`, or point to the private file with `AZOPS_PROFILE` or `--profile`. Use the Markdown template as a reference. `azops` reads the JSON profile.
+
+## Known limitations
+
+- The plugin's diagnostic workflows are read-only and don't run VM Run Command. The bundled `azops` CLI also has commands that authorized operators can run separately, outside the plugin's read-only workflows.
+- When you bring your own key (BYOK) through `providers.json`, Copilot CLI can send more than the 128 tools the Azure Responses API accepts. Use `COPILOT_PROVIDER_*` environment variables instead, such as `COPILOT_PROVIDER_TYPE=openai`, `COPILOT_PROVIDER_BASE_URL`, and `COPILOT_PROVIDER_WIRE_API=responses`. Check that `COPILOT_PROVIDERS_CONFIG` doesn't point to another configuration file. If you still exceed the limit, disable tools or MCP servers you don't need for the session.
+- Accuracy in the benchmark was about 0.6 to 0.7. Review the evidence and verify the results before acting.

@@ -1,0 +1,23 @@
+let signinTenant = "<SIGNIN_TENANT_ID>";
+let windowEnd = now();
+let windowStart = windowEnd - 24h;
+let extractCode = (value: string) {
+    let code = extract(@"^(?:AADSTS)?([0-9]+)$", 1, toupper(value));
+    iff(code == "0", "", code)
+};
+union
+    (SigninLogs
+     | project CreatedDateTime, AADTenantId, ResultType, ResultSignature,
+               StatusCode = tostring(Status.errorCode)),
+    (AADNonInteractiveUserSignInLogs
+     | project CreatedDateTime, AADTenantId, ResultType, ResultSignature,
+               StatusCode = tostring(parse_json(Status).errorCode)),
+    (AADServicePrincipalSignInLogs
+     | project CreatedDateTime, AADTenantId, ResultType, ResultSignature, StatusCode = "")
+| where CreatedDateTime between (windowStart .. windowEnd) and AADTenantId =~ signinTenant
+| where ResultType !in~ ("0", "Success")
+| extend ErrorCode = coalesce(extractCode(ResultType), extractCode(StatusCode), extractCode(ResultSignature))
+| where isnotempty(ErrorCode)
+| summarize Records = count() by ErrorCode
+| order by Records desc, ErrorCode asc
+| take 5

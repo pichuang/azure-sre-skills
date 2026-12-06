@@ -1,0 +1,15 @@
+{
+  "name": "azure-sre-skills",
+  "description": "Read-only Azure operations and troubleshooting skills.",
+  "owner": {
+    "name": "Phil Huang"
+  },
+  "plugins": [
+    {
+      "name": "azure-sre",
+      "source": "./",
+      "version": "0.1.0",
+      "description": "Read-only Azure operations and troubleshooting skills."
+    }
+  ]
+}

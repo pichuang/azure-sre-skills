@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "azure-sre",
+  "version": "0.1.0",
+  "description": "Read-only Azure operations and troubleshooting skills.",
+  "repository": "https://github.com/pichuang/azure-sre-skills",
+  "homepage": "https://github.com/pichuang/azure-sre-skills",
+  "author": {
+    "name": "Phil Huang"
+  },
+  "license": "MIT"
+}
