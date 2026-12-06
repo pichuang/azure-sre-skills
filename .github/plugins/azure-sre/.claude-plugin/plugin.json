@@ -1,0 +1,14 @@
+{
+  "name": "azure-sre",
+  "description": "Read-only Azure operations and troubleshooting skills.",
+  "version": "0.2.0",
+  "author": {
+    "name": "Phil Huang",
+    "url": "https://github.com/pichuang"
+  },
+  "homepage": "https://github.com/pichuang/azure-sre-skills/tree/main/.github/plugins/azure-sre",
+  "repository": "https://github.com/pichuang/azure-sre-skills",
+  "license": "MIT",
+  "keywords": ["azure", "sre", "operations", "troubleshooting"],
+  "skills": "./skills/"
+}
