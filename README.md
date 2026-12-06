@@ -1,6 +1,6 @@
 # Azure SRE Skills
 
-Azure SRE Skills gives Azure operators five read-only skills for routine checks and incident triage in GitHub Copilot. Use them to route questions to the right diagnostic workflow and gather evidence. In a GitHub Copilot benchmark of eight Azure operations questions, adding skills, routing, and prewritten scenario commands raised `gpt-6.2-sol` accuracy from 0.59 to 0.66 and improved correct skill selection from 3/8 to 8/8.
+Azure SRE Skills gives Azure operators five read-only skills for routine checks and incident triage in GitHub Copilot, plus an `update-skill` skill that turns lessons from a conversation into skill edits. Use them to route questions to the right diagnostic workflow and gather evidence. In a GitHub Copilot benchmark of eight Azure operations questions, adding skills, routing, and prewritten scenario commands raised `gpt-6.2-sol` accuracy from 0.59 to 0.66 and improved correct skill selection from 3/8 to 8/8.
 
 ## Install the plugin
 
@@ -40,7 +40,7 @@ copilot plugin list
 copilot skill list
 ```
 
-Confirm that `azure-sre` is enabled in the plugin list. In the skill list, check that the five names below appear under the **Plugin** source. If you already have a personal skill with the same name, keep it and check which source Copilot displays.
+Confirm that `azure-sre` is enabled in the plugin list. In the skill list, check that the six names below appear under the **Plugin** source. If you already have a personal skill with the same name, keep it and check which source Copilot displays.
 
 ## Add the routing instructions
 
@@ -92,6 +92,7 @@ To run `azops` directly on a supported macOS or Linux host, run `bash tools/azop
 | [`azure-net-debug`](skills/azure-net-debug/SKILL.md) | Traces connectivity through DNS, routes, NSGs, firewalls, and proxies | DNS, TLS, `HTTP 470`, private endpoints, VPN |
 | [`azure-resource-investigate`](skills/azure-resource-investigate/SKILL.md) | Correlates resource status, change records, and service logs | Who changed a resource, deployment failures, Activity Log, `403` or `5xx` |
 | [`entra-signin-debug`](skills/entra-signin-debug/SKILL.md) | Investigates Entra sign-in issues using a correlation ID | AADSTS, MFA, Conditional Access, PRT, GSA |
+| [`update-skill`](skills/update-skill/SKILL.md) | Turns one lesson from the current conversation into a minimal edit to a skill or the routing table, plus a regression case | A skill picked the wrong workflow, ran the wrong query, or repeated the same queries |
 
 ## Configure your environment
 
@@ -99,8 +100,18 @@ To run `azops` directly on a supported macOS or Linux host, run `bash tools/azop
 2. When you start a diagnosis, provide only the values you need or ask the assistant to read the private profile. Keep passwords, tokens, and private keys out of the repository, profile templates, and conversations.
 3. To use `azops fw-deny` or `azops changes`, copy [`profiles/azops.example.json`](profiles/azops.example.json). Fill it in and save it at `~/.config/azops/profile.json`, or point to the private file with `AZOPS_PROFILE` or `--profile`. Use the Markdown template as a reference. `azops` reads the JSON profile.
 
+## Keep the skills up to date
+
+The installed plugin is overwritten when you run `copilot plugin update`, so edit a fork instead:
+
+1. Fork this repository and clone it. Set `AZURE_SRE_SKILLS_DIR` to the clone's path.
+2. When an answer goes wrong, ask Copilot to run `update-skill` in the same conversation. It summarizes the lesson, edits one file in the clone, adds a line to `evals/regressions.tsv`, and shows the diff before it commits.
+3. Test the change with `copilot --plugin-dir "$AZURE_SRE_SKILLS_DIR"`, then push to your fork. Install from the fork with `copilot plugin marketplace add <owner>/azure-sre-skills`, and pick up later changes with `copilot plugin update`.
+
+Keep tenant, subscription, and resource values in your private profile, not in skills.
+
 ## Known limitations
 
-- The plugin's diagnostic workflows are read-only and don't run VM Run Command. The bundled `azops` CLI also has commands that authorized operators can run separately, outside the plugin's read-only workflows.
+- The plugin's diagnostic workflows are read-only. `update-skill` edits only local files in your clone. The diagnostic workflows don't run VM Run Command. The bundled `azops` CLI also has commands that authorized operators can run separately, outside the plugin's read-only workflows.
 - When you bring your own key (BYOK) through `providers.json`, Copilot CLI can send more than the 128 tools the Azure Responses API accepts. Use `COPILOT_PROVIDER_*` environment variables instead, such as `COPILOT_PROVIDER_TYPE=openai`, `COPILOT_PROVIDER_BASE_URL`, and `COPILOT_PROVIDER_WIRE_API=responses`. Check that `COPILOT_PROVIDERS_CONFIG` doesn't point to another configuration file. If you still exceed the limit, disable tools or MCP servers you don't need for the session.
 - Accuracy in the benchmark was about 0.6 to 0.7. Review the evidence and verify the results before acting.
