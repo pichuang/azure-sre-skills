@@ -1,0 +1,3 @@
+# Keep LF in every checkout. azops embeds shell scripts as raw string literals,
+# and a CRLF checkout (core.autocrlf=true on Windows) sends \r to Linux VMs.
+* text=auto eol=lf
