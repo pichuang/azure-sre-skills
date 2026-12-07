@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added `.gitattributes` so Windows checkouts keep LF line endings. A CRLF checkout made two azops tests fail and would send `\r` in Run Command shell scripts to Linux VMs.
+- Documented that Copilot CLI loads a local marketplace in place, so the extracted directory must stay where it is.
+
 ## 0.2.0
 
 - Moved the plugin into `.github/plugins/azure-sre` and added marketplace manifests for GitHub Copilot and Claude Code.

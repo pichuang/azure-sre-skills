@@ -126,6 +126,8 @@ For each wheel, run `az extension add --source '<path-to-whl>'`. If you packaged
 
 Replace `<extracted-path>` with the absolute path to the directory you extracted into.
 
+Extract into a directory you'll keep, not removable media or a temporary folder. Copilot CLI loads a local marketplace in place and doesn't copy it. If you move or delete the directory, the plugin disappears from `copilot plugin list` without an error.
+
 **GitHub Copilot CLI**
 
 ```bash
