@@ -1,6 +1,7 @@
 bin/
 obj/
 out/
+/dist/
 .DS_Store
 .env
 .env.*
@@ -16,6 +17,6 @@ profile.json
 profile.md
 profile.*.json
 profile.*.md
-profiles/*
-!/profiles/example.md
-!/profiles/azops.example.json
+/.github/plugins/azure-sre/profiles/*
+!/.github/plugins/azure-sre/profiles/example.md
+!/.github/plugins/azure-sre/profiles/azops.example.json

@@ -7,11 +7,11 @@
 Use the .NET 10 SDK to build from the repository root:
 
 ```bash
-dotnet build tools/azops/AzOps.csproj
-dotnet run --project tools/azops -- --help
+dotnet build .github/plugins/azure-sre/tools/azops/AzOps.csproj
+dotnet run --project .github/plugins/azure-sre/tools/azops -- --help
 ```
 
-On macOS or Linux, `bash tools/azops/build.sh` runs the tests and puts the self-contained executable for your platform in `tools/azops/out/azops`. If .NET 10 isn't on your `PATH`, set `DOTNET` to the path of the .NET 10 `dotnet` executable.
+On macOS or Linux, run `bash .github/plugins/azure-sre/tools/azops/build.sh` to test and publish the self-contained executable for your platform. Find the executable at `.github/plugins/azure-sre/tools/azops/out/azops`. If .NET 10 isn't on your `PATH`, set `DOTNET` to the path of the .NET 10 `dotnet` executable.
 
 ## Sign in
 

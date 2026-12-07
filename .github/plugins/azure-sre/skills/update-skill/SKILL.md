@@ -23,7 +23,7 @@ If the conversation doesn't show what's right, ask the user. Don't guess a fix.
 
 | What went wrong | Where to change it |
 | --- | --- |
-| No skill loaded, or the wrong skill loaded | The routing table: `instructions/azure-sre.instructions.md` in the skills repository, and the copy in the user's `.github/instructions/` |
+| No skill loaded, or the wrong skill loaded | The routing table: `.github/plugins/azure-sre/instructions/azure-sre.instructions.md` in the skills repository, and the copy in the user's `.github/instructions/` |
 | The right skill loaded, but a step was missing, out of order, or wrong | That skill's `SKILL.md` |
 | The model repeated the same queries to answer a common question | The skill's `SKILL.md`: add one prewritten command or query for that question |
 | The answer stated something that command output didn't support | The skill's answer rules |
@@ -37,7 +37,7 @@ Edit a git checkout that the user owns, such as a fork. Don't edit the installed
 
 1. Use the path the user gives, or the `AZURE_SRE_SKILLS_DIR` environment variable.
 2. Otherwise, ask for the path.
-3. Confirm the path is a git checkout and contains `skills/` and `instructions/`. If it's inside a plugin cache or install directory, stop and ask for the checkout path.
+3. Confirm the path is a git checkout and contains `.github/plugins/azure-sre/skills/` and `.github/plugins/azure-sre/instructions/`. If it's inside a plugin cache or install directory, stop and ask for the checkout path.
 4. If the checkout is on the default branch, create a branch named `skill-update/<yyyymmdd>-<short-topic>`.
 
 ## 4. Make the smallest edit
@@ -50,7 +50,7 @@ Edit a git checkout that the user owns, such as a fork. Don't edit the installed
 
 ## 5. Add a regression case
 
-Append one line to `evals/regressions.tsv` in the checkout. Create the file with this header if it doesn't exist:
+Append one line to `tests/regressions.tsv` in the checkout. Create the file with this header if it doesn't exist:
 
 ```text
 # date	skill	question	expected behavior
@@ -65,7 +65,7 @@ Write the question in general terms, without environment values. Describe the ex
 3. Tell the user how to test the change before they rely on it:
 
    ```bash
-   copilot --plugin-dir '<checkout-path>'
+   copilot --plugin-dir '<checkout-path>/.github/plugins/azure-sre'
    ```
 
    Ask the same question again and compare the result with the regression case. If the change helps, push it and run `copilot plugin update` where the plugin is installed from that repository.

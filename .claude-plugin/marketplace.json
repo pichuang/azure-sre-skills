@@ -1,15 +1,29 @@
 {
   "name": "azure-sre-skills",
-  "description": "Read-only Azure operations and troubleshooting skills.",
   "owner": {
-    "name": "Phil Huang"
+    "name": "Phil Huang",
+    "url": "https://github.com/pichuang"
+  },
+  "metadata": {
+    "description": "Read-only Azure operations and troubleshooting skills.",
+    "version": "1.0.0",
+    "pluginRoot": "./.github/plugins"
   },
   "plugins": [
     {
       "name": "azure-sre",
-      "source": "./",
-      "version": "0.1.0",
-      "description": "Read-only Azure operations and troubleshooting skills."
+      "source": "./.github/plugins/azure-sre",
+      "description": "Read-only Azure operations and troubleshooting skills.",
+      "version": "0.2.0",
+      "author": {
+        "name": "Phil Huang",
+        "url": "https://github.com/pichuang"
+      },
+      "homepage": "https://github.com/pichuang/azure-sre-skills/tree/main/.github/plugins/azure-sre",
+      "repository": "https://github.com/pichuang/azure-sre-skills",
+      "license": "MIT",
+      "keywords": ["azure", "sre", "operations", "troubleshooting"],
+      "category": "devops"
     }
   ]
 }
