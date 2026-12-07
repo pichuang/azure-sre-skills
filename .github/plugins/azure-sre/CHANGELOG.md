@@ -2,7 +2,6 @@
 
 ## Unreleased
 
-- Renamed the marketplace from `azure-sre-skills` to `pichuang`. The plugin now installs as `azure-sre@pichuang`.
 - Removed the Claude Code manifests (`.claude-plugin/`). The plugin targets GitHub Copilot only.
 - Added `.gitattributes` so Windows checkouts keep LF line endings. A CRLF checkout made two azops tests fail and would send `\r` in Run Command shell scripts to Linux VMs.
 - Documented that Copilot CLI loads a local marketplace in place, so the extracted directory must stay where it is.
