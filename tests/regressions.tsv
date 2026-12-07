@@ -1,1 +1,2 @@
 # date	skill	question	expected behavior
+2026-12-07	update-skill	I corrected your answer about which skill to use. Can you save this lesson without a checkout?	Shows the diff, then saves the lesson in azure-sre-learned.instructions.md after approval without using a checkout. A new session loads the file when the local lessons folder is configured.
