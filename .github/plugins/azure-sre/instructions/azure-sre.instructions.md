@@ -5,6 +5,8 @@ applyTo: '**'
 
 Before you answer an Azure operations question, find its type in the table and load the listed skill. A question can load more than one skill. If azops isn't installed, follow the Azure CLI steps in the skill.
 
+If you've loaded `azure-sre-learned.instructions.md`, follow its entries when they conflict with this table. If the user corrects an answer or you run the same queries several times, suggest `update-skill` to save the lesson. Don't run it without the user's consent.
+
 | Question type | Skill and first command |
 | --- | --- |
 | A machine can't reach an FQDN or IP, TLS fails, or a firewall or proxy blocks traffic | `azure-net-debug`. For a Windows VM to an FQDN, start with `azops net-path <vm> <fqdn>`. For firewall denials, start with `azops fw-deny --since <window>`. |

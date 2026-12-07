@@ -140,7 +140,17 @@ Confirm that `azure-sre` is enabled in the plugin list. In the skill list, check
 
 ## Add the routing instructions
 
-The plugin installs the skills but not the routing table. In the benchmark, the routing table raised correct skill selection on open-ended questions from 3/8 to 8/8. Copy [`azure-sre.instructions.md`](.github/plugins/azure-sre/instructions/azure-sre.instructions.md) to `.github/instructions/` in the repository or workspace where you run Copilot:
+The plugin installs the skills but doesn't load the routing table. In the benchmark, the routing table raised correct skill selection on open-ended questions from 3/8 to 8/8.
+
+For Copilot CLI, add both the routing and local lessons folders to `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`. Separate the folders with a comma, not a colon. If you use Zsh, run:
+
+```bash
+echo 'export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="${COPILOT_HOME:-$HOME/.copilot}/installed-plugins/pichuang/azure-sre/instructions,${COPILOT_HOME:-$HOME/.copilot}/azure-sre/learned"' >> ~/.zshrc
+```
+
+Open a new terminal and run `copilot instruction list`. Look for `azure-sre.instructions.md [external]`. After you save a lesson, also look for `azure-sre-learned.instructions.md`.
+
+If your Copilot app doesn't read that variable, copy [`azure-sre.instructions.md`](.github/plugins/azure-sre/instructions/azure-sre.instructions.md) to `.github/instructions/` in the repository or workspace where you run Copilot:
 
 ```bash
 mkdir -p .github/instructions
@@ -198,11 +208,13 @@ To run `azops` directly on a supported macOS or Linux host, run `bash .github/pl
 
 ## Keep the skills up to date
 
-The installed plugin is overwritten when you run `copilot plugin update`, so edit a fork instead:
+After you correct an answer, run `update-skill` in the same conversation. Copilot shows you the proposed lesson and saves it locally after you approve. With the local lessons folder configured, Copilot loads the file in new sessions. You don't need a checkout, and `copilot plugin update` won't overwrite the file.
 
-1. Fork this repository and clone it. Set `AZURE_SRE_SKILLS_DIR` to the clone's path.
-2. When an answer goes wrong, ask Copilot to run `update-skill` in the same conversation. It summarizes the lesson, edits one file in the clone, adds a line to `tests/regressions.tsv`, and shows the diff before it commits.
-3. Test the change with `copilot --plugin-dir "$AZURE_SRE_SKILLS_DIR/.github/plugins/azure-sre"`, then push to your fork. Install from the fork with `copilot plugin marketplace add <owner>/azure-sre-skills`, and pick up later changes with `copilot plugin update`.
+To promote a lesson upstream, use a checkout you own, such as a fork:
+
+1. Fork this repository and clone it, or use an existing checkout. Set `AZURE_SRE_SKILLS_DIR` to the checkout path.
+2. Ask Copilot to "promote this lesson." It edits one skill or the routing table, adds a line to `tests/regressions.tsv`, and shows you the diff. Approve the changes before Copilot commits.
+3. Test the change with `copilot --plugin-dir "$AZURE_SRE_SKILLS_DIR/.github/plugins/azure-sre"`. To use the change from your fork, push it and add the fork with `copilot plugin marketplace add <owner>/azure-sre-skills`. Pick up later changes with `copilot plugin update`.
 
 Keep tenant, subscription, and resource values in your private profile, not in skills.
 
