@@ -10,7 +10,7 @@ flowchart LR
     operator["Operator"]
 
     subgraph host["Agent host"]
-        agent["GitHub Copilot CLI or app<br/>Claude Code"]
+        agent["GitHub Copilot CLI or app"]
         routing["Routing instructions<br/>.github/instructions/azure-sre.instructions.md"]
     end
 
@@ -55,13 +55,6 @@ copilot plugin marketplace add pichuang/azure-sre-skills
 copilot plugin install azure-sre@pichuang
 ```
 
-In Claude Code, run:
-
-```text
-/plugin marketplace add pichuang/azure-sre-skills
-/plugin install azure-sre@pichuang
-```
-
 The marketplace is named `pichuang`, so the plugin installs as `azure-sre@pichuang`. If you installed it before the marketplace was renamed from `azure-sre-skills`, remove the old marketplace and install again:
 
 ```bash
@@ -85,7 +78,7 @@ flowchart
     connected["Connected machine<br/>Run git clone and git archive, or package-offline.sh<br/>Build azops if needed<br/>Record the SHA-256 checksum"]
     transfer["Transfer the archive and checksum"]
     restricted["Restricted machine<br/>Verify SHA-256 and extract<br/>Add a marketplace, copy skills, or use --plugin-dir"]
-    host["Copilot CLI or Claude Code"]
+    host["Copilot CLI or app"]
 
     connected --> transfer --> restricted --> host
 ```
@@ -144,16 +137,9 @@ copilot plugin marketplace add '<extracted-path>'
 copilot plugin install azure-sre@pichuang
 ```
 
-**Claude Code**
-
-```text
-/plugin marketplace add <extracted-path>
-/plugin install azure-sre@pichuang
-```
-
 **Without a marketplace**
 
-Copy the directories under `.github/plugins/azure-sre/skills/` from the extracted archive to `~/.copilot/skills/` for Copilot CLI or `~/.claude/skills/` for Claude Code. Copy `.github/plugins/azure-sre/instructions/azure-sre.instructions.md` to `.github/instructions/` in your target repository.
+Copy the directories under `.github/plugins/azure-sre/skills/` from the extracted archive to `~/.copilot/skills/` for Copilot CLI. Copy `.github/plugins/azure-sre/instructions/azure-sre.instructions.md` to `.github/instructions/` in your target repository.
 
 To load the plugin for one Copilot CLI session, run `copilot --plugin-dir '<extracted-path>/.github/plugins/azure-sre'`.
 
@@ -244,15 +230,11 @@ Keep tenant, subscription, and resource values in your private profile, not in s
 
 ```text
 .
-|-- .claude-plugin/
-|   `-- marketplace.json
 |-- .github/
 |   |-- plugin/
 |   |   `-- marketplace.json
 |   |-- plugins/
 |   |   `-- azure-sre/
-|   |       |-- .claude-plugin/
-|   |       |   `-- plugin.json
 |   |       |-- CHANGELOG.md
 |   |       |-- LICENSE
 |   |       |-- README.md

@@ -4,11 +4,9 @@
 
 ```text
 .
-|-- .claude-plugin/marketplace.json
 |-- .github/
 |   |-- plugin/marketplace.json
 |   |-- plugins/azure-sre/
-|   |   |-- .claude-plugin/plugin.json
 |   |   |-- plugin.json
 |   |   |-- README.md
 |   |   |-- CHANGELOG.md
