@@ -55,15 +55,6 @@ copilot plugin marketplace add pichuang/azure-sre-skills
 copilot plugin install azure-sre@pichuang
 ```
 
-The marketplace is named `pichuang`, so the plugin installs as `azure-sre@pichuang`. If you installed it before the marketplace was renamed from `azure-sre-skills`, remove the old marketplace and install again:
-
-```bash
-copilot plugin uninstall azure-sre@azure-sre-skills
-copilot plugin marketplace remove azure-sre-skills
-copilot plugin marketplace add pichuang/azure-sre-skills
-copilot plugin install azure-sre@pichuang
-```
-
 For local development, replace `<checkout-path>` with the absolute path to your checkout. Load the plugin for one session:
 
 ```bash
@@ -71,17 +62,6 @@ copilot --plugin-dir '<checkout-path>/.github/plugins/azure-sre'
 ```
 
 ## Install in an offline or restricted environment
-
-```mermaid
-flowchart
-    accTitle: Offline installation workflow
-    connected["Connected machine<br/>Run git clone and git archive, or package-offline.sh<br/>Build azops if needed<br/>Record the SHA-256 checksum"]
-    transfer["Transfer the archive and checksum"]
-    restricted["Restricted machine<br/>Verify SHA-256 and extract<br/>Add a marketplace, copy skills, or use --plugin-dir"]
-    host["Copilot CLI or app"]
-
-    connected --> transfer --> restricted --> host
-```
 
 ### Prepare the files
 
