@@ -72,17 +72,6 @@ copilot --plugin-dir '<checkout-path>/.github/plugins/azure-sre'
 
 ## Install in an offline or restricted environment
 
-```mermaid
-flowchart
-    accTitle: Offline installation workflow
-    connected["Connected machine<br/>Run git clone and git archive, or package-offline.sh<br/>Build azops if needed<br/>Record the SHA-256 checksum"]
-    transfer["Transfer the archive and checksum"]
-    restricted["Restricted machine<br/>Verify SHA-256 and extract<br/>Add a marketplace, copy skills, or use --plugin-dir"]
-    host["Copilot CLI or app"]
-
-    connected --> transfer --> restricted --> host
-```
-
 ### Prepare the files
 
 On a machine with internet access, download the archive and checksum if the release has them:
