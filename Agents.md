@@ -32,3 +32,11 @@
 Keep skill workflows read-only against Azure. `update-skill` can edit a local checkout. Use placeholders such as `<tenant-id>` and `<subscription-id>` in docs and examples. Keep real IDs, IP addresses, and internal names out of the repository.
 
 Write commit messages in English.
+
+## Release a version
+
+Version numbers follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). While the version is `0.y.z`, bump MINOR for new skills or changes that break how people install or call the plugin, and PATCH for fixes and documentation.
+
+1. Set the same version in `.github/plugins/azure-sre/plugin.json` and in the `azure-sre` entry of `.github/plugin/marketplace.json`.
+2. Rename the `Unreleased` heading in `.github/plugins/azure-sre/CHANGELOG.md` to the version.
+3. After the change is on `main`, tag it `v<version>`, run `bash scripts/package-offline.sh`, and attach both files in `dist/` to a GitHub release. Use the changelog entry as the release notes.
