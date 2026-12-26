@@ -15,10 +15,19 @@ internal sealed partial class AzureOperations
     private readonly ArmClient arm;
     private readonly HttpPipeline management;
     private readonly TokenCredential credential;
+    private readonly HttpPipelineTransport? transport;
+    private readonly int maxRetries;
+    private readonly Func<DateTimeOffset> now;
+    private readonly ActivityLogGate activityLogGate;
 
-    public AzureOperations(TokenCredential credential)
+    public AzureOperations(TokenCredential credential, AppHost? host = null)
     {
+        host ??= new AppHost();
         this.credential = credential;
+        transport = host.Transport;
+        maxRetries = host.MaxRetries;
+        now = host.Now;
+        activityLogGate = new(host.Elapsed, host.Delay);
         var options = new ArmClientOptions();
         Configure(options);
         options.RetryPolicy = new ArmRetryPolicy(options.Retry.MaxRetries);
@@ -32,15 +41,74 @@ internal sealed partial class AzureOperations
     {
         var options = new RestClientOptions();
         Configure(options);
+        // The gate is the last step before the transport, so it runs once per attempt, retries included,
+        // and after the token is there: the time it counts is the time the request is sent.
+        options.AddPolicy(activityLogGate, HttpPipelinePosition.BeforeTransport);
         return HttpPipelineBuilder.Build(options, new BearerTokenAuthenticationPolicy(credential, endpoint + "/.default"));
     }
 
-    private static void Configure(ClientOptions options)
+    private void Configure(ClientOptions options)
     {
+        if (transport is not null)
+            options.Transport = transport;
         options.Diagnostics.IsLoggingContentEnabled = false;
         options.Retry.Mode = RetryMode.Exponential;
-        options.Retry.MaxRetries = 3;
+        options.Retry.MaxRetries = maxRetries;
         options.Retry.NetworkTimeout = TimeSpan.FromSeconds(45);
+    }
+
+    // The Activity Log API allows 50 queries per 30 seconds. Every attempt counts: each day, each page and each retry.
+    // Before the 51st, wait until the oldest of the 50 is 30 seconds old, so no 30-second span holds more than 50.
+    internal sealed class ActivityLogGate(Func<TimeSpan> elapsed, Func<TimeSpan, CancellationToken, Task> delay) : HttpPipelinePolicy
+    {
+        private const int Limit = 50;
+        private static readonly TimeSpan Span = TimeSpan.FromSeconds(30);
+        private readonly SemaphoreSlim turn = new(1, 1);
+        private readonly Queue<TimeSpan> sent = new();
+
+        public override ValueTask ProcessAsync(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline) =>
+            message.Request.Uri.Path.Contains("/providers/Microsoft.Insights/eventtypes/management/values", StringComparison.OrdinalIgnoreCase)
+                ? SendInTurnAsync(message, pipeline) : ProcessNextAsync(message, pipeline);
+
+        public override void Process(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline) =>
+            ProcessAsync(message, pipeline).AsTask().GetAwaiter().GetResult();
+
+        // Waiting for a free slot, starting the send and counting it happen under one lock. The send is counted after it was
+        // started, at a new reading of the time: a count that is late only makes the next wait longer, while an early one
+        // lets 51 requests into 30 seconds when time passes between the reading and the send. A send that fails at once is
+        // counted too, because the request may have left. The reply is awaited outside the lock, so requests run side by side.
+        private async ValueTask SendInTurnAsync(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
+        {
+            var ct = message.CancellationToken;
+            ValueTask sending;
+            await turn.WaitAsync(ct);
+            try
+            {
+                while (true)
+                {
+                    // One reading per pass, so the wait below is never zero or negative.
+                    var at = elapsed();
+                    while (sent.Count > 0 && at - sent.Peek() >= Span)
+                        sent.Dequeue();
+                    if (sent.Count < Limit)
+                        break;
+                    await delay(sent.Peek() + Span - at, ct);
+                }
+                try
+                {
+                    sending = ProcessNextAsync(message, pipeline);
+                }
+                finally
+                {
+                    sent.Enqueue(elapsed());
+                }
+            }
+            finally
+            {
+                turn.Release();
+            }
+            await sending;
+        }
     }
 
     private sealed class ArmRetryPolicy(int maxRetries) : RetryPolicy(maxRetries)

@@ -7,7 +7,12 @@ namespace AzOps;
 internal sealed record Subscription(string Id, string Name, string? TenantId);
 internal sealed record WhoAmIResult(Identity Identity, IReadOnlyList<Subscription> Subscriptions);
 internal sealed record QueryTable(string Name, string[] Columns, IReadOnlyList<Dictionary<string, object?>> Rows);
-internal sealed record GraphResult(IReadOnlyList<Dictionary<string, JsonElement>> Rows, bool Truncated, string? Warning);
+internal sealed record GraphResult(IReadOnlyList<Dictionary<string, JsonElement>> Rows, bool Truncated, string? Warning)
+{
+    // The subscription IDs that were queried, or the text "all readable subscriptions".
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public object? Scope { get; init; }
+}
 internal sealed record LogsResult(IReadOnlyList<QueryTable> Tables, bool Partial, string? Error);
 internal sealed record Vm(string Id, string Name, string Os, string Power, string Agent, string[] PrivateIps);
 internal sealed record VmStatusResult(string Target, Vm? Vm, string? Error);
@@ -97,6 +102,12 @@ internal static class Output
         IFormattable formatted => formatted.ToString(null, CultureInfo.InvariantCulture),
         _ => value.ToString() ?? ""
     });
+
+    // Quotes a value in a printed command so the command can be pasted into a shell as it is.
+    internal static string ShellArg(string value) =>
+        !value.Contains('\'') ? $"'{value}'" :
+        value.IndexOfAny(['"', '$', '`', '\\', '!']) < 0 ? $"\"{value}\"" :
+        "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     internal static string SafeText(string value, bool multiline = false) =>
         string.Concat(value.Replace("\r\n", "\n", StringComparison.Ordinal).Select(c => c switch

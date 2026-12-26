@@ -9,7 +9,7 @@ Confirm the tenant, subscription, resource, and event time. Keep environment val
 
 ## Use azops
 
-By default, `azops` uses your Azure CLI sign-in. Use `--subscription` to select the sign-in context and `--sub` or `--subs` to select the query scope. `fw-deny` and `changes` require an [azops JSON profile](../../profiles/azops.example.json).
+By default, `azops` uses your Azure CLI sign-in. Use `--subscription` to select the sign-in context and `--sub` or `--subs` to select the query scope. `arg` without `--subs` queries only the sign-in subscription; pass `--subs all` to query every subscription you can read. `fw-deny` requires an [azops JSON profile](../../profiles/azops.example.json). `changes` runs without one.
 
 | Query | Command |
 | --- | --- |
@@ -20,7 +20,7 @@ By default, `azops` uses your Azure CLI sign-in. Use `--subscription` to select 
 | Firewall denials | `azops fw-deny --subscription '<subscription-id>' --since 2h --top 5 --json` |
 | Resource changes | `azops changes '<resource-id>' --subscription '<subscription-id>' --days 7 --json` |
 
-Review `result` first, then check `issues` and `evidence`. Report zero records, insufficient permissions, and query failures separately. For network issues, review any `net-path` results the user supplies. If none are available, use [azure-net-debug](../azure-net-debug/SKILL.md) to check existing settings and logs. Don't run `runcmd`, `net-path`, or `az vm run-command` as part of this skill.
+Review `result` first, then check `issues` and `evidence`. Report zero records, insufficient permissions, and query failures separately. For `arg`, report the `scope` it queried. For `changes`, report `result.status`: `NotFound`, `PermissionDenied`, and `Unknown` don't mean that nothing changed. For `fw-deny`, narrow with `--fqdn <name>`, or `--dst <ip>` and `--port <n>`. When no record matches, report the rules that were read and `notChecked`, and don't say the traffic was allowed. For network issues, review any `net-path` results the user supplies. If none are available, use [azure-net-debug](../azure-net-debug/SKILL.md) to check existing settings and logs. Don't run `runcmd`, `net-path`, or `az vm run-command` as part of this skill.
 
 ## Use Azure CLI without azops
 

@@ -17,6 +17,8 @@ On macOS or Linux, run `bash .github/plugins/azure-sre/tools/azops/build.sh` to 
 
 By default, `azops` uses your Azure CLI sign-in. Use `--subscription` to select the sign-in context. Use `--sub` or `--subs` to scope the query. You can omit `--subscription` when `--sub`, `--subs`, or the resource ID identifies a single subscription. The tool doesn't run `az account set`.
 
+`arg` without `--subs` queries only the sign-in subscription. Earlier versions queried every subscription you can read. Pass `--subs all` to get that scope back. `arg` prints the scope it queried on stderr, and in the `scope` field with `--json`. With `--auth sp` there's no sign-in subscription, so `arg` without `--subs` still queries every readable subscription.
+
 ```bash
 azops whoami --subscription '<subscription-id>'
 azops vm-status '<vm-name>' --rg '<resource-group>' --sub '<subscription-id>'
@@ -29,7 +31,7 @@ Use `--auth sp` if you have a generic password item in macOS Keychain for a cert
 
 Copy the [JSON template](../../profiles/azops.example.json) outside the repository. Map `sandbox`, `connectivity`, and `management` to the workload, network, and monitoring subscriptions. You can use the same subscription for more than one purpose. Enter the firewall, policy, and workspace ARM IDs, the workspace `customerId`, at least one `hosts` entry, and the proxy address. Use IP addresses for the `hosts` keys and `proxy.ip`. You can leave `identities` as `{}` and omit `firewallDnsProxy`. Replace the placeholders before running the tool so it can validate the profile.
 
-`fw-deny`, `changes`, and `net-path` select your profile from `--profile`, then `AZOPS_PROFILE`, then `~/.config/azops/profile.json`. Use `fw-deny` and `changes` for read-only queries:
+`fw-deny`, `changes`, and `net-path` select your profile from `--profile`, then `AZOPS_PROFILE`, then `~/.config/azops/profile.json`. `fw-deny` and `net-path` need a profile. `changes` runs without one: it then looks up a resource name in every subscription you can read and shows callers as Azure reports them. A profile file that exists but can't be read is an error, for `changes` too. Use `fw-deny` and `changes` for read-only queries:
 
 ```bash
 azops fw-deny --subscription '<subscription-id>' --since 2h --top 5 --json
@@ -37,6 +39,27 @@ azops changes '<resource-id>' --subscription '<subscription-id>' --days 7 --json
 ```
 
 Review `result`, `issues`, and `evidence` in the JSON output. Report query failures, incomplete results, and zero matches separately.
+
+`fw-deny` filters by `--src <ip>` (or `--source`), `--fqdn <name>`, `--dst <ip>`, and `--port <n>`. `--fqdn` reads only application rules and `--dst` reads only network rules, so you can't combine them. `--port` filters whichever rules are read. The output names the rules that were read, and says `not read` for rules whose query failed; JSON gives `selected` and `read` for each. `--src` and `--dst` take an IPv4 address written as four decimal numbers, or an IPv6 address. When no record matches, it also gives the time range, the firewall and workspace, and one command to run next. No matching record doesn't mean the traffic was allowed: `fw-deny` doesn't check NSG rules, routes, or the destination.
+
+`changes` reads the resource before it reads the Activity Log. The first line of the output, and `result.status` in JSON, is one of these when the resource can't be read:
+
+| Status | Meaning | Exit code |
+| --- | --- | --- |
+| `Deleted` | The GET for the resource returned 404, and the Activity Log of the last 90 days holds a successful delete of this ID. The line names the operation, the caller the event carries, and the time. A name your profile gives that caller is on its own line. | 0, or 1 if another source failed |
+| `NotFound` | The GET for the resource returned 404, and the 90-day search found no successful delete of this ID. The ID may be mistyped, the delete may be older or may have left no event for this ID, or you may be signed in to another tenant. | 2 |
+| `PermissionDenied` | You can't read the resource, or can't list the provider's resource types to find its API version. The line names the missing action. It doesn't show whether the resource exists. | 2 |
+| `Unknown` | The read or the 90-day search failed or couldn't be judged, the provider gave no API version for the resource type, or the GET returned something other than the resource. Run the command again. | 1 |
+
+`changes --include-children` reads the Activity Log one day at a time, newest first, because the query returns every event in the resource group. If a day fails or `--timeout` runs out, the output keeps the days that finished, marks the count `(partial)`, names the range that wasn't read, and prints the command to run next: a shorter `--days`, the same window with a longer `--timeout`, or the original command. The exit code is 1. A record that has no `resourceId` or `resourceUri` can't be tied to a resource: `changes` counts it (`unattributedRecords` in JSON), keeps the records it can tie to the resource, marks the count `(partial)` or `Unknown`, and exits with 1. `azops` sends at most 50 Activity Log requests in 30 seconds, so a long window on a busy resource group can take several minutes.
+
+Before a command sends its first query, it asks for a token. The token is kept for the rest of the command. If the request fails, or a later token request fails before any data was read, the first line on stderr says why, and nothing that looks like a result is printed:
+
+| First line | Meaning | Exit code |
+| --- | --- | --- |
+| `FAILED: not signed in` | The Azure CLI has no account. Run `az login`. | 2 |
+| `FAILED: cannot use the cli credential` or `... the sp credential` | The Azure CLI is missing, the sign-in must be repeated for MFA or Conditional Access, or the cause isn't recognized. The next lines give the reason and the fix. | 2 |
+| `FAILED: could not get a token` | The request timed out, the network failed, you pressed Ctrl-C, or the cause isn't recognized. Check the network and `--timeout`. | 1 |
 
 ## Scope of VM Run Command
 
