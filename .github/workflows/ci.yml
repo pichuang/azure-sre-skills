@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check install.sh and build.sh as POSIX sh
+        run: |
+          shellcheck -s sh scripts/install.sh .github/plugins/azure-sre/tools/azops/build.sh
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Parse the PowerShell scripts
+        run: |
+          $failed = $false
+          foreach ($file in 'scripts/install.ps1', '.github/plugins/azure-sre/tools/azops/build.ps1') {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors)
+            foreach ($e in $errors) { Write-Host "::error file=$file,line=$($e.Extent.StartLineNumber)::$($e.Message)"; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # shells: the installers the release tests must run on this runner; a missing one fails the job.
+          # sh2: a second POSIX shell for install.sh. /bin/sh is dash on Ubuntu and bash on macOS.
+          - { os: ubuntu-latest, shells: 'sh,pwsh', sh2: bash }
+          - { os: macos-latest, shells: 'sh,pwsh', sh2: dash }
+          - { os: windows-latest, shells: 'pwsh,powershell', sh2: '' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      # Unit tests, then a self-contained publish for the runner's own RID.
+      - name: Test and publish azops (build.ps1)
+        run: ./.github/plugins/azure-sre/tools/azops/build.ps1 -Output (Join-Path $env:RUNNER_TEMP 'azops')
+      - name: Publish with Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./.github/plugins/azure-sre/tools/azops/build.ps1 -SkipTests -Output (Join-Path $env:RUNNER_TEMP 'azops51')
+      - name: Publish through build.sh
+        if: runner.os != 'Windows'
+        run: |
+          sh .github/plugins/azure-sre/tools/azops/build.sh -SkipTests -Output (Join-Path $env:RUNNER_TEMP 'azops-sh')
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $env:RUNNER_TEMP 'azops-sh/azops'))) { exit 1 }
+
+      - name: Run the published executable
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'azops/azops'
+          if ($IsWindows) { $exe += '.exe' }
+          $help = & $exe --help
+          if ($LASTEXITCODE -ne 0 -or $help[0] -ne 'Usage: azops <command> [options]') { Write-Host "::error::azops --help failed"; exit 1 }
+          # A missing subscription is a usage error (exit 2) on every platform, before any Azure call.
+          & $exe whoami
+          if ($LASTEXITCODE -ne 2) { Write-Host "::error::azops whoami exited $LASTEXITCODE, expected 2"; exit 1 }
+          exit 0
+
+      # Packager, installer, and build script tests. The installers run against a fake release served
+      # from 127.0.0.1, and install the build published above to check that it starts.
+      - name: Release tooling tests
+        env:
+          AZOPS_TEST_PUBLISH_DIR: ${{ runner.temp }}/azops
+          AZOPS_TEST_REQUIRE: ${{ matrix.shells }}
+        run: dotnet test tests/Release.Tests -c Release
+      - name: install.sh tests with ${{ matrix.sh2 }}
+        if: matrix.sh2 != ''
+        env:
+          TEST_SHELL: ${{ matrix.sh2 }}
+          AZOPS_TEST_PUBLISH_DIR: ${{ runner.temp }}/azops
+          AZOPS_TEST_REQUIRE: sh
+        run: dotnet test tests/Release.Tests -c Release --no-build --filter "FullyQualifiedName~Release.Tests.Sh"

@@ -1,0 +1,145 @@
+name: Release
+
+# Build azops for every supported RID when a v* tag is pushed, and attach the archives,
+# their .sha256 files, SHA256SUMS, and the offline package to the GitHub release for that tag.
+# scripts/install.sh and scripts/install.ps1 download these assets.
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the plugin version
+        run: |
+          $plugin = (Get-Content -Raw .github/plugins/azure-sre/plugin.json | ConvertFrom-Json).version
+          $market = ((Get-Content -Raw .github/plugin/marketplace.json | ConvertFrom-Json).plugins | Where-Object name -eq 'azure-sre').version
+          if ("v$plugin" -ne $env:GITHUB_REF_NAME -or $plugin -ne $market) {
+            Write-Host "::error::tag $env:GITHUB_REF_NAME, plugin.json $plugin, and marketplace.json $market must match"
+            exit 1
+          }
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet test .github/plugins/azure-sre/tools/azops/tests/AzOps.Tests.csproj -c Release
+      - env:
+          AZOPS_TEST_REQUIRE: sh,pwsh
+        run: dotnet test tests/Release.Tests -c Release
+
+  build:
+    needs: test
+    name: build (${{ matrix.rid }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # macOS builds run on macOS so the apphost gets the ad hoc signature Apple silicon requires.
+          - { rid: osx-arm64, os: macos-latest }
+          - { rid: osx-x64, os: macos-latest }
+          - { rid: linux-x64, os: ubuntu-latest }
+          - { rid: linux-arm64, os: ubuntu-latest }
+          - { rid: win-x64, os: windows-latest }
+          - { rid: win-arm64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RID: ${{ matrix.rid }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish (build.ps1)
+        run: ./.github/plugins/azure-sre/tools/azops/build.ps1 -Rid $env:RID -SkipTests -Output (Join-Path $env:RUNNER_TEMP 'publish')
+      - name: Run the build when the runner can
+        run: |
+          $os = if ($IsWindows) { 'win' } elseif ($IsMacOS) { 'osx' } else { 'linux' }
+          $native = "$os-$($env:RUNNER_ARCH.ToLowerInvariant())"
+          if ($native -ne $env:RID) { Write-Host "Skipping: $env:RID doesn't run on this $native runner"; exit 0 }
+          $exe = Join-Path $env:RUNNER_TEMP 'publish/azops'
+          if ($IsWindows) { $exe += '.exe' }
+          $help = & $exe --help
+          if ($LASTEXITCODE -ne 0 -or $help[0] -ne 'Usage: azops <command> [options]') { Write-Host "::error::azops --help failed"; exit 1 }
+      # The packager sets the Unix execute bits itself, so the archive is final on every runner.
+      - name: Package the release asset
+        run: |
+          dotnet run --file scripts/package-azops.cs -- --rid $env:RID --input (Join-Path $env:RUNNER_TEMP 'publish') --output (Join-Path $env:RUNNER_TEMP 'dist') --version $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: azops-${{ matrix.rid }}
+          path: |
+            ${{ runner.temp }}/dist/azops-${{ matrix.rid }}.*
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: azops-*
+          path: dist
+          merge-multiple: true
+      - name: Check every asset and write SHA256SUMS
+        run: |
+          dotnet run --file scripts/package-azops.cs -- --check dist
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Add the offline package
+        run: |
+          bash scripts/package-offline.sh
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem dist | Format-Table Name, Length
+      - name: Attach assets to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Only a draft gets assets. A published release is never changed: publish a new version instead.
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $draft = gh release view $env:GITHUB_REF_NAME --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            # No release for this tag yet. Create a draft; publish it after pasting the CHANGELOG entry.
+            gh release create $env:GITHUB_REF_NAME --draft --verify-tag --title "azure-sre $version" --notes "Draft created by the release workflow. Replace these notes with the CHANGELOG entry for $version."
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          } elseif ("$draft".Trim() -ne 'true') {
+            Write-Host "::error::Release $env:GITHUB_REF_NAME is already published, so its assets weren't changed. Publish a new version instead."
+            exit 1
+          }
+          gh release upload $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --clobber
+          if ($LASTEXITCODE -ne 0) { exit 1 }

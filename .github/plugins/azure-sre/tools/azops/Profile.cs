@@ -20,8 +20,7 @@ internal sealed record OpsProfile(Dictionary<string, ProfileSubscription> Subscr
     {
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         path ??= Environment.GetEnvironmentVariable("AZOPS_PROFILE") ?? Path.Combine(home, ".config", "azops", "profile.json");
-        if (path.StartsWith("~/", StringComparison.Ordinal))
-            path = Path.Combine(home, path[2..]);
+        path = Platform.ExpandHome(path, home, OperatingSystem.IsWindows());
         try
         {
             return Parse(await File.ReadAllTextAsync(path, ct));

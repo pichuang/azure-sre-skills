@@ -1,0 +1,305 @@
+using System.Diagnostics;
+using System.Net;
+using System.Text;
+
+namespace Release.Tests;
+
+public static class Repo
+{
+    public static readonly string Root = FindRoot();
+    public static string Path(params string[] parts) => System.IO.Path.Combine([Root, .. parts]);
+
+    private static string FindRoot()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+            if (File.Exists(System.IO.Path.Combine(dir.FullName, "Agents.md")) && Directory.Exists(System.IO.Path.Combine(dir.FullName, "scripts")))
+                return dir.FullName;
+        throw new InvalidOperationException("Couldn't find the repository root above " + AppContext.BaseDirectory);
+    }
+}
+
+public static class Tools
+{
+    // A POSIX shell for install.sh. TEST_SHELL picks another one, such as dash.
+    public static readonly string? Sh = OperatingSystem.IsWindows() ? null : Find(Environment.GetEnvironmentVariable("TEST_SHELL") is { Length: > 0 } s ? s : "sh");
+    public static readonly string? Pwsh = Find("pwsh");
+    public static readonly string? WindowsPowerShell = OperatingSystem.IsWindows() ? Find("powershell") : null;
+
+    public static string? Find(string name)
+    {
+        if (System.IO.Path.IsPathRooted(name))
+            return File.Exists(name) ? name : null;
+        var extensions = OperatingSystem.IsWindows() ? new[] { ".exe", ".cmd", "" } : [""];
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(System.IO.Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            foreach (var ext in extensions)
+            {
+                var candidate = System.IO.Path.Combine(dir, name + ext);
+                if (File.Exists(candidate))
+                    return candidate;
+            }
+        return null;
+    }
+}
+
+public sealed record RunResult(int ExitCode, string Output)
+{
+    public string[] Lines => Output.Replace("\r\n", "\n").Split('\n');
+    public bool Has(string text) => Output.Replace("\r\n", "\n").Contains(text, StringComparison.Ordinal);
+    public override string ToString() => $"exit {ExitCode}\n{Output}";
+}
+
+public static class Proc
+{
+    public static RunResult Run(string file, IEnumerable<string> args, IDictionary<string, string?>? env = null,
+        bool clearEnv = false, string? workDir = null, int timeoutSeconds = 120)
+    {
+        var info = new ProcessStartInfo(file)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = true,
+            WorkingDirectory = workDir ?? Repo.Root,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        foreach (var arg in args)
+            info.ArgumentList.Add(arg);
+        if (clearEnv)
+            info.Environment.Clear();
+        foreach (var (key, value) in env ?? new Dictionary<string, string?>())
+        {
+            if (value is null)
+                info.Environment.Remove(key);
+            else
+                info.Environment[key] = value;
+        }
+        var output = new StringBuilder();
+        using var process = new Process { StartInfo = info };
+        process.OutputDataReceived += (_, e) => { if (e.Data is not null) lock (output) output.AppendLine(e.Data); };
+        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) lock (output) output.AppendLine(e.Data); };
+        process.Start();
+        process.StandardInput.Close();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+        if (!process.WaitForExit(timeoutSeconds * 1000))
+        {
+            process.Kill(entireProcessTree: true);
+            throw new TimeoutException($"{file} {string.Join(' ', args)} didn't finish in {timeoutSeconds}s:\n{output}");
+        }
+        process.WaitForExit();
+        lock (output)
+            return new RunResult(process.ExitCode, output.ToString());
+    }
+}
+
+// Serves a directory over HTTP on 127.0.0.1, like a GitHub Releases tree: missing files return 404.
+internal sealed class FileServer : IDisposable
+{
+    private readonly HttpListener listener = new();
+    private readonly string root;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> flakyHits = new();
+    public string BaseUrl { get; }
+    // Requests received so far for one path under /flaky/.
+    public int FlakyHits(string relative) => flakyHits.GetValueOrDefault("flaky/" + relative);
+
+    public FileServer(string root)
+    {
+        this.root = System.IO.Path.GetFullPath(root);
+        for (var attempt = 0; ; attempt++)
+        {
+            var port = FreePort();
+            try
+            {
+                listener.Prefixes.Clear();
+                listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+                listener.Start();
+                BaseUrl = $"http://127.0.0.1:{port}";
+                break;
+            }
+            catch (HttpListenerException) when (attempt < 5) { }
+        }
+        _ = Task.Run(Loop);
+    }
+
+    private static int FreePort()
+    {
+        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
+    }
+
+    private async Task Loop()
+    {
+        while (listener.IsListening)
+        {
+            HttpListenerContext context;
+            try { context = await listener.GetContextAsync(); }
+            catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException or InvalidOperationException) { return; }
+            _ = Task.Run(() => Serve(context));
+        }
+    }
+
+    private void Serve(HttpListenerContext context)
+    {
+        try
+        {
+            var relative = Uri.UnescapeDataString(context.Request.Url!.AbsolutePath).TrimStart('/');
+            // /flaky/... answers 503 once for each file, then starts the download and stops sending.
+            if (relative.StartsWith("flaky/", StringComparison.Ordinal) && flakyHits.AddOrUpdate(relative, 1, (_, n) => n + 1) == 1)
+            {
+                context.Response.StatusCode = 503;
+                context.Response.AddHeader("Retry-After", "1");
+                context.Response.KeepAlive = false;
+                context.Response.Close();
+                return;
+            }
+            if (relative.StartsWith("flaky/", StringComparison.Ordinal))
+                relative = "stalled/" + relative;
+            // /silent/... never answers, and /stalled/... starts a download and then stops sending.
+            if (relative.StartsWith("silent/", StringComparison.Ordinal) || relative.StartsWith("stalled/", StringComparison.Ordinal))
+            {
+                if (relative.StartsWith("stalled/", StringComparison.Ordinal))
+                {
+                    context.Response.StatusCode = 200;
+                    context.Response.ContentLength64 = 1_000_000;
+                    context.Response.OutputStream.Write("partial"u8);
+                    context.Response.OutputStream.Flush();
+                }
+                Thread.Sleep(TimeSpan.FromSeconds(90));
+                context.Response.Abort();
+                return;
+            }
+            // /moved/... redirects to /releases/..., like a mirror that sends downloads elsewhere.
+            if (relative.StartsWith("moved/", StringComparison.Ordinal))
+            {
+                context.Response.StatusCode = 302;
+                context.Response.RedirectLocation = BaseUrl + "/releases/" + relative["moved/".Length..];
+                context.Response.KeepAlive = false;
+                context.Response.Close();
+                return;
+            }
+            var file = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, relative));
+            if (!file.StartsWith(root, StringComparison.OrdinalIgnoreCase) || !File.Exists(file))
+            {
+                context.Response.StatusCode = 404;
+                context.Response.KeepAlive = false;
+                context.Response.Close();
+                return;
+            }
+            var bytes = File.ReadAllBytes(file);
+            context.Response.StatusCode = 200;
+            context.Response.KeepAlive = false;
+            context.Response.ContentType = "application/octet-stream";
+            context.Response.ContentLength64 = bytes.Length;
+            context.Response.OutputStream.Write(bytes);
+            context.Response.Close();
+        }
+        catch (Exception ex) when (ex is HttpListenerException or IOException or ObjectDisposedException) { }
+    }
+
+    public void Dispose()
+    {
+        try { listener.Stop(); listener.Close(); }
+        catch (ObjectDisposedException) { }
+    }
+}
+
+// A fake GitHub Releases tree built with the real packager, shared and served for the whole test run.
+public sealed class ReleaseFixture : IDisposable
+{
+    private static readonly Lazy<ReleaseFixture> shared = new(() =>
+    {
+        var fixture = new ReleaseFixture();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => fixture.Dispose();
+        return fixture;
+    });
+    public static ReleaseFixture Shared => shared.Value;
+
+    public string Work { get; } = Directory.CreateTempSubdirectory("azops-release-tests-").FullName;
+    internal FileServer Server { get; }
+    public string Releases => Server.BaseUrl + "/releases";
+    public string FlakyReleases => Server.BaseUrl + "/flaky";
+    public string SilentReleases => Server.BaseUrl + "/silent";
+    public string StalledReleases => Server.BaseUrl + "/stalled";
+    public string MovedReleases => Server.BaseUrl + "/moved";
+    public string EmptyReleases => Server.BaseUrl + "/empty";
+    public string RealReleases => Server.BaseUrl + "/real";
+    // One home folder for every PowerShell under test, so that none of them reads or writes the real one.
+    public string PowerShellHome => Directory.CreateDirectory(System.IO.Path.Combine(Work, "pshome")).FullName;
+    // Set when AZOPS_TEST_PUBLISH_DIR names a real publish directory. AZOPS_TEST_RID defaults to this host's RID.
+    public string? RealRid { get; }
+
+    private ReleaseFixture()
+    {
+        var releases = System.IO.Path.Combine(Work, "releases");
+        var all = AzOpsPackager.Rids;
+        Release(System.IO.Path.Combine(releases, "latest", "download"), "0.5.0", all);
+        Release(System.IO.Path.Combine(releases, "download", "v0.5.0"), "0.5.0", all);
+        Release(System.IO.Path.Combine(releases, "download", "v0.4.0"), "0.4.0", all);
+        var bad = System.IO.Path.Combine(releases, "download", "v0.6.0");
+        Release(bad, "0.6.0", ["osx-arm64", "win-x64"]);
+        foreach (var asset in new[] { "azops-osx-arm64.tar.gz", "azops-win-x64.zip" })
+            File.WriteAllText(System.IO.Path.Combine(bad, asset + ".sha256"), new string('0', 64) + "  " + asset + "\n");
+        var malformed = System.IO.Path.Combine(releases, "download", "v0.6.1");
+        Release(malformed, "0.6.1", ["osx-arm64", "win-x64"]);
+        foreach (var asset in new[] { "azops-osx-arm64.tar.gz", "azops-win-x64.zip" })
+            File.WriteAllText(System.IO.Path.Combine(malformed, asset + ".sha256"), "not a hash\n");
+        Directory.CreateDirectory(System.IO.Path.Combine(releases, "download", "v0.7.0"));
+        Directory.CreateDirectory(System.IO.Path.Combine(Work, "empty", "latest", "download"));
+        File.Copy(Repo.Path("scripts", "install.sh"), System.IO.Path.Combine(releases, "install.sh"));
+        File.Copy(Repo.Path("scripts", "install.ps1"), System.IO.Path.Combine(releases, "install.ps1"));
+
+        var publish = Environment.GetEnvironmentVariable("AZOPS_TEST_PUBLISH_DIR");
+        var rid = Environment.GetEnvironmentVariable("AZOPS_TEST_RID");
+        if (string.IsNullOrEmpty(rid))
+            rid = (OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" : "linux") + "-" +
+                System.Runtime.InteropServices.RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(publish))
+        {
+            AzOpsPackager.Package(rid, publish, System.IO.Path.Combine(Work, "real", "latest", "download"), "0.0.0-test");
+            RealRid = rid;
+        }
+        Server = new FileServer(Work);
+    }
+
+    private void Release(string dir, string version, IEnumerable<string> rids)
+    {
+        foreach (var rid in rids)
+        {
+            var windows = rid.StartsWith("win-", StringComparison.Ordinal);
+            var publish = System.IO.Path.Combine(Work, "publish", version, windows ? "win" : "unix");
+            if (!Directory.Exists(publish))
+            {
+                Directory.CreateDirectory(publish);
+                if (windows)
+                    File.WriteAllText(System.IO.Path.Combine(publish, "azops.exe"), $"fake azops {version}\n");
+                else
+                    File.WriteAllText(System.IO.Path.Combine(publish, "azops"), $"#!/bin/sh\necho \"azops fake {version} $*\"\n");
+                File.WriteAllText(System.IO.Path.Combine(publish, "azops.dll"), "fake runtime\n");
+                File.WriteAllText(System.IO.Path.Combine(publish, "azops.pdb"), "symbols\n");
+                File.WriteAllText(System.IO.Path.Combine(publish, $"only-{version}.txt"), version + "\n");
+            }
+            AzOpsPackager.Package(rid, publish, dir, version);
+        }
+    }
+
+    // Publish one hand-made asset as release v<version>, with a .sha256 file that matches it.
+    public void AddRelease(string version, string asset, byte[] content)
+    {
+        var dir = Directory.CreateDirectory(System.IO.Path.Combine(Work, "releases", "download", "v" + version)).FullName;
+        File.WriteAllBytes(System.IO.Path.Combine(dir, asset), content);
+        File.WriteAllText(System.IO.Path.Combine(dir, asset + ".sha256"), $"{AzOpsPackager.Sha256(System.IO.Path.Combine(dir, asset))}  {asset}\n");
+    }
+
+    public string NewCaseDir(string name) => Directory.CreateDirectory(System.IO.Path.Combine(Work, "cases", name + "-" + Guid.NewGuid().ToString("N")[..8])).FullName;
+
+    public void Dispose()
+    {
+        Server.Dispose();
+        try { Directory.Delete(Work, recursive: true); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+}

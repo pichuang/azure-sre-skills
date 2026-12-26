@@ -23,7 +23,7 @@ internal sealed class Authentication(TokenCredential credential, Identity? princ
                 null, cli.AuthSubscription);
 
         if (!OperatingSystem.IsMacOS())
-            throw new UsageException("SP authentication requires macOS Keychain. Use --auth cli on this platform.");
+            throw new UsageException(Platform.SpUnsupportedMessage(Platform.Name));
         var tenant = ReadGuidSetting("AZOPS_TENANT_ID");
         var appId = ReadGuidSetting("AZOPS_CLIENT_ID");
         var account = ReadSetting("AZOPS_KEYCHAIN_ACCOUNT");
@@ -76,7 +76,7 @@ internal sealed class Authentication(TokenCredential credential, Identity? princ
     {
         if (principal is not null)
             return principal;
-        var json = await ReadProcessAsync("az", ["account", "show", "--subscription", subscription!, "--output", "json"],
+        var json = await ReadProcessAsync(Platform.ResolveExecutable("az"), ["account", "show", "--subscription", subscription!, "--output", "json"],
             "Cannot read the Azure CLI account. Check that az is installed and signed in to the intended subscription.", ct);
         using var doc = JsonDocument.Parse(json);
         var account = doc.RootElement;
