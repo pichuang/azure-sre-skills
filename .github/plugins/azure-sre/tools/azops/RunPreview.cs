@@ -21,6 +21,7 @@ internal static class RunPreview
 {
     public const string Usage = "Use: azops run <VM resource ID or name>[,...] --script \"<text>\" (or --file <path>). " +
         "A resource group ID selects every VM in it. This is a preview: it shows targets, script, risks and expected time, and runs nothing.";
+    public const string TypeUnsupported = "TargetTypeUnsupported";
     private const string VmType = "microsoft.compute/virtualmachines";
     private const int Parallel = 4;
     internal const string RestrictionsUrl = "https://learn.microsoft.com/azure/virtual-machines/windows/run-command#restrictions";
@@ -55,8 +56,28 @@ internal static class RunPreview
         TriageArgs.Require(inputs.All(i => i.Length > 0) && inputs.Length <= 50, "Give 1 to 50 targets separated by commas, with no empty entry.");
         var filter = new NameFilter([VmType], null, a.ResourceGroup, a.Sub);
         // Every ID in the list is checked before the first lookup, whatever its position.
+        // The script's facts and risk are shown on every report, whatever happens to the targets.
+        TriageReport Stopped(TriageReport report)
+        {
+            var (info, level, findings) = Describe(text, "undetermined");
+            return report with
+            {
+                Conclusion = [ScriptLine(info), RiskLine(level, findings), "Nothing was run. The risk above is for the script text alone; no target was accepted."],
+                Details = new { executed = false, script = info, riskLevel = level, riskFindings = findings }
+            };
+        }
+        TriageReport Unsupported(string message) => Stopped(new("run", TriageReport.NeedsInput, TypeUnsupported, message)
+        {
+            Issue = new(TypeUnsupported, null, message, [], 0, null),
+            NextSteps = ["Give the resource ID or name of an Azure virtual machine. For the state of another kind of resource, use azops check with its name."],
+            ExitCode = (int)ExitCode.Validation
+        });
         if (NameResolver.Preflight(inputs, filter, input => GroupId(input) is not null) is { } bad)
-            return Triage.NameProblem("run", bad);
+            return Stopped(Triage.NameProblem("run", bad));
+        // A resource ID of another type is refused before anything is read. Its type is read from the ID itself.
+        if (inputs.FirstOrDefault(i => NameResolver.LooksLikeId(i) && GroupId(i) is null && NameResolver.TypeOf(i) != VmType) is { } other)
+            return Unsupported($"The resource ID {other} is of type {NameResolver.TypeOf(other) ?? "unknown"}, which is not an Azure virtual machine. " +
+                $"azops did not look it up. {OnlyVms}");
         var selected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // VM resource ID -> how it was selected
         var groups = new List<(string Subscription, string Group)>();
         var resolved = new List<Resolution>();
@@ -68,12 +89,24 @@ internal static class RunPreview
                 continue;
             }
             var (resolution, issue) = await NameResolver.ResolveAsync(context, input, filter);
+            if (issue is { Code: NameResolver.NotFound })
+            {
+                // No VM has the name. One more read says whether a resource of another type does, so the user is not sent to check the spelling.
+                var any = await context.CaptureAsync(t => context.Azure.GraphFirstPageAsync(
+                    NameResolver.Query(input, filter with { Types = null }), a.Sub is null ? [] : [a.Sub], t));
+                // A VM that appeared between the two reads is left out: this answer is about what is not a VM.
+                var others = any.Ok ? any.Value!.Rows.Where(r => Connectivity.Text(r, "match") == "exact" &&
+                    !Connectivity.Text(r, "type").Equals(VmType, StringComparison.OrdinalIgnoreCase)).Take(3).ToArray() : [];
+                var cutShort = any.Ok && (any.Value!.Truncated || any.Value.ScopeLimited || any.Value.TotalRecords > any.Value.Rows.Count)
+                    ? " This lookup was cut short or did not cover every subscription, so other resources with this name may exist, a virtual machine included." : "";
+                if (others.Length > 0)
+                    return Unsupported($"'{input}' was found, but not as an Azure virtual machine: " +
+                        string.Join("; ", others.Select(r => $"{Connectivity.Text(r, "id")} is of type {Connectivity.Text(r, "type")}")) + $".{cutShort} {OnlyVms}") with { Resolved = resolved };
+            }
             if (issue is not null)
-                return Triage.NameProblem("run", issue, "Choose one and ask for the preview again with its resource ID. A partial match is never used as a target.") with { Resolved = resolved };
-            if (NameResolver.TypeOf(resolution!.ResourceId) != VmType)
-                throw new UsageException($"A target is not a virtual machine. {Usage}");
-            resolved.Add(resolution);
-            selected.TryAdd(resolution.ResourceId, resolution.InputKind == "Name" ? "name" : "resource ID");
+                return Stopped(Triage.NameProblem("run", issue, "Choose one and ask for the preview again with its resource ID. A partial match is never used as a target.")) with { Resolved = resolved };
+            resolved.Add(resolution!);
+            selected.TryAdd(resolution!.ResourceId, resolution.InputKind == "Name" ? "name" : "resource ID");
         }
 
         var clauses = groups.Select(g => $"(subscriptionId =~ {Kql.Str(g.Subscription.ToLowerInvariant())} and resourceGroup =~ {Kql.Str(g.Group.ToLowerInvariant())})").ToList();
@@ -84,6 +117,24 @@ internal static class RunPreview
         var rows = await context.Azure.GraphAllAsync(Kql.Load("run-targets", ("selector", string.Join(" or ", clauses))), scope, context.Deadline);
         return Build(text, rows, selected, groups.Select(g => $"/subscriptions/{g.Subscription}/resourceGroups/{g.Group}").ToArray()) with { Resolved = resolved };
     }
+
+    private const string OnlyVms = "azops run previews scripts for Azure virtual machines (Microsoft.Compute/virtualMachines) only, so this is not a target. Nothing was run.";
+
+    private static (RunScript Info, string Level, string[] Findings) Describe(string script, string kind)
+    {
+        var normalized = script.Replace("\r\n", "\n", StringComparison.Ordinal);
+        var info = new RunScript(kind, normalized.Split('\n').Length, Encoding.UTF8.GetByteCount(normalized),
+            Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))));
+        var findings = Patterns.Where(p => p.Pattern.IsMatch(normalized)).Select(p => p.Finding).ToArray();
+        return (info, findings.Length > 0 ? "ChangesState" : "NoChangePatternFound", findings);
+    }
+
+    private static string ScriptLine(RunScript info) =>
+        $"Script: {info.Kind}, {info.Lines} line(s), {info.Bytes} bytes, SHA-256 {info.Sha256}. The script text is not shown.";
+
+    private static string RiskLine(string level, string[] findings) => level == "ChangesState"
+        ? $"Risk: ChangesState. The script matches patterns for a script that {string.Join("; ", findings)}."
+        : "Risk: NoChangePatternFound. No pattern for a change was matched. This is a text check only and does not prove the script is read-only.";
 
     private static (string Subscription, string Group)? GroupId(string input) =>
         Regex.Match(input, @"\A/subscriptions/([0-9a-fA-F-]{36})/resourceGroups/([A-Za-z0-9._()\-]{1,90})/?\z", RegexOptions.IgnoreCase) is { Success: true } group
@@ -106,11 +157,7 @@ internal static class RunPreview
         // One script kind is named only when every target reports the same OS.
         var systems = targets.Select(t => t.OsType).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var kind = systems is [{ Length: > 0 } os] ? os.Equals("Windows", StringComparison.OrdinalIgnoreCase) ? "PowerShell" : "shell" : "undetermined";
-        var normalized = script.Replace("\r\n", "\n", StringComparison.Ordinal);
-        var info = new RunScript(kind, normalized.Split('\n').Length, Encoding.UTF8.GetByteCount(normalized),
-            Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))));
-        var findings = Patterns.Where(p => p.Pattern.IsMatch(normalized)).Select(p => p.Finding).ToArray();
-        var level = findings.Length > 0 ? "ChangesState" : "NoChangePatternFound";
+        var (info, level, findings) = Describe(script, kind);
         var waves = Math.Max(1, (int)Math.Ceiling(targets.Length / (double)Parallel));
         var eta = new RunEta(targets.Length, Parallel, waves * 20, 90 * 60, "Low",
             "Not measured for this script. Run Command takes about 20 seconds at minimum and stops a script after 90 minutes (Microsoft Learn); " +
@@ -125,10 +172,8 @@ internal static class RunPreview
         {
             $"Targets ({targets.Length}): " + (targets.Length == 0 ? "none found." : string.Join("; ", targets.Select(t =>
                 $"{t.ResourceId} ({(t.OsType.Length == 0 ? "OS not reported" : t.OsType)}, {t.PowerState}, selected by {t.SelectedBy})"))),
-            $"Script: {info.Kind}, {info.Lines} line(s), {info.Bytes} bytes, SHA-256 {info.Sha256}. The script text is not shown.",
-            level == "ChangesState"
-                ? $"Risk: ChangesState. The script matches patterns for a script that {string.Join("; ", findings)}."
-                : "Risk: NoChangePatternFound. No pattern for a change was matched. This is a text check only and does not prove the script is read-only.",
+            ScriptLine(info),
+            RiskLine(level, findings),
             targets.Length == 0 ? "Expected time: not estimated, because there is no target."
                 : $"Expected time: at least about {eta.MinimumSeconds} seconds for {targets.Length} VM(s), and up to 90 minutes per VM if the script runs long. Confidence: Low. {eta.Basis}"
         };

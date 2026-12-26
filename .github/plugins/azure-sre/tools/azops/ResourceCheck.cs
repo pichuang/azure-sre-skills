@@ -12,7 +12,15 @@ internal sealed record HealthEvent(string State, string? ReasonType, string? Occ
     [JsonIgnore] public DateTimeOffset? Occurred { get; init; }
 }
 internal sealed record ChangeRecord(string ChangedAt, string Target, string ChangeType, string? ChangedBy, string? ClientType,
-    string? Operation, string[] ChangedProperties);
+    string? Operation, string[] ChangedProperties)
+{
+    [JsonIgnore] public DateTimeOffset? At { get; init; }
+}
+/// <summary>
+/// A caller whose directory entry was read. AppId is set only for a service principal: an application has two IDs,
+/// and the Activity Log names it by object ID while a change record names it by application ID.
+/// </summary>
+internal sealed record Principal(string Name, string ObjectId, string? AppId);
 internal sealed record AlertRecord(string Name, string Severity, string MonitorCondition, string AlertState,
     string? SignalType, string? MonitorService, string StartedAt, string Class)
 {
@@ -28,6 +36,8 @@ internal sealed record CheckOperation(string? OperationId, string? CorrelationId
     string Outcome, string At, string? Caller, string ResourceId, string? ErrorCode, int EventCount)
 {
     [JsonIgnore] public DateTimeOffset Time { get; init; }
+    /// <summary>The object ID in the claims of the event that decided this row, or null. It is never taken from another event or from the caller text.</summary>
+    [JsonIgnore] public string? ObjectId { get; init; }
     public string Unit { get; init; } = "operation";
 }
 internal sealed record CheckQuery(string ResourceId, string HealthWindow, string ChangeWindow, string AlertWindow, string From,
@@ -43,6 +53,11 @@ internal sealed record CheckDetails(string Verdict, bool? Exists, string? Type, 
     public AlertRecord[] AlertsExcluded { get; init; } = [];
     /// <summary>Activity Log records with no resourceId or resourceUri. They are in no count, and the run is incomplete.</summary>
     public int? ActivityRecordsWithoutResourceId { get; init; }
+    /// <summary>Azure Arc machines only: the agent's connection status and when it last changed, as Resource Graph lists them.</summary>
+    public string? ArcAgentStatus { get; init; }
+    public string? ArcAgentStatusAt { get; init; }
+    /// <summary>Display names read for the caller IDs in this report. Null when none was read.</summary>
+    public Principal[]? Principals { get; init; }
     /// <summary>ActivityOperations and FailedOperations count rows that have an operation ID. These two count single events without one.</summary>
     public int? ActivityEventsWithoutOperationId { get; init; }
     public int? FailedEventsWithoutOperationId { get; init; }
@@ -57,6 +72,11 @@ internal sealed record CheckEvidence(string Id, TimeSpan HealthWindow, TimeSpan 
 {
     /// <summary>Period for alerts. It is separate from the change period, which --children shortens.</summary>
     public TimeSpan? AlertWindow { get; init; }
+    /// <summary>Read only after Resource Health failed: the subscription's registration of Microsoft.ResourceHealth.</summary>
+    public Outcome<JsonElement[]>? HealthProvider { get; init; }
+    /// <summary>Directory objects for the caller IDs, for names only. Null when no ID needed a name.</summary>
+    public Outcome<JsonElement[]>? Directory { get; init; }
+    public string? SubscriptionName { get; init; }
 }
 
 internal static class ResourceCheck
@@ -68,6 +88,9 @@ internal static class ResourceCheck
     internal static readonly TimeSpan ChildrenLimit = TimeSpan.FromDays(1);
     /// <summary>Azure Monitor keeps alert instances for 30 days.</summary>
     internal static readonly TimeSpan AlertRetention = TimeSpan.FromDays(30);
+    /// <summary>A change record and an Activity Log operation this close in time are taken as the same change.</summary>
+    internal static readonly TimeSpan MatchWindow = TimeSpan.FromMinutes(5);
+    internal const string ProviderApiVersion = "2021-04-01";
 
     public static async Task<TriageReport> RunAsync(TriageContext context)
     {
@@ -114,9 +137,50 @@ internal static class ResourceCheck
         var diagnostics = context.CaptureAsync(t => azure.ArmListAsync(ArmRead.Get(
             $"{id}/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview"), t));
 
-        var evidence = new CheckEvidence(id, healthWindow, changeWindow, a.Children, to, await resource, await health,
-            await activity, await changes, await alerts, await diagnostics) { AlertWindow = alertWindow };
+        // The subscription's name is for the text only; without it the report is the same. One row is expected, so one page is read.
+        var subscriptionName = context.OptionalAsync(t => azure.GraphFirstPageAsync(Kql.Load("resource-subscription", ("id", Kql.Str(subscription.ToLowerInvariant()))), scope, t));
+
+        // Resource Health failed: one more read says whether the provider is registered. Without it only the code is reported.
+        var healthResult = await health;
+        var provider = healthResult.Ok || healthResult.Error == SourceWords.DeadlineReason ? null
+            : await context.CaptureAsync(async t => new[] { await azure.ArmGetAsync(ArmRead.Get(
+                $"/subscriptions/{subscription}/providers/Microsoft.ResourceHealth?api-version={ProviderApiVersion}"), t) });
+        var activityResult = await activity;
+        var changeResult = await changes;
+        // Names for the IDs that stand where a caller is named. One request, and a failure changes names only:
+        // it never stops the report and never makes it partial.
+        var ids = PrincipalIds(activityResult, changeResult, id, a.Children);
+        var directory = ids.Length == 0 ? null : await context.OptionalAsync(t => azure.DirectoryObjectsAsync(ids, t));
+        var evidence = new CheckEvidence(id, healthWindow, changeWindow, a.Children, to, await resource, healthResult,
+            activityResult, changeResult, await alerts, await diagnostics)
+        {
+            AlertWindow = alertWindow, HealthProvider = provider, Directory = directory,
+            SubscriptionName = (await subscriptionName).Value?.Rows.Select(r => Connectivity.Text(r, "name")).FirstOrDefault(n => n.Length > 0)
+        };
         return Evaluate(evidence, context.DeadlineHit) with { Resolved = [resolution] };
+    }
+
+    private static string? AsGuid(string? value) => Guid.TryParse(value, out var guid) && guid != Guid.Empty ? guid.ToString() : null;
+
+    /// <summary>
+    /// Every ID that stands where a caller is named in the report: the callers and object IDs of Activity Log records for
+    /// this resource (the read is already limited to the period), and the account of a change record. The appid claim
+    /// is left out: it is an application ID, and the directory is asked by object ID. With --children the Activity Log
+    /// read covers the whole resource group, so records of other resources are skipped and can't crowd these out.
+    /// </summary>
+    internal static string[] PrincipalIds(Outcome<JsonElement[]> activity, Outcome<IReadOnlyList<Dictionary<string, JsonElement>>> changes,
+        string id, bool children)
+    {
+        var ids = new List<string?>();
+        foreach (var row in (activity.Ok ? activity.Value! : []).Where(r => ActivityChanges.InScope(ActivityChanges.EventResourceId(r), id, children)))
+        {
+            var claims = row.Field("claims");
+            ids.AddRange([AsGuid(row.String("caller")), AsGuid(claims.String("http://schemas.microsoft.com/identity/claims/objectidentifier")),
+                AsGuid(claims.String("oid"))]);
+        }
+        foreach (var row in changes.Ok ? changes.Value! : [])
+            ids.Add(AsGuid(Connectivity.Text(row, "changedBy")));
+        return ids.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Take(1000).ToArray();
     }
 
     internal static TriageReport Evaluate(CheckEvidence e, bool deadlineHit)
@@ -144,6 +208,86 @@ internal static class ResourceCheck
         Source("Resource Graph (resource)", e.Resource, row is not null ? "The resource was found." :
             "Resource Graph has no row for this resource ID in its subscription.");
 
+        // Azure Arc: the agent's connection to Azure, as Resource Graph lists it. It says nothing about the machine's workload.
+        var arc = row is not null && Is(type, "microsoft.hybridcompute/machines") ? Empty(Connectivity.Text(row, "agentStatus")) : null;
+        var arcAt = arc is null ? null : Time(Connectivity.Text(row!, "agentStatusAt")) is { } changed ? Triage.Tw(changed) : null;
+
+        // Names. A caller is known by one verified ID, the object ID of its directory entry, and is grouped by that ID,
+        // never by its display name. An application ID is taken as another ID of the same caller only when exactly one
+        // object ID is shown to be that application: by a directory entry that is a service principal, or by a request
+        // the application sent with no user (idtyp "app"). The appid claim of a user's request names the client the
+        // user signed in to, so it ties nothing.
+        var byObject = new Dictionary<string, Principal>(StringComparer.OrdinalIgnoreCase);
+        var owners = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);   // application ID -> object IDs shown to be it
+        var appsOf = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);   // object ID -> application IDs it sent app-only requests as
+        static void Tie(Dictionary<string, HashSet<string>> map, string key, string value)
+        {
+            if (!map.TryGetValue(key, out var set))
+                map[key] = set = new(StringComparer.OrdinalIgnoreCase);
+            set.Add(value);
+        }
+        foreach (var item in e.Directory is { Ok: true } read ? read.Value! : [])
+            if (AsGuid(item.String("id")) is { } oid && item.String("displayName") is { Length: > 0 } display)
+            {
+                var appId = Is(item.String("@odata.type"), "#microsoft.graph.servicePrincipal") ? AsGuid(item.String("appId")) : null;
+                byObject[oid] = new Principal(display, oid, appId);
+                if (appId is not null)
+                    Tie(owners, appId, oid);
+            }
+        var unnamed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // The verified ID an ID stands for: itself, or the one object ID an application ID belongs to. A conflict is left alone.
+        string Resolve(string guid) => !byObject.ContainsKey(guid) && !appsOf.ContainsKey(guid) &&
+            owners.TryGetValue(guid, out var objects) && objects.Count == 1 ? objects.First() : guid;
+        string Who(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return "caller not reported (unattributed)";
+            if (AsGuid(raw) is not { } guid)
+                return raw;
+            var key = Resolve(guid);
+            if (byObject.TryGetValue(key, out var p))
+                return p.AppId is null ? $"{p.Name} (object ID {p.ObjectId})" : $"{p.Name} (application; object ID {p.ObjectId}, application ID {p.AppId})";
+            if (appsOf.TryGetValue(key, out var apps) && apps.Count == 1)
+                return $"an application (object ID {key}, application ID {apps.First()}; name not read)";
+            unnamed.Add(guid);
+            return raw;
+        }
+        // One Activity Log record: who it is counted under, and how that is shown. Three rules, and no others:
+        // 1. A record whose claims hold an object ID is counted under that ID, as it is. No alias rewrites it.
+        // 2. A record without one is counted under its caller text, as it is, even when that text is a GUID. It is never
+        //    counted with a record of rule 1; when it may be the same caller, only the text shown says so.
+        //    A record with neither is unattributed.
+        // 3. An alias (Resolve) changes what is shown: a name and the two IDs of an application, here and for the account
+        //    of a change record. It never changes which records are counted together.
+        var textWithId = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // caller texts seen on a record that has a claims object ID
+        var claimIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);     // every claims object ID in the records
+        static string? CallerText(string? caller) => string.IsNullOrWhiteSpace(caller) || AsGuid(caller) is not null ? null : caller.Trim();
+        static string ActorKey(string? caller, string? objectId) => objectId is not null ? "id:" + objectId :
+            string.IsNullOrWhiteSpace(caller) ? "none" : "caller:" + caller.Trim();
+        // An object ID from a record's own claims, shown as it is.
+        string Described(string objectId)
+        {
+            if (byObject.TryGetValue(objectId, out var p))
+                return p.AppId is null ? $"{p.Name} (object ID {p.ObjectId})" : $"{p.Name} (application; object ID {p.ObjectId}, application ID {p.AppId})";
+            if (appsOf.TryGetValue(objectId, out var apps) && apps.Count == 1)
+                return $"an application (object ID {objectId}, application ID {apps.First()}; name not read)";
+            unnamed.Add(objectId);
+            return objectId;
+        }
+        string Actor(string? caller, string? objectId)
+        {
+            var text = CallerText(caller);
+            if (objectId is not null)
+                return text is null ? Described(objectId) : $"{text} (object ID {objectId})";
+            if (text is not null)
+                return textWithId.Contains(text) ? $"{text} (no object ID on this record; it may be the same caller as the one listed with an object ID)" : text;
+            if (AsGuid(caller) is not { } guid)
+                return Who(caller);
+            // A GUID caller that is, or stands for, the object ID of another record: said, and still counted apart.
+            var same = claimIds.Contains(guid) ? guid : Resolve(guid) is var alias && claimIds.Contains(alias) ? alias : null;
+            return same is null ? Who(guid) : $"{guid} (no object ID on this record; it may be the same caller as {Described(same)})";
+        }
+
         // 2. Resource Health. Only the entry named "current" says what the state is; older entries are history.
         // The current entry is the state when it was read. It is used even when it started after the cut-off time,
         // because it is the newer, true state. The history count is period data and stops at the cut-off time.
@@ -155,6 +299,16 @@ internal static class ResourceCheck
             recent = e.Health.Value!.Select(ReadHealth).OfType<HealthEvent>().Where(h => h.Occurred >= e.Now - e.HealthWindow && h.Occurred <= e.Now)
                 .OrderByDescending(h => h.Occurred).ToArray();
         }
+        // Read only after Resource Health failed. NotRegistered is the one state that names the cause.
+        var registration = e.HealthProvider is { Ok: true } reg ? reg.Value!.FirstOrDefault().String("registrationState") : null;
+        var unregistered = !e.Health.Ok && (Is(registration, "NotRegistered") || Is(registration, "Unregistered"));
+        // The registration state is the cause only when the failed read itself points at registration. With any other
+        // error (a 403, for example) the two are reported as separate facts.
+        var notRegistered = unregistered && (Is(e.Health.Code, "MissingSubscriptionRegistration") || Is(e.Health.Code, "SubscriptionNotRegistered"));
+        var registrationFact = unregistered && !notRegistered;
+        if (e.HealthProvider is not null)
+            sources.Add(new("Resource provider registration (Microsoft.ResourceHealth)", e.HealthProvider.Ok ? SourceWords.Queried : SourceWords.NotEvaluated,
+                e.HealthProvider.Ok ? $"Registration state {registration ?? "not reported"}." : $"Could not be read, so the cause of the Resource Health failure is not known. {e.HealthProvider.Error}"));
         Source("Resource Health", e.Health, current is null ? "Resource Health returned no current status for this resource." :
             $"State when read {current.State}; {recent.Length} status record(s) started in the last {healthText}, up to {Triage.Tw(e.Now)}.");
         // Said wherever the current state is reported, so a start time after the cut-off is not read as a mistake.
@@ -164,7 +318,9 @@ internal static class ResourceCheck
 
         // 3. Changes: Activity Log operations and Resource Graph change records.
         CheckOperation[]? operations = null;
-        ActivityEvent? latestWrite = null;
+        CheckOperation[] writes = [];
+        ActivityEvent[] writeEvents = [];
+        ActivityEvent[] logged = [];
         var unattributed = 0;
         if (e.Activity.Ok)
         {
@@ -178,11 +334,31 @@ internal static class ResourceCheck
                     .Where(r => ActivityChanges.InScope(r.Id, e.Id, e.Children))
                     .Select(r => (Event: ActivityChanges.ReadEvent(r.Row, r.Id!), Category: r.Row.Label("category"))).ToArray();
                 operations = Group(events.Select(ev => ev.Event));
-                // The latest successful change is one original event, so its time and caller belong together.
-                latestWrite = events.Where(ev => (ev.Category is null || Is(ev.Category, "Administrative")) && Is(ev.Event.Status, "Succeeded") &&
+                logged = events.Select(ev => ev.Event).ToArray();
+                foreach (var ev in logged)
+                    if (ev.ClaimsObjectId is { } claimed)
+                    {
+                        claimIds.Add(claimed);
+                        if (CallerText(ev.Caller) is { } text)
+                            textWithId.Add(text);
+                    }
+                // Only a request the application sent itself ties its two IDs, by the object ID in its own claims, and never
+                // against what the directory said.
+                foreach (var ev in logged)
+                    if (ev is { AppOnly: true, ClaimsObjectId: { } oid, AppId: { } app } &&
+                        (!byObject.TryGetValue(oid, out var known) || Is(known.AppId, app)))
+                    {
+                        Tie(owners, app, oid);
+                        if (known is null)
+                            Tie(appsOf, oid, app);
+                    }
+                // Writes and deletes with any status: one that was only accepted is still the latest logged write. Each row is
+                // one operation (or one event without an operation ID), so its status, time and caller belong together.
+                writeEvents = events.Where(ev => (ev.Category is null || Is(ev.Category, "Administrative")) &&
                         (ev.Event.OperationName.EndsWith("/write", StringComparison.OrdinalIgnoreCase) ||
                          ev.Event.OperationName.EndsWith("/delete", StringComparison.OrdinalIgnoreCase)))
-                    .Select(ev => ev.Event).OrderByDescending(ev => ev.Time).FirstOrDefault();
+                    .Select(ev => ev.Event).ToArray();
+                writes = Group(writeEvents);
             }
             catch (OperationException)
             {
@@ -246,6 +422,12 @@ internal static class ResourceCheck
 
         // 5. Diagnostic settings.
         var settings = e.Diagnostics.Ok ? Connectivity.ReadDiagnostics(e.Diagnostics.Value!) : null;
+        // The service's own answer that the type has no diagnostic settings. That is not a failed read and not a gap.
+        // Only HTTP 400 with this code is that answer. The same code on a 403 or a 500 is a failed read and stays a gap.
+        var noDiagnostics = !e.Diagnostics.Ok && e.Diagnostics.HttpStatus == 400 && Is(e.Diagnostics.Code, "ResourceTypeNotSupported");
+        if (noDiagnostics)
+            sources.Add(new("Diagnostic settings", SourceWords.NotApplicable, "Not applicable: this resource type does not support diagnostic settings (the service answered HTTP 400, ResourceTypeNotSupported)."));
+        else
         Source("Diagnostic settings", e.Diagnostics, settings is { Length: > 0 }
             ? $"{settings.Length} setting(s): " + string.Join("; ", settings.Select(s => $"{s.Name} -> " + (s.WorkspaceId is null ? "no Log Analytics workspace" : $"workspace {Triage.Last(s.WorkspaceId)}") +
                 $" ({(s.Categories.Length == 0 ? "no log category enabled" : string.Join(", ", s.Categories))})"))
@@ -256,7 +438,9 @@ internal static class ResourceCheck
         var transitional = state is not null && !Is(state, "Succeeded") && !Is(state, "Failed") && !Is(state, "Canceled");
         if (deadlineHit)
             gaps.Add("the time limit passed before every source returned");
-        if (!e.Health.Ok)
+        if (notRegistered)
+            gaps.Add("Resource Health could not be read, because the subscription has not registered the Microsoft.ResourceHealth resource provider");
+        else if (!e.Health.Ok)
             gaps.Add("Resource Health could not be read");
         else if (current is null)
             gaps.Add("Resource Health returned no current status, and older status records are not used as the current state");
@@ -280,7 +464,7 @@ internal static class ResourceCheck
             gaps.Add($"{unattributed} Activity Log record(s) have no resource ID, so it is not known whether they belong to this resource, and they are in no count");
         if (!e.Changes.Ok)
             gaps.Add("Resource Graph change records could not be read");
-        if (!e.Diagnostics.Ok)
+        if (!e.Diagnostics.Ok && !noDiagnostics)
             gaps.Add("diagnostic settings could not be read");
         var problems = new List<string>();
         if (Is(state, "Failed"))
@@ -331,35 +515,92 @@ internal static class ResourceCheck
                 "An empty change list below does not mean that nobody changed it.",
             "Unhealthy" => $"Yes, {name} has a problem now: {string.Join("; ", problems.Concat(warnings).Concat(findings))}." + GapNote(gaps),
             "Degraded" => $"{name} is degraded: {string.Join("; ", warnings.Concat(findings))}." + GapNote(gaps),
-            "FindingsFound (partial coverage)" => $"Findings were recorded for {name}: {string.Join("; ", findings)}. " +
-                $"Its current state is not confirmed, because {string.Join("; ", gaps)}.",
+            // With a gap, the first words are always that the state is not known yet. Findings still come before what was not read.
+            "FindingsFound (partial coverage)" => $"Can't yet tell whether {name} is healthy: findings were recorded, and not everything was read. " +
+                $"Findings: {string.Join("; ", findings)}. Not read: {string.Join("; ", gaps)}.",
             "Healthy" => $"No problem found with {name}: it exists" + (state is null ? "" : $", provisioningState is {state}") +
                 $", Resource Health reports Available when read, every source was read, no failed operation or event was recorded in the last {changeText}, and no alert marked Fired can be read as the current state.{resolvedNote}{excludedNote}",
             "AvailableWithFindings" => $"{name} is Available when read, but: {string.Join("; ", findings)}.{resolvedNote}{excludedNote}",
-            _ => $"No problem found with {name} in what could be read, but this is not a clean result: {string.Join("; ", gaps.Concat(findings))}."
+            _ => $"Can't yet tell whether {name} is healthy: {string.Join("; ", gaps.Concat(findings))}. Nothing that was read shows a problem, but that is not a clean result."
         };
 
         var conclusion = new List<string>();
+        if (e.SubscriptionName is { Length: > 0 } subscriptionName)
+            conclusion.Add($"Subscription: {subscriptionName}.");
+        if (arc is not null)
+            conclusion.Add($"Azure Arc agent: {arc}, status last changed at {arcAt ?? "a time that is not reported"} (as Resource Graph lists it). " +
+                "This is the agent's connection to Azure. It is not proof that the machine is healthy.");
         if (row is not null)
             conclusion.Add($"State when read: type {type}, location {Connectivity.Text(row, "location")}, provisioningState {state ?? "not reported for this type"}" +
                 (power is null ? "" : $", power state {power}") + ".");
+        if (registrationFact)
+            conclusion.Add($"Resource provider registration, read separately: Microsoft.ResourceHealth is {registration} in this subscription. " +
+                "The failed Resource Health read does not say that this is the cause (its status and code are under Sources), so the two are reported as separate facts.");
         if (current is not null)
             conclusion.Add($"Resource Health when read: {current.State}{Since(current)}" + (current.ReasonType is null ? "" : $", reason type {current.ReasonType}") +
                 $".{afterCutOff} {recent.Length} status record(s) started in the last {healthText}, up to {Triage.Tw(e.Now)}.");
+        // Who changed it, in two separate sentences: the newest change record, and the newest write the Activity Log holds.
+        // A change record is filed under an account; only an Activity Log operation shows who sent a request. A write
+        // close to the record in time is said as that and no more: closeness does not show which request made the change.
+        var latestRecord = records.Where(c => c.At is not null).OrderByDescending(c => c.At).FirstOrDefault();
+        var latestWrite = writes.FirstOrDefault();
+        const string filedNote = "a change that the platform or an agent on the machine reports is also filed under an account.";
+        // Records without a resource ID may belong to this resource, so "none" is said only of the rest.
+        var readNote = unattributed > 0 ? " among the records that were read and name a resource" : "";
+        if (latestRecord is not null)
+        {
+            // Compared: writes and deletes on the record's own resource. A read, or a write on another resource, is not a match.
+            var target = latestRecord.Target.Length > 0 ? latestRecord.Target : e.Id;
+            var nearest = writeEvents.Where(ev => ev.ResourceId.Equals(target, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(ev => (ev.Time - latestRecord.At!.Value).Duration()).FirstOrDefault();
+            var apart = nearest is null ? TimeSpan.Zero : (nearest.Time - latestRecord.At!.Value).Duration();
+            string Named(ActivityEvent ev) => $"{ev.OperationName} by {Actor(ev.Caller, ev.ClaimsObjectId)}, status {ev.Status}, at {Triage.Tw(ev.Time)}";
+            var filed = latestRecord.ChangedBy is null ? "the record names no account" : $"the record is filed under {Who(latestRecord.ChangedBy)}";
+            conclusion.Add($"Latest change record: {latestRecord.ChangedAt}, {latestRecord.ChangeType}" +
+                (e.Children && latestRecord.Target.Length > 0 ? $" on {Triage.Last(latestRecord.Target)}" : "") +
+                (latestRecord.ChangedProperties.Length == 0 ? "" : $", properties {string.Join(", ", latestRecord.ChangedProperties.Take(5))}" + (latestRecord.ChangedProperties.Length > 5 ? ", ..." : "")) +
+                $"; {filed}" + (latestRecord.ClientType is null ? "" : $", client {latestRecord.ClientType}") + "." +
+                (operations is null ? " The Activity Log could not be read, so whether an operation matches this record is not known."
+                    : nearest is null ? $" No write or delete on this resource was logged within 5 minutes of it{readNote}, and none was read for the period. " +
+                        $"So the record does not show that this account made the change itself: {filedNote}"
+                    : apart <= MatchWindow ? $" A write or delete on this resource was logged {Apart(apart)} from it: {Named(nearest)}. " +
+                        $"Being close in time does not show that this operation made the change, or that the account the record is filed under made it itself: {filedNote}"
+                    : $" No write or delete on this resource was logged within 5 minutes of it{readNote}; the nearest one that was read is {Apart(apart)} away ({Named(nearest)}). " +
+                        $"So the record does not show that this account made the change itself: {filedNote}"));
+        }
+        else if (e.Changes.Ok)
+            conclusion.Add($"Latest change record: none in the last {changeText}.");
         if (operations is not null)
         {
-            static string Split(CheckOperation[] rows) => $"{rows.Count(o => o.Outcome == "Succeeded")} succeeded, " +
-                $"{rows.Count(o => o.Outcome == "Failed")} failed, {rows.Count(o => o.Outcome == "Other")} not finished or with another status";
-            conclusion.Add($"Changes in the last {changeText} ({Triage.Tw(from)} to {Triage.Tw(e.Now)}): {withId!.Length} Activity Log operation(s) with an operation ID ({Split(withId)})" +
-                (loose!.Length == 0 ? "" : $"; {loose.Length} Activity Log event(s) without an operation ID ({Split(loose)}), which are single log events and not a number of operations") +
-                (e.Changes.Ok ? $"; {records.Length} Resource Graph change record(s)" : "") + "." +
-                (latestWrite is null ? (operations.Length > 0 ? " No successful write or delete event is among them." : "")
-                    : $" Latest successful write or delete event: {latestWrite.OperationName} by {latestWrite.Caller ?? latestWrite.ObjectId ?? "caller not reported"} at {Triage.Tw(latestWrite.Time)}" +
-                      (e.Children ? $" on {Triage.Last(latestWrite.ResourceId)}" : "") + "."));
+            // Succeeded, Failed and Canceled are final. Any other status (Accepted, Started, ...) is a request on record, not a completed one.
+            conclusion.Add(latestWrite is null
+                ? unattributed > 0
+                    ? $"Latest write or delete with an Activity Log record: none among the records that were read and name a resource, in the last {changeText}. " +
+                      $"{unattributed} record(s) have no resource ID, so this does not show that the resource has none."
+                    : $"Latest write or delete with an Activity Log record: none in the last {changeText}."
+                : $"Latest write or delete with an Activity Log record: {latestWrite.OperationName} by {Actor(latestWrite.Caller, latestWrite.ObjectId)} at {latestWrite.At}, status {latestWrite.Status}" +
+                  (ActivityChanges.Terminal(latestWrite.Status) ? "" : " (whether it completed is not confirmed: this status is not a final one)") +
+                  (e.Children ? $", on {Triage.Last(latestWrite.ResourceId)}" : "") + ".");
+            if (latestRecord is not null && latestWrite is not null && (latestRecord.At!.Value - latestWrite.Time).Duration() > MatchWindow)
+                conclusion.Add(latestRecord.At.Value > latestWrite.Time
+                    ? $"These two do not agree: the latest change record ({latestRecord.ChangedAt}) is newer than the latest logged write ({latestWrite.At}). The latest logged write is not the latest change."
+                    : $"These two do not agree: the latest logged write ({latestWrite.At}) is newer than the latest change record ({latestRecord.ChangedAt}). A write does not always leave a change record, and a record can arrive late.");
+            if (writes.Length > 0)
+            {
+                // One group per verified ID. Two callers with one display name, or with one caller text, stay two groups.
+                var callers = writes.GroupBy(o => ActorKey(o.Caller, o.ObjectId), StringComparer.OrdinalIgnoreCase).OrderByDescending(g => g.Max(o => o.Time)).ToArray();
+                conclusion.Add("Logged writes and deletes by caller: " + string.Join("; ", callers.Take(5).Select(g =>
+                    {
+                        var last = g.MaxBy(o => o.Time)!;
+                        return $"{Actor(last.Caller, last.ObjectId)}: {g.Count()}, latest {last.At} ({last.Status})";
+                    })) + (callers.Length > 5 ? "; more callers are in Basis or the JSON output (--json)." : "."));
+            }
             if (operations.Length == 0)
-                conclusion.Add(row is not null
-                    ? $"No operation or event was recorded for this resource in that period{(e.Children ? "" : " (child resources were not checked)")}. Activity Log entries can arrive up to 20 minutes late."
-                    : "Zero operations and events for an ID that was not found is not evidence that nothing changed.");
+                conclusion.Add(row is null ? "Zero operations and events for an ID that was not found is not evidence that nothing changed."
+                    : unattributed > 0
+                        ? $"No operation or event that names this resource was read for that period{(e.Children ? "" : " (child resources were not checked)")}. " +
+                          $"{unattributed} record(s) have no resource ID, so this is not evidence that the resource has none. Activity Log entries can arrive up to 20 minutes late."
+                        : $"No operation or event was recorded for this resource in that period{(e.Children ? "" : " (child resources were not checked)")}. Activity Log entries can arrive up to 20 minutes late.");
         }
         if (e.Alerts.Ok)
             conclusion.Add((alertRows.Length == 0
@@ -372,17 +613,25 @@ internal static class ResourceCheck
                     fired.Length > 0 ? $" Whether the {fired.Length} alert(s) marked Fired still hold is not confirmed; check Alerts in the Azure portal." : "") + excludedNote +
                 (alertsCutShort ? $" Alerts are kept for {Triage.Span(AlertRetention)}; nothing is known about alerts before that." : ""));
 
+        if (operations is not null)
+        {
+            static string Split(CheckOperation[] rows) => $"{rows.Count(o => o.Outcome == "Succeeded")} succeeded, " +
+                $"{rows.Count(o => o.Outcome == "Failed")} failed, {rows.Count(o => o.Outcome == "Other")} not finished or with another status";
+            basis.Add($"Changes in the last {changeText} ({Triage.Tw(from)} to {Triage.Tw(e.Now)}): {withId!.Length} Activity Log operation(s) with an operation ID ({Split(withId)})" +
+                (loose!.Length == 0 ? "" : $"; {loose.Length} Activity Log event(s) without an operation ID ({Split(loose)}), which are single log events and not a number of operations") +
+                (e.Changes.Ok ? $"; {records.Length} Resource Graph change record(s)" : "") + ".");
+        }
         foreach (var h in recent.Take(10))
             basis.Add($"Resource Health: {h.State} at {h.OccurredAt ?? "time not reported"}" + (h.ReasonType is null ? "" : $", reason type {h.ReasonType}"));
         foreach (var o in (failed ?? []).Concat(operations ?? []).Distinct().Take(10))
-            basis.Add($"Activity Log {(o.Unit == "event" ? "event without an operation ID" : "operation")}: {o.OperationName}, status {o.Status}, by {o.Caller ?? "caller not reported"}, at {o.At}" +
+            basis.Add($"Activity Log {(o.Unit == "event" ? "event without an operation ID" : "operation")}: {o.OperationName}, status {o.Status}, by {Actor(o.Caller, o.ObjectId)}, at {o.At}" +
                 (o.ErrorCode is null ? "" : $", error code {o.ErrorCode}") +
                 (e.Children ? $", resource {Triage.Last(o.ResourceId)}" : ""));
         if (operations is { Length: > 10 })
             basis.Add($"{operations.Length - 10} more Activity Log row(s) are in the JSON output (--json).");
         foreach (var c in records.Take(10))
             basis.Add($"Resource Graph change: {c.ChangeType} at {c.ChangedAt}" + (e.Children && c.Target.Length > 0 ? $", resource {Triage.Last(c.Target)}" : "") +
-                (c.ChangedBy is null ? "" : $", changed by {c.ChangedBy}") +
+                (c.ChangedBy is null ? "" : $", record filed under {Who(c.ChangedBy)}") +
                 (c.ClientType is null ? "" : $", client {c.ClientType}") + (c.Operation is null ? "" : $", operation {c.Operation}") +
                 (c.ChangedProperties.Length == 0 ? "" : $", properties: {string.Join(", ", c.ChangedProperties.Take(8))}" + (c.ChangedProperties.Length > 8 ? ", ..." : "")));
         foreach (var al in alertRows.Take(10))
@@ -407,6 +656,16 @@ internal static class ResourceCheck
             unknown.Add($"{resolvedBefore} resolved alert(s) started before the period. They are not counted.");
         if (resolvedNoTime > 0)
             unknown.Add($"{resolvedNoTime} resolved alert(s) have no start time, so whether they started in the period is not known. They are not counted.");
+        if (!e.Health.Ok && !notRegistered && verdict is not ("Unknown" or "NotFound"))
+            unknown.Add("Why Resource Health could not be read. Only the service's status and error code are known (see Sources); azops does not guess the cause.");
+        if (e.Directory is { Ok: false } namesFailed)
+            sources.Add(new("Microsoft Graph (display names)", SourceWords.NotEvaluated, $"Display names could not be read, so callers are shown by ID. Nothing else depends on this read. {namesFailed.Error}"));
+        // Said only when IDs were shown without a name on both sides: the Activity Log names an application by object ID, a change record by application ID.
+        var unnamedCallers = logged.Select(ev => AsGuid(ev.Caller) ?? ev.ObjectId).OfType<string>().Where(unnamed.Contains).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var unnamedAccounts = records.Select(c => AsGuid(c.ChangedBy)).OfType<string>().Where(unnamed.Contains).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (unnamedCallers.Length > 0 && unnamedAccounts.Except(unnamedCallers, StringComparer.OrdinalIgnoreCase).Any())
+            unknown.Add("Callers shown as IDs have no name here. The Activity Log names an application by its object ID and a change record names it by its application ID, " +
+                "so two different IDs may be the same application. azops does not guess.");
         if (loose is { Length: > 0 })
             unknown.Add($"{loose.Length} Activity Log event(s) have no operation ID. They are listed one by one and counted as events: several of them can belong to one operation, so their number is not a number of operations.");
         if (!e.Children && row is not null)
@@ -421,6 +680,11 @@ internal static class ResourceCheck
             if (operations is { Length: > 0 })
                 next.Add("The Activity Log does have operations for this ID (see Basis), so it may have existed and been deleted.");
         }
+        if (registrationFact)
+            next.Add("Microsoft.ResourceHealth is not registered in this subscription. A subscription administrator can register it; this read-only tool does not. " +
+                "Whether that is why Resource Health could not be read is not confirmed.");
+        if (notRegistered)
+            next.Add("Ask a subscription administrator to register Microsoft.ResourceHealth for this subscription, then check again. Running the check again does not help until then. Registering is a change that this read-only tool does not make.");
         if (!e.Children && row is not null)
             next.Add("To include child resources for the last day (slower), run the same command with --children added.");
         if (sources.Any(s => s.Status == SourceWords.PermissionDenied))
@@ -443,7 +707,9 @@ internal static class ResourceCheck
                 {
                     AlertsFiredWithoutState = e.Alerts.Ok ? stateless.Length : null, AlertsExcluded = excluded,
                     ActivityEventsWithoutOperationId = loose?.Length, FailedEventsWithoutOperationId = operations is null ? null : failedEvents,
-                    ActivityRecordsWithoutResourceId = unattributed > 0 ? unattributed : null
+                    ActivityRecordsWithoutResourceId = unattributed > 0 ? unattributed : null,
+                    ArcAgentStatus = arc, ArcAgentStatusAt = arcAt,
+                    Principals = byObject.Count == 0 ? null : byObject.Values.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ThenBy(p => p.ObjectId, StringComparer.Ordinal).ToArray()
                 },
             // The main target not found, or not readable for lack of permission, is "no result for what was asked".
             ExitCode = verdict == "NotFound" || e.Resource.Status == SourceWords.PermissionDenied
@@ -469,9 +735,23 @@ internal static class ResourceCheck
             return new CheckOperation(decisive.OperationId, decisive.CorrelationId, decisive.OperationName, decisive.Status, outcome,
                 Triage.Tw(decisive.Time), decisive.Caller ?? decisive.ObjectId, decisive.ResourceId,
                 decisive.Error is null ? null : Errors.SafeCode(decisive.Error.Code), timeline.Length)
-                { Time = decisive.Time, Unit = decisive.OperationId is { Length: > 0 } ? "operation" : "event" };
+                { Time = decisive.Time, ObjectId = decisive.ClaimsObjectId, Unit = decisive.OperationId is { Length: > 0 } ? "operation" : "event" };
         })
         .OrderByDescending(o => o.Time).ToArray();
+
+    /// <summary>
+    /// How far apart two times are, in words. Under two hours it is exact to the second, rounded up, so a distance just
+    /// over the 5-minute window is never said as "5 minutes". Longer distances are given in hours or days as "about".
+    /// </summary>
+    internal static string Apart(TimeSpan span)
+    {
+        var seconds = (long)Math.Ceiling(span.TotalSeconds);
+        if (seconds < 60)
+            return "less than 1 minute";
+        if (seconds < 7200)
+            return $"{seconds / 60} minute(s)" + (seconds % 60 == 0 ? "" : $" {seconds % 60} second(s)");
+        return span.TotalHours < 48 ? $"about {Math.Round(span.TotalHours):0} hour(s)" : $"about {Math.Round(span.TotalDays):0} day(s)";
+    }
 
     private static string GapNote(List<string> gaps) => gaps.Count == 0 ? "" : $" Not everything was read: {string.Join("; ", gaps)}.";
 
@@ -496,7 +776,8 @@ internal static class ResourceCheck
         var at = Time(Connectivity.Text(row, "changedAt"));
         return new(at is null ? "time not reported" : Triage.Tw(at.Value), Connectivity.Text(row, "target"), Connectivity.Text(row, "changeType"),
             Empty(Connectivity.Text(row, "changedBy")), Empty(Connectivity.Text(row, "clientType")), Empty(Connectivity.Text(row, "operation")),
-            row.TryGetValue("changedProperties", out var keys) ? keys.Items().Select(k => k.GetString() ?? "").Where(k => k.Length > 0).ToArray() : []);
+            row.TryGetValue("changedProperties", out var keys) ? keys.Items().Select(k => k.GetString() ?? "").Where(k => k.Length > 0).ToArray() : [])
+            { At = at };
     }
 
     private static AlertRecord ReadAlert(Dictionary<string, JsonElement> row)

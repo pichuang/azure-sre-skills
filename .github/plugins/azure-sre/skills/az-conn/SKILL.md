@@ -20,7 +20,7 @@ Read-only. This skill asks one question of Azure: was this pair blocked in the p
 | Time range | No | A number with `m`, `h`, or `d`: `30m`, `2h`, `7d`. The default is `24h`. Turn "過去兩小時" into `2h`. |
 | Protocol | No | Only when the user names one: TCP, UDP, or ICMP. Pass it as `--proto 'tcp'`, `--proto 'udp'`, or `--proto 'icmp'`. Don't add it when the user named none, and don't guess one from the port. |
 
-Take them from the slash command arguments or from the question. If the source or the destination is missing, ask for that one value only and show the example `/az-conn 10.0.1.4 10.0.2.5 443 2h`. Don't ask for anything optional.
+Take them from the slash command arguments or from the question. If the source or the destination is missing, ask for that one value only and show the example `/az-conn 10.0.1.4 10.0.2.5 443 2h`. If both are missing, ask for both in one question. Don't ask for anything optional.
 
 ## 2. Run azops
 
@@ -40,6 +40,8 @@ When you report the result:
 - If the answer says replies would be dropped (next hop None on the return route), put that in the first paragraph as its own sentence. Keep the condition when azops gives one: "if replies go back to the original address" isn't a finding that replies are dropped.
 - An Allow answer, and a "can't tell" answer, cover only the evidence that matches the direction, protocol, time range, and scope asked. Don't say that no Deny was recorded, and don't say that no record could be tied to the path unless azops says so. If azops says Deny row groups were also returned that don't decide, report that count next to the answer; they are in `Basis` or, when the list is long, only in the JSON output.
 - Pass on the hint to give a port only when azops prints it. It doesn't print it for UDP or ICMP, because NSG rules are evaluated for TCP only.
+- When azops says neither address is on a NIC or firewall this sign-in can read, say that once, with the subscriptions it searched, and give its three steps: check the two addresses, check the tenant and subscription of the sign-in, and ask the people who run the other network. Suggest a longer time range only when azops prints that step. It prints it only when a log was really queried.
+- Say "去程和回程路由都查不到" when both routes are `Unknown`; don't translate the sentence about an untranslated source address word for word.
 - An Allow in one layer doesn't show that the connection works. `SuspectedMatch` and `SuspectedAsymmetric` are suspicions; `Unknown` stays unknown.
 
 If a name has several private addresses or two NICs hold the same address, azops lists them. Ask the user to choose, then run again with the chosen IP address or NIC resource ID.
@@ -72,7 +74,9 @@ Use the bash steps on macOS and Linux. On Windows, use the PowerShell steps, in 
 
 Use the first copy that passes the capability check. Don't build or install anything without being asked.
 
-1. The copy in this plugin. Resolve the real folder of this file first, because the skill can be reached through a symlink:
+1. The copy in this plugin. Don't run a command to find it. This file is `<plugin folder>/skills/<skill name>/SKILL.md`, so the plugin's copy is `<plugin folder>/tools/azops/out/azops`: take the folder your tool gave you for this skill, drop its last two parts, and add `tools/azops/out/azops`. Write it as one absolute path with no `..` in it, and go straight to the capability check below with that path. Don't run `cd`, `ls`, `command -v`, or `which` first: the capability check is also the test that the file is there, and each extra command is one more thing the user has to approve.
+
+   If the capability check says there is no such file and the skill folder is under `.github/skills`, the folder is a link into the plugin. Only then resolve the link, and use the folder this prints:
 
    ```bash
    cd -P '<folder that holds this SKILL.md>' && cd -P ../../tools/azops/out && pwd -P
@@ -85,7 +89,7 @@ Use the first copy that passes the capability check. Don't build or install anyt
    ```
 
    If that folder has an executable `azops` (`azops.exe` on Windows), it is a candidate. Call it by that full path.
-2. `azops` on `PATH` is the second candidate. In PowerShell, look for `azops.exe` by that name, so a `.cmd` or `.bat` file is never taken, and call it by the full path this prints:
+2. `azops` on `PATH` is the second candidate. In bash, run the capability check with the bare name `azops`; don't look it up first. In PowerShell, look for `azops.exe` by that name, so a `.cmd` or `.bat` file is never taken, and call it by the full path this prints:
 
    ```powershell
    (Get-Command azops.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -103,13 +107,13 @@ In PowerShell, print the exit code on the next line:
 & '<full path to azops.exe>' preview-capability; "exit code $LASTEXITCODE"
 ```
 
-Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-5`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
+Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-6`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
 
 If no candidate passes, tell the user which copies you tried and what each printed, and that `bash tools/azops/build.sh` in the plugin folder rebuilds azops with the .NET 10 SDK (the first build downloads packages and takes a few minutes). On Windows, `.\tools\azops\build.ps1` run from PowerShell in the plugin folder does the same. Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.
 
 ## Read the result
 
-Run azops once, in text mode, with a tool time limit of at least 180 seconds. It uses the current Azure CLI sign-in and needs no profile. Don't sign in, switch tenants, or change the default subscription.
+Run azops once, in text mode, with a tool time limit of at least 180 seconds. In bash, run it as a command on its own: don't add `; echo`, `&&`, a pipe, or a redirect to it. Your tool reports the exit code, and a command with a second part needs a second approval. It uses the current Azure CLI sign-in and needs no profile. Don't sign in, switch tenants, or change the default subscription.
 
 The exit code says how the run went. The report says what was found. Read both.
 
@@ -123,24 +127,44 @@ The exit code says how the run went. The report says what was found. Read both.
 
 - `PARTIAL:` on the second line: answer from the report, and say in the first sentence that the result isn't final and covers only what was read. A report that already contains a known failure or a Deny keeps that as its first statement; the gap comes second. Never say "no block was recorded", "healthy", or "nothing changed" from a partial report. Only when the report says the time limit passed, you may run the same command once more with the same arguments and `--timeout 10m` added, with a tool time limit above 600 seconds, and answer from that run. If you don't, tell the user to ask again and allow up to 10 minutes, or to use a shorter time range. A source that failed for another reason fails again, so don't rerun for it.
 - `NeedsInput` with a candidate list: show the list as it is (name, type, resource group, subscription, region, and the total) and ask the user to choose one. Never choose for the user, and never use a partial match. After the user chooses, run the same command again with that candidate's resource ID, so the user doesn't retype it.
+- `NeedsInput` with one candidate: azops still didn't choose it, and neither do you. When its next step gives that candidate's resource ID, give the user the slash command with that resource ID filled in, ready to copy, such as `/az-check /subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.Compute/virtualMachines/vm-app-01`, and ask whether that is the one. Use the resource ID and not the name, so that the command reads that resource and no other with the same name. Run it only after the user says yes.
 - `NeedsInput` without candidates: quote the message. "Not found" means not found in the subscriptions this sign-in can read. Don't say the resource doesn't exist.
+- `Similar names (not matches; none was used)`: list at most the three names azops printed and say they are 只是相近 (only similar), not matches. Don't run anything with one of them until the user picks it. When azops prints no such list, don't suggest a name of your own.
 - A resolved name: state the full resource ID, type, resource group, and subscription before the conclusion.
 - An error shows a status and an error code only. Don't guess the cause beyond the hint azops prints. `PermissionDenied` means the service answered 401 or 403; the cause can be a missing role or a network rule such as Private Link, so don't say the user lacks a role unless the error code says so.
 - azops never repeats an unknown option in its error. Don't repeat it either.
 
 ## Write the answer
 
-Answer in the user's language. Use these five headings in this order; in Traditional Chinese they are 結論、依據、還不知道的事、下一步、耗時.
+Write the whole answer in the user's language, the next steps included. azops prints English; translate its sentences and keep their meaning. Leave commands, resource names, IDs, rule names, and times as they are. Use these five headings in this order; in Traditional Chinese they are 結論、依據、還不知道的事、下一步、總耗時.
 
-1. **結論 (Conclusion).** The first sentence answers the question in plain words, taken from the first line under `Conclusion`. Then the other lines.
-2. **依據 (Basis).** The records and settings under `Basis`, and the status of each source under `Sources`.
+1. **結論 (Conclusion).** The first sentence answers the question in plain words, taken from the first line under `Conclusion`. Then the main points of the other lines. Name the subscription or subscriptions azops says it searched or read.
+2. **依據 (Basis).** The records and settings under `Basis`, and the status of each source under `Sources`. Counts belong under 依據, not under 結論.
 3. **還不知道的事 (Still unknown).** Everything under `Still unknown`.
-4. **下一步 (Next steps).** The sentences under `Next steps`, unchanged. Don't write a shell command that contains the user's values. If the user should run something again, give the slash command form.
-5. **耗時 (Elapsed).** The elapsed time azops printed.
+4. **下一步 (Next steps).** What `Next steps` says, in the user's language, with nothing added and nothing left out. Don't write a shell command that contains the user's values. If the user should run something again, give the slash command form.
+5. **總耗時 (Total time).** The time azops printed under `Total time`. It is the whole run of the azops command, from start to report, and not only the time Azure took to answer. It isn't the time the user waited.
+
+Say each fact once. When the same thing is under `Conclusion`, `Basis`, and `Still unknown`, say it where it first belongs and don't repeat it in the other parts.
+
+Give status words in plain words, with the azops word once in brackets the first time:
+
+| azops prints | Say |
+| --- | --- |
+| `Complete` | 每個來源都讀完了（不代表正常，也不代表沒被擋） |
+| `Partial` | 結果不完整 |
+| `Inconclusive`, `Unknown` | 無法判斷 |
+| `NotEvaluated` | 沒有檢查 |
+| `NotLogged` | 沒有送到可以查的紀錄 |
+| `NotApplicable` | 不適用 |
+| `PermissionDenied` | 被拒絕（HTTP 401 或 403） |
+| `QueryFailed` | 查詢失敗 |
+| `notFoundInAzure` | 在可讀的 Azure 範圍內找不到 |
+
+In another language, use the same meanings.
 
 Keep these rules:
 
-- Copy every time, count, rule name, resource ID, caller, protocol, port, and status word from the azops output. Times are already Taiwan time (UTC+8); don't convert them again.
+- Copy every time, count, rule name, resource ID, caller, protocol, port, and status from the azops output. Times are already Taiwan time (UTC+8); don't convert them again.
 - `NotLogged`, `NotEvaluated`, `PermissionDenied`, and `QueryFailed` are four different things. Report each as it is. None of them means "not blocked" or "healthy".
 - Logs and history describe the past. Effective rules, routes, and the current state describe now. Keep them in separate sentences, and never use a past record as the present state.
 - A line under `Basis` that starts with `[does not decide` is listed for reference. Don't use it to change the conclusion.

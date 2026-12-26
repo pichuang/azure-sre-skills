@@ -1,6 +1,6 @@
 ---
 name: az-check
-description: "Check the state of one Azure resource: whether it exists, its provisioning state, Resource Health, recent changes, alerts, and diagnostic settings. Arguments: <resource-id or name> [time range]. Use for /az-check and for questions such as '這台 VM 現在正常嗎', '這個資源最近有人改過嗎', 'is this resource healthy', or 'what changed on this resource'. For a deeper investigation of one failure, use azure-resource-investigate."
+description: "Check the state of one Azure resource: whether it exists, its provisioning state, Resource Health, recent changes and who changed it, alerts, and diagnostic settings. Arguments: <resource-id or name> [time range]. Use for /az-check and for questions such as '這台 VM 現在正常嗎', '這個資源最近有人改過嗎', '誰改過這個資源', 'is this resource healthy', 'what changed on this resource', or 'who changed it'. For a deeper investigation of one failure, use azure-resource-investigate."
 argument-hint: "<resource-id or name> [time range]"
 ---
 
@@ -26,12 +26,19 @@ azops check '<resource-id or name>' [time range]
 ```
 
 - `--type '<namespace/type>'`, `--rg '<resource-group>'`, or `--sub '<subscription-id>'` narrows a name search.
-- `--children` adds child resources, such as VM extensions. It reads the whole resource group, so azops limits the change period to one day at most. Use it only when the user asks about child resources.
+- `--children` adds child resources, such as VM extensions. It reads the whole resource group, so azops limits the change period to one day at most. Use it only when the user asks about child resources, and say in the answer that changes then cover one day.
 - Advisor recommendations aren't alerts. azops doesn't read them, and you shouldn't report them as alerts.
 
 When you report the result:
 
-- Say the resource is healthy only when the verdict is `Healthy`. `AvailableWithFindings`, `FindingsFound (partial coverage)`, and `NoIssueFound (partial coverage)` aren't clean results. Keep the order of azops's first sentence: failed operations first, then alerts marked Fired, then what wasn't read. With `FindingsFound (partial coverage)`, say findings were recorded (有發現); don't call an unconfirmed alert a problem. Don't say "no problem found" when a failure is listed.
+- When the first line under `Conclusion` starts with `Can't yet tell`, start your answer with 「還不能判斷是否健康」 and what is missing, in that order. Don't open with "no problem found" or with anything that reads as healthy. Findings, when there are any, come next, and then the rest of what wasn't read.
+- Who changed it. `Latest change record` and `Latest write or delete with an Activity Log record` are two different things. Report them as two sentences and never merge them: 「最新的變更紀錄」 with its time, what changed, and the account the record is filed under; and 「最近一次有操作紀錄的寫入」 with its time, caller, and status. Don't leave out a write because its status is `Accepted` or another status that isn't final; give the status and say 「未確認是否完成」. `Succeeded`, `Failed`, and `Canceled` are final, so don't add that to them. When azops says the two do not agree, say so in the same paragraph. Then give the callers azops lists, with how many writes and the latest one for each.
+- For the account on a change record, say 「紀錄掛在某某名下」. Never write that someone changed the resource from a change record alone. azops compares the record only with writes and deletes on the same resource. When it says none was logged within 5 minutes, say 「5 分鐘內沒有對應的寫入，不能據此認定是本人修改」, and when it names the nearest write, say 相差幾分鐘 as azops gives it; a change that the platform or an agent on the machine reports is also filed under an account. When azops says a write was logged close to the record, give that write's caller, status, and how far apart they are, and say 「時間接近，不能據此認定是這次操作或本人修改」. When azops says some records have no resource ID, say that "none" covers only the records that name a resource.
+- azops gives a caller a name when it could read one, and shows one application once with its object ID and application ID only when the directory or the request itself shows that the two IDs are one application. Copy that, and never join two IDs yourself: the application ID on a user's request is the program the user signed in to, not the user. When it says two IDs may be the same application, say that and don't decide. When the names couldn't be read, show the IDs; that changes nothing else in the answer.
+- Resource Health that couldn't be read: say that it failed because the subscription has not registered the Microsoft.ResourceHealth resource provider only when azops says so in its first sentence, and pass on its step to ask a subscription administrator. When azops instead reports the registration state on a line of its own, say it as a second fact: the provider isn't registered, and whether that is why the read failed isn't confirmed. In every other case give the status and error code azops printed and say the cause isn't known. Don't suggest registering it, a missing role, or a retry yourself.
+- `NotApplicable` for diagnostic settings means the resource type has none. Say 不適用. It isn't a gap and doesn't make the result incomplete.
+- For an Azure Arc machine, azops prints `Azure Arc agent` with the connection status and the time it last changed. Put it in 結論 as the agent's connection to Azure. It isn't proof that the machine is healthy, so don't call the machine healthy because of it.
+- Say the resource is healthy only when the verdict is `Healthy`. `AvailableWithFindings`, `FindingsFound (partial coverage)`, and `NoIssueFound (partial coverage)` aren't clean results. Keep the order of azops's first sentence: with a gap, that the state can't be told yet; then failed operations, then alerts marked Fired, then what wasn't read. With `FindingsFound (partial coverage)`, say findings were recorded (有發現); don't call an unconfirmed alert a problem. Don't say "no problem found" when a failure is listed.
 - A subnet can't be checked by name, and Resource Graph has no row of its own for a subnet ID, so azops reports it as not confirmed. A Run Command child resource ID is refused; use the VM's ID.
 - azops reads its sources at the same time. When it can't confirm that the resource exists, it still lists what the other sources returned; that list isn't evidence about the resource.
 - Resource Health history isn't the current state. Only the current status says what is true, and it is the state when azops read it. When azops says it started after the cut-off time of the check, report it as the state when read, with its start time; it still decides the verdict.
@@ -68,7 +75,9 @@ Use the bash steps on macOS and Linux. On Windows, use the PowerShell steps, in 
 
 Use the first copy that passes the capability check. Don't build or install anything without being asked.
 
-1. The copy in this plugin. Resolve the real folder of this file first, because the skill can be reached through a symlink:
+1. The copy in this plugin. Don't run a command to find it. This file is `<plugin folder>/skills/<skill name>/SKILL.md`, so the plugin's copy is `<plugin folder>/tools/azops/out/azops`: take the folder your tool gave you for this skill, drop its last two parts, and add `tools/azops/out/azops`. Write it as one absolute path with no `..` in it, and go straight to the capability check below with that path. Don't run `cd`, `ls`, `command -v`, or `which` first: the capability check is also the test that the file is there, and each extra command is one more thing the user has to approve.
+
+   If the capability check says there is no such file and the skill folder is under `.github/skills`, the folder is a link into the plugin. Only then resolve the link, and use the folder this prints:
 
    ```bash
    cd -P '<folder that holds this SKILL.md>' && cd -P ../../tools/azops/out && pwd -P
@@ -81,7 +90,7 @@ Use the first copy that passes the capability check. Don't build or install anyt
    ```
 
    If that folder has an executable `azops` (`azops.exe` on Windows), it is a candidate. Call it by that full path.
-2. `azops` on `PATH` is the second candidate. In PowerShell, look for `azops.exe` by that name, so a `.cmd` or `.bat` file is never taken, and call it by the full path this prints:
+2. `azops` on `PATH` is the second candidate. In bash, run the capability check with the bare name `azops`; don't look it up first. In PowerShell, look for `azops.exe` by that name, so a `.cmd` or `.bat` file is never taken, and call it by the full path this prints:
 
    ```powershell
    (Get-Command azops.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -99,13 +108,13 @@ In PowerShell, print the exit code on the next line:
 & '<full path to azops.exe>' preview-capability; "exit code $LASTEXITCODE"
 ```
 
-Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-5`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
+Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-6`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
 
 If no candidate passes, tell the user which copies you tried and what each printed, and that `bash tools/azops/build.sh` in the plugin folder rebuilds azops with the .NET 10 SDK (the first build downloads packages and takes a few minutes). On Windows, `.\tools\azops\build.ps1` run from PowerShell in the plugin folder does the same. Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.
 
 ## Read the result
 
-Run azops once, in text mode, with a tool time limit of at least 180 seconds. It uses the current Azure CLI sign-in and needs no profile. Don't sign in, switch tenants, or change the default subscription.
+Run azops once, in text mode, with a tool time limit of at least 180 seconds. In bash, run it as a command on its own: don't add `; echo`, `&&`, a pipe, or a redirect to it. Your tool reports the exit code, and a command with a second part needs a second approval. It uses the current Azure CLI sign-in and needs no profile. Don't sign in, switch tenants, or change the default subscription.
 
 The exit code says how the run went. The report says what was found. Read both.
 
@@ -119,24 +128,44 @@ The exit code says how the run went. The report says what was found. Read both.
 
 - `PARTIAL:` on the second line: answer from the report, and say in the first sentence that the result isn't final and covers only what was read. A report that already contains a known failure or a Deny keeps that as its first statement; the gap comes second. Never say "no block was recorded", "healthy", or "nothing changed" from a partial report. Only when the report says the time limit passed, you may run the same command once more with the same arguments and `--timeout 10m` added, with a tool time limit above 600 seconds, and answer from that run. If you don't, tell the user to ask again and allow up to 10 minutes, or to use a shorter time range. A source that failed for another reason fails again, so don't rerun for it.
 - `NeedsInput` with a candidate list: show the list as it is (name, type, resource group, subscription, region, and the total) and ask the user to choose one. Never choose for the user, and never use a partial match. After the user chooses, run the same command again with that candidate's resource ID, so the user doesn't retype it.
+- `NeedsInput` with one candidate: azops still didn't choose it, and neither do you. When its next step gives that candidate's resource ID, give the user the slash command with that resource ID filled in, ready to copy, such as `/az-check /subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.Compute/virtualMachines/vm-app-01`, and ask whether that is the one. Use the resource ID and not the name, so that the command reads that resource and no other with the same name. Run it only after the user says yes.
 - `NeedsInput` without candidates: quote the message. "Not found" means not found in the subscriptions this sign-in can read. Don't say the resource doesn't exist.
+- `Similar names (not matches; none was used)`: list at most the three names azops printed and say they are 只是相近 (only similar), not matches. Don't run anything with one of them until the user picks it. When azops prints no such list, don't suggest a name of your own.
 - A resolved name: state the full resource ID, type, resource group, and subscription before the conclusion.
 - An error shows a status and an error code only. Don't guess the cause beyond the hint azops prints. `PermissionDenied` means the service answered 401 or 403; the cause can be a missing role or a network rule such as Private Link, so don't say the user lacks a role unless the error code says so.
 - azops never repeats an unknown option in its error. Don't repeat it either.
 
 ## Write the answer
 
-Answer in the user's language. Use these five headings in this order; in Traditional Chinese they are 結論、依據、還不知道的事、下一步、耗時.
+Write the whole answer in the user's language, the next steps included. azops prints English; translate its sentences and keep their meaning. Leave commands, resource names, IDs, rule names, and times as they are. Use these five headings in this order; in Traditional Chinese they are 結論、依據、還不知道的事、下一步、總耗時.
 
-1. **結論 (Conclusion).** The first sentence answers the question in plain words, taken from the first line under `Conclusion`. Then the other lines.
-2. **依據 (Basis).** The records and settings under `Basis`, and the status of each source under `Sources`.
+1. **結論 (Conclusion).** The first sentence answers the question in plain words, taken from the first line under `Conclusion`. Then the main points of the other lines. Name the subscription or subscriptions azops says it searched or read.
+2. **依據 (Basis).** The records and settings under `Basis`, and the status of each source under `Sources`. Counts belong under 依據, not under 結論.
 3. **還不知道的事 (Still unknown).** Everything under `Still unknown`.
-4. **下一步 (Next steps).** The sentences under `Next steps`, unchanged. Don't write a shell command that contains the user's values. If the user should run something again, give the slash command form.
-5. **耗時 (Elapsed).** The elapsed time azops printed.
+4. **下一步 (Next steps).** What `Next steps` says, in the user's language, with nothing added and nothing left out. Don't write a shell command that contains the user's values. If the user should run something again, give the slash command form.
+5. **總耗時 (Total time).** The time azops printed under `Total time`. It is the whole run of the azops command, from start to report, and not only the time Azure took to answer. It isn't the time the user waited.
+
+Say each fact once. When the same thing is under `Conclusion`, `Basis`, and `Still unknown`, say it where it first belongs and don't repeat it in the other parts.
+
+Give status words in plain words, with the azops word once in brackets the first time:
+
+| azops prints | Say |
+| --- | --- |
+| `Complete` | 每個來源都讀完了（不代表正常，也不代表沒被擋） |
+| `Partial` | 結果不完整 |
+| `Inconclusive`, `Unknown` | 無法判斷 |
+| `NotEvaluated` | 沒有檢查 |
+| `NotLogged` | 沒有送到可以查的紀錄 |
+| `NotApplicable` | 不適用 |
+| `PermissionDenied` | 被拒絕（HTTP 401 或 403） |
+| `QueryFailed` | 查詢失敗 |
+| `notFoundInAzure` | 在可讀的 Azure 範圍內找不到 |
+
+In another language, use the same meanings.
 
 Keep these rules:
 
-- Copy every time, count, rule name, resource ID, caller, protocol, port, and status word from the azops output. Times are already Taiwan time (UTC+8); don't convert them again.
+- Copy every time, count, rule name, resource ID, caller, protocol, port, and status from the azops output. Times are already Taiwan time (UTC+8); don't convert them again.
 - `NotLogged`, `NotEvaluated`, `PermissionDenied`, and `QueryFailed` are four different things. Report each as it is. None of them means "not blocked" or "healthy".
 - Logs and history describe the past. Effective rules, routes, and the current state describe now. Keep them in separate sentences, and never use a past record as the present state.
 - A line under `Basis` that starts with `[does not decide` is listed for reference. Don't use it to change the conclusion.

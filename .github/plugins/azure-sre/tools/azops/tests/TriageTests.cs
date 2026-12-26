@@ -32,10 +32,30 @@ internal sealed class FakeReader : IAzureReader
         return doc.RootElement.Clone().EnumerateArray().ToArray();
     }
 
+    public Subscription[] Subscriptions { get; set; } = new Subscription[3];
+    /// <summary>Decides the first page per query. Null falls back to Page.</summary>
+    public Func<KqlQuery, GraphFirstPage?>? PageFor { get; set; }
+    public Func<ArmRead, JsonElement> ArmGet { get; set; } = _ => default;
+    public Func<string[], JsonElement[]> Directory { get; set; } = _ => [];
+    public List<string[]> DirectoryRequests { get; } = [];
+
     public Task<Subscription[]> SubscriptionsAsync(CancellationToken ct)
     {
         Calls.Add("subscriptions");
-        return Task.FromResult(new Subscription[3]);
+        return Task.FromResult(Subscriptions);
+    }
+
+    public Task<JsonElement> ArmGetAsync(ArmRead request, CancellationToken ct)
+    {
+        Calls.Add($"armget:{request.Path}");
+        return Task.FromResult(ArmGet(request));
+    }
+
+    public Task<JsonElement[]> DirectoryObjectsAsync(string[] ids, CancellationToken ct)
+    {
+        Calls.Add("directory");
+        DirectoryRequests.Add(ids);
+        return Task.FromResult(Directory(ids));
     }
 
     public Task<GraphFirstPage> GraphFirstPageAsync(KqlQuery query, string[] subscriptions, CancellationToken ct)
@@ -43,7 +63,7 @@ internal sealed class FakeReader : IAzureReader
         Calls.Add("graph:" + query.Name);
         Queries.Add(query);
         Scopes.Add((query.Name, subscriptions));
-        return Task.FromResult(Page);
+        return Task.FromResult(PageFor?.Invoke(query) ?? Page);
     }
 
     public Task<IReadOnlyList<Dictionary<string, JsonElement>>> GraphAllAsync(KqlQuery query, string[] subscriptions, CancellationToken ct)
@@ -265,7 +285,7 @@ public partial class TriageTests
     public void EveryEmbeddedQueryLoadsAndRefusesUnboundParameters()
     {
         var names = Kql.Names.ToArray();
-        Assert.Equal(15, names.Length);
+        Assert.Equal(17, names.Length);
         foreach (var name in names)
         {
             var template = Kql.Template(name);
@@ -449,7 +469,8 @@ public partial class TriageTests
 
         var unseen = ConnEvaluator.Evaluate(Evidence(nics: false), false);
         Assert.Equal(("Unknown", "Unknown"), (Details(unseen).Routes, Details(unseen).Current));
-        Assert.Contains(unseen.Unknown, u => u.StartsWith("The destination 10.0.2.5 is not on a NIC", StringComparison.Ordinal));
+        // Both ends have the same gap, so it is said once for both.
+        Assert.Contains(unseen.Unknown, u => u.StartsWith("Neither the source 10.0.1.4 nor the destination 10.0.2.5 is on a NIC", StringComparison.Ordinal));
 
         var dropped = ConnEvaluator.Evaluate(Evidence(srcRoute: RouteJson("10.0.2.0/24", "None")), false);
         Assert.Equal("WouldBlock", Details(dropped).Current);
@@ -551,7 +572,7 @@ public partial class TriageTests
         var report = ResourceCheck.Evaluate(Check(), false);
         Assert.Equal("Healthy", report.Verdict);
         Assert.StartsWith("No problem found with vm-app-01: it exists, provisioningState is Succeeded, Resource Health reports Available when read", report.Answer);
-        Assert.Contains(report.Conclusion, c => c.Contains("Changes in the last 7d (2026-11-29 12:00:00 to 2026-12-06 12:00:00): 0 Activity Log operation(s) with an operation ID (0 succeeded, 0 failed, 0 not finished or with another status); 0 Resource Graph change record(s)."));
+        Assert.Contains(report.Basis, c => c.Contains("Changes in the last 7d (2026-11-29 12:00:00 to 2026-12-06 12:00:00): 0 Activity Log operation(s) with an operation ID (0 succeeded, 0 failed, 0 not finished or with another status); 0 Resource Graph change record(s)."));
         Assert.Contains("no alert marked Fired can be read as the current state.", report.Answer);
         Assert.Contains(report.Conclusion, c => c.Contains("child resources were not checked"));
         Assert.Contains(report.Unknown, u => u.Contains("Advisor recommendations are not alerts"));
@@ -563,11 +584,12 @@ public partial class TriageTests
     {
         var report = ResourceCheck.Evaluate(Check(healthOutcome: new(SourceWords.QueryFailed, null, "HTTP 409"), activity: null), false);
         Assert.Equal("NoIssueFound (partial coverage)", report.Verdict);
-        Assert.Contains("this is not a clean result: Resource Health could not be read; the Activity Log could not be read", report.Answer);
+        Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy: Resource Health could not be read; the Activity Log could not be read", report.Answer);
         Assert.Equal((int)ExitCode.Failure, report.ExitCode);
         Assert.Contains(report.Sources, s => s.Source == "Activity Log" && s.Status == SourceWords.PermissionDenied);
         Assert.Contains(report.NextSteps, s => s.Contains("Monitoring Reader"));
-        Assert.DoesNotContain(report.Conclusion, c => c.StartsWith("Changes in the last", StringComparison.Ordinal));
+        Assert.DoesNotContain(report.Basis, c => c.StartsWith("Changes in the last", StringComparison.Ordinal));
+        Assert.DoesNotContain(report.Conclusion, c => c.StartsWith("Latest write or delete", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -592,7 +614,7 @@ public partial class TriageTests
         Assert.Equal("Unhealthy", report.Verdict);
         Assert.Contains("its provisioningState is Failed; Resource Health reported Unavailable since 2026-12-06 09:00:00 when it was read", report.Answer);
         Assert.Contains(report.Basis, b => b == "Activity Log event without an operation ID: Microsoft.Compute/virtualMachines/write, status Failed, by 00000000-0000-0000-0000-0000000000bb, at 2026-12-05 11:00:00, error code Conflict");
-        Assert.Contains(report.Conclusion, c => c.Contains("0 Activity Log operation(s) with an operation ID (0 succeeded, 0 failed, 0 not finished or with another status); " +
+        Assert.Contains(report.Basis, c => c.Contains("0 Activity Log operation(s) with an operation ID (0 succeeded, 0 failed, 0 not finished or with another status); " +
             "1 Activity Log event(s) without an operation ID (0 succeeded, 1 failed, 0 not finished or with another status), which are single log events and not a number of operations"));
         Assert.Contains("1 event(s) without an operation ID have the status Failed in the last 7d", report.Answer);
 
@@ -722,7 +744,10 @@ public partial class TriageTests
         await Assert.ThrowsAsync<UsageException>(() => Run(new FakeReader(), "run", Rg));
         await Assert.ThrowsAsync<UsageException>(() => Run(new FakeReader(), "run", Rg, "--script", "a", "--file", "b"));
         await Assert.ThrowsAsync<UsageException>(() => Run(new FakeReader(), "run", Rg, "extra", "--script", "a"));
-        await Assert.ThrowsAsync<UsageException>(() => Run(new FakeReader(), "run", Workspace, "--script", "a"));
+        // A resource ID of another type is a report that names the type, and nothing is read.
+        var (other, azure) = await Run(new FakeReader(), "run", Workspace, "--script", "a");
+        Assert.Equal((RunPreview.TypeUnsupported, (int)ExitCode.Validation), (other.Verdict, other.ExitCode));
+        Assert.Empty(azure.Calls);
     }
 
     [Fact]
@@ -735,7 +760,7 @@ public partial class TriageTests
         Assert.EndsWith("/effectiveNetworkSecurityGroups?api-version=2024-05-01", ArmRead.EffectiveNsgs(NicA).Path);
         // ArmRead has no public constructor and IAzureReader has no write method.
         Assert.Empty(typeof(ArmRead).GetConstructors());
-        Assert.Equal(["ArmListAsync", "get_GraphScopeLimited", "GraphAllAsync", "GraphFirstPageAsync", "LogsAsync", "SubscriptionsAsync"],
+        Assert.Equal(["ArmGetAsync", "ArmListAsync", "DirectoryObjectsAsync", "get_GraphScopeLimited", "GraphAllAsync", "GraphFirstPageAsync", "LogsAsync", "SubscriptionsAsync"],
             typeof(IAzureReader).GetMethods().Select(m => m.Name).Order());
     }
 
@@ -770,7 +795,7 @@ public partial class TriageTests
     public void TextOutputAlwaysHasTheSameSectionsInTheSameOrder()
     {
         var text = Render(ConnEvaluator.Evaluate(Evidence([Coverage(), Leg("conn-fw-network", FwRow("Deny", 42))]), false));
-        var positions = new[] { "azops conn | Complete | Taiwan time (UTC+8)", "\nConclusion\n", "\nBasis\n", "  Sources\n", "\nStill unknown\n", "\nNext steps\n", "\nElapsed\n" }
+        var positions = new[] { "azops conn | Complete | Taiwan time (UTC+8)", "\nConclusion\n", "\nBasis\n", "  Sources\n", "\nStill unknown\n", "\nNext steps\n", "\nTotal time\n" }
             .Select(s => text.IndexOf(s, StringComparison.Ordinal)).ToArray();
         Assert.DoesNotContain(-1, positions);
         Assert.Equal(positions.Order(), positions);

@@ -8,12 +8,12 @@ Before you answer an Azure operations question, find its type in the table and l
 | Question type | Skill and first command |
 | --- | --- |
 | `/az-conn`, or whether traffic between two addresses was blocked, or whether the two routes differ | `az-conn`. Run `azops conn <src-ip> <dst-ip> [port] [window]` once. The port is optional. |
-| `/az-check`, or whether one resource is healthy, or what changed on it recently | `az-check`. Run `azops check <resource-id or name> [window]` once. |
+| `/az-check`, or whether one resource is healthy, or what changed on it recently, or who changed it | `az-check`. Run `azops check <resource-id or name> [window]` once. Report the latest change record and the latest logged write as two sentences, in the skill's wording. |
 | `/az-run`, or a preview of a script before it runs on VMs | `az-run`. Run `azops run <VM or scope> --file <script>` once. It only previews. |
 | `/az-help`, or which azure-sre commands exist | `az-help` |
 | A machine can't reach an FQDN, DNS or TLS fails, or a proxy blocks traffic | `azure-net-debug`. For firewall denials across many sources, start with `azops fw-deny --subscription <subscription-id> --since <window>`, and add `--fqdn <name>`, or `--dst <ip>` and `--port <n>`, to narrow it. `azops net-path` runs a probe inside the VM, so don't start with it. Run it only after the user approves that step separately. |
 | Sign-in failures, AADSTS errors, MFA, Conditional Access, SigninLogs | `entra-signin-debug` |
-| What happened to a resource, who changed it, Failed or faulted state, policy changes | `azure-resource-investigate`. Confirm the resource exists, then start with `azops changes <resource-id> --subscription <subscription-id> --days <n>`. For child resources, use `azops check <resource-id> --children`, which covers one day. |
+| What happened to a resource, why an operation failed, Failed or faulted state, policy changes | `azure-resource-investigate`. Confirm the resource exists, then start with `azops changes <resource-id> --subscription <subscription-id> --days <n>`. For child resources, use `azops check <resource-id> --children`, which covers one day. |
 | Daily health checks, VM or Heartbeat status, Service Health, certificate expiration, costs, backups | `azure-daily-ops`. For firewall health, start with `azops fw-deny --subscription <subscription-id> --since 24h`. |
 | Resource Graph inventory, KQL, VM status | `azops` |
 | The user asks to update a skill, save a lesson, or fix the routing after an answer went wrong | `update-skill` |

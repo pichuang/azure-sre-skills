@@ -238,7 +238,7 @@ public partial class TriageTests
         // Started and Succeeded with one operation ID are one operation. The two events without one stay two events.
         Assert.Equal((1, 0, 2, 1), (details.ActivityOperations, details.FailedOperations, details.ActivityEventsWithoutOperationId, details.FailedEventsWithoutOperationId));
         Assert.Equal(["event", "event", "operation"], details.Operations.Select(o => o.Unit).ToArray());
-        Assert.Contains(report.Conclusion, c => c.Contains("1 Activity Log operation(s) with an operation ID (1 succeeded, 0 failed, 0 not finished or with another status); " +
+        Assert.Contains(report.Basis, c => c.Contains("1 Activity Log operation(s) with an operation ID (1 succeeded, 0 failed, 0 not finished or with another status); " +
             "2 Activity Log event(s) without an operation ID (1 succeeded, 1 failed, 0 not finished or with another status), which are single log events and not a number of operations"));
         Assert.Contains("1 event(s) without an operation ID have the status Failed in the last 7d", report.Answer);
         Assert.DoesNotContain("operation(s) failed", report.Answer);

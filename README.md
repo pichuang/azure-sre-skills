@@ -1,6 +1,21 @@
 # Azure SRE Skills
 
-Azure SRE Skills gives Azure operators five read-only skills for routine checks and incident triage in GitHub Copilot, plus an `update-skill` skill that turns lessons from a conversation into skill edits. Use them to route questions to the right diagnostic workflow and gather evidence. In a GitHub Copilot benchmark of eight Azure operations questions, adding skills, routing, and prewritten scenario commands raised `gpt-6.2-sol` accuracy from 0.59 to 0.66 and improved correct skill selection from 3/8 to 8/8.
+Azure SRE Skills gives Azure operators ten skills for GitHub Copilot CLI and Claude Code: four preview slash commands, five read-only diagnostic skills for routine checks and incident triage, and an `update-skill` skill that turns lessons from a conversation into skill edits. Use them to route questions to the right diagnostic workflow and gather evidence. In a GitHub Copilot benchmark of eight Azure operations questions, adding skills, routing, and prewritten scenario commands raised `gpt-6.2-sol` accuracy from 0.59 to 0.66 and improved correct skill selection from 3/8 to 8/8.
+
+## Commands
+
+The four preview commands are the quickest way in. They only read from Azure, use your current `az login`, and need no profile. To set them up, see [Try the preview commands](#try-the-preview-commands).
+
+| Command | Use it to | Example |
+| --- | --- | --- |
+| `/az-conn <src> <dst> [port] [time range]` | Find out whether traffic between two ends was blocked and whether the two routes differ | `/az-conn 10.0.1.4 10.0.2.5 443 2h` |
+| `/az-check <resource-id or name> [time range]` | See the state of one resource: exists, health, recent changes and who changed it, alerts, diagnostic settings | `/az-check vm-app-01 7d` |
+| `/az-run <VM or scope> <script>` | Preview a script for Azure VMs: targets, risk category, expected time. It never runs anything | `/az-run vm-app-01 systemctl status nginx` |
+| `/az-help [command]` | List the commands with usage and examples | `/az-help` |
+
+- For `/az-conn`, an IPv4 address is preferred for each end. A VM or NIC name or resource ID also works.
+- You can ask in your own words instead. When you do, say "Azure" in the question, for example 「這台 Azure VM 現在健康嗎」 or 「誰改過 Azure 上的 vm-app-01」. Without it, an assistant that has other tools installed may look somewhere else.
+- The other six skills are listed under [Skills](#skills).
 
 ## Quick start
 
@@ -136,27 +151,64 @@ The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. T
    copilot --plugin-dir "$PWD/.github/plugins/azure-sre"
    ```
 
-   When Copilot asks for permission to run `azops`, allow it. The skills run nothing else.
+   When Copilot asks for permission to run `azops`, allow it. `/az-conn`, `/az-check`, and `/az-help` run nothing else. `/az-run` also runs `mktemp`, `chmod`, `rm`, and `rmdir`, and writes one file, to keep the script in a private temporary folder while it previews it. To use Claude Code instead, see [Use the preview commands in Claude Code](#use-the-preview-commands-in-claude-code).
 
-3. Type a command, or ask in your own words:
+3. Type one of the [commands](#commands), or ask in your own words.
 
-   | Command | Example |
-   | --- | --- |
-   | `/az-conn <src-ip> <dst-ip> [port] [time range]` | `/az-conn 10.0.1.4 10.0.2.5 443 2h` |
-   | `/az-check <resource-id or name> [time range]` | `/az-check vm-app-01 7d` |
-   | `/az-run <VM or scope> <script>` | `/az-run vm-app-01 systemctl status nginx` |
-   | `/az-help [command]` | `/az-help` |
-
-Each answer has five parts: conclusion, basis, what is still unknown, next steps, and elapsed time. A source that wasn't logged, wasn't evaluated, was denied, or failed is reported as such and never as "not blocked" or "healthy".
+Each answer has five parts: conclusion, basis, what is still unknown, next steps, and total time. Total time is how long the `azops` command ran, not only the time Azure took; the assistant needs more time than that to answer. A source that wasn't logged, wasn't evaluated, was denied, or failed is reported as such and never as "not blocked" or "healthy".
 
 What to expect:
 
 - Addresses, names, resource IDs, ports, and time ranges may use letters, digits, and `/ . _ - ( )` only. A value with any other character isn't run, and the skill asks for it again. Write IP addresses without leading zeros.
 - The skills use `azops` only when it prints the capability ID they expect (`azops preview-capability`). The first time, and after you update the plugin, run the build in step 1; an older `azops` in the plugin folder or on `PATH` is refused. If no copy passes, the skill says so and stops. It doesn't fall back to other queries.
 - If you name a protocol (TCP, UDP, or ICMP), `/az-conn` answers from records of that protocol only.
+- `/az-check` reads the resource itself. Ask for its child resources too, such as VM extensions, and the skill adds `--children`. That reads the whole resource group, so the change period then covers one day at most.
+- `/az-check` reports the latest change record and the latest write in the Activity Log as two separate sentences. The account on a change record is where the record is filed; it doesn't show who made the change.
+- `/az-run` only supports Azure VMs. For another kind of resource, such as an Azure Arc machine, it says what it found, and it still reports the script's risk category.
+- Three sets of subscriptions aren't the same thing. The subscriptions your sign-in can read are the widest set. The subscriptions searched are the ones a name or an address was looked up in: all of the first set, or the one you named. The subscriptions an answer can name are those whose display names could be listed; when they couldn't, the answer gives the number only. The JSON output of `azops` has the subscription ID of each resource it names, not a list of every subscription searched.
 - If a source fails or the 150-second time limit passes, the answer starts by saying it isn't final. Ask again and allow up to 10 minutes, or use a shorter time range.
 - `/az-run` reports the script's line count, size, SHA-256, and risk categories. It never shows the script text. It keeps the script in a private temporary folder outside the repository and removes it afterwards; if it can't, it tells you where the file is.
  See the [azops reference](.github/plugins/azure-sre/tools/azops/README.md#preview-commands-conn-check-run).
+
+### Use the preview commands in Claude Code
+
+The plugin has no Claude Code manifest, so load its folder for one session. Build `azops` first, as in step 1 above:
+
+```bash
+claude --plugin-dir "$PWD/.github/plugins/azure-sre"
+```
+
+Claude Code lists the commands with the plugin's name in front: `/azure-sre:az-conn`, `/azure-sre:az-check`, `/azure-sre:az-run`, and `/azure-sre:az-help`.
+
+Claude Code asks before it runs each shell command. To let `/az-conn` and `/az-check` run without a question, allow the three read-only subcommands they use, and not the whole executable. Put this in `.claude/settings.local.json` in the folder where you start Claude Code, and replace `<plugin-path>` with the absolute path of `.github/plugins/azure-sre` in your clone:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash('<plugin-path>/tools/azops/out/azops' preview-capability)",
+      "Bash('<plugin-path>/tools/azops/out/azops' conn *)",
+      "Bash('<plugin-path>/tools/azops/out/azops' check *)"
+    ]
+  }
+}
+```
+
+The skills call `azops` by that full path inside single quotes, so the rules have the quotes too. Each rule covers one subcommand of that one executable. They don't cover `az`, another copy of `azops`, a command joined with `&&` or `|`, or the other subcommands: `runcmd` and `net-path` send commands to VMs, so Claude Code still asks before it runs them.
+
+These rules were tried with Claude Code 2.1 on macOS, in `claude -p` with no other settings: `/az-check` and a plain-language `/az-conn` question ran with no command refused, and `azops runcmd --help` and `azops net-path --help` were refused. They haven't been tried on Linux or Windows, and on Windows the executable is `azops.exe`, so the rules need that name. If Claude Code still asks, approve each command as it comes; don't widen the rule to every argument.
+
+`/az-run` needs more than those rules, because it keeps the script in a private temporary folder while it previews it:
+
+| Step | What Claude Code asks to run |
+| --- | --- |
+| Make the folder | `mktemp` and `chmod`, in one command with `cd` and `pwd` |
+| Write the script | A file named `script.txt` in that folder, outside your project, written with the file tool |
+| Limit the file | `chmod` |
+| Preview | `azops run` |
+| Clean up | `rm` and `rmdir` |
+
+None of these is in the settings above, on purpose: a rule that allows `rm` or `chmod` for every path is wider than these commands need. With `claude -p` and only the settings above, `/az-run` stopped at the first step in our test, before the preview, and said so. `/az-run` hasn't been tried in an interactive session of Claude Code: we expect it to ask for each step in the table, and the skill tells it to report where the script file is when the cleanup is refused, but neither was observed.
 
 ## Install the plugin
 
@@ -245,7 +297,7 @@ To load the plugin for one Copilot CLI session, run `copilot --plugin-dir '<extr
 
 ### Verify the offline installation
 
-In Copilot CLI, run `copilot plugin list` if you installed the plugin. Run `copilot skill list` and confirm that all six skills are available.
+In Copilot CLI, run `copilot plugin list` if you installed the plugin. Run `copilot skill list` and confirm that all ten skills are available.
 
 Offline installation covers the skill files. To use them for diagnostics, you still need access to the model endpoint and the relevant Azure management endpoints.
 
@@ -256,7 +308,7 @@ copilot plugin list
 copilot skill list
 ```
 
-Confirm that `azure-sre` is enabled in the plugin list. In the skill list, check that the six names below appear under the **Plugin** source. If you already have a personal skill with the same name, keep it and check which source Copilot displays.
+Confirm that `azure-sre` is enabled in the plugin list. In the skill list, check that the ten names under [Skills](#skills) appear under the **Plugin** source. If you already have a personal skill with the same name, keep it and check which source Copilot displays.
 
 ## Add the routing instructions
 
@@ -284,6 +336,7 @@ Grant the read-only roles needed for each query. Manage Azure RBAC, Entra direct
 
 | Skill | Recommended roles and scopes |
 | --- | --- |
+| `az-conn`, `az-check`, `az-run` | Use `Reader` on the subscriptions that hold the resources; it covers Resource Graph, Resource Health, the Activity Log, alerts, and diagnostic settings. For `/az-conn`, add `Log Analytics Reader` on the workspaces that hold the firewall and Traffic Analytics logs. Effective routes and effective NSG rules need the `effectiveRouteTable/action` and `effectiveNetworkSecurityGroups/action` permissions on the NIC, which `Reader` doesn't include; without them `/az-conn` reports those two sources as denied and still answers from the logs. Names for the callers in `/az-check` come from Microsoft Graph, which needs a Microsoft Graph permission to read directory objects; that is granted apart from Azure roles, and `Reader` doesn't include it. Without it, IDs are shown and nothing else in the answer changes. |
 | `azops` | Use `Reader` on the target Azure resources. To query firewall or other logs, add `Log Analytics Reader` on the workspace. |
 | `azure-daily-ops` | Use `Reader` on the target subscription or resource group and `Log Analytics Reader` for logs. For costs, backups, or Key Vault metadata, use `Cost Management Reader`, `Backup Reader`, or `Key Vault Reader` at the appropriate scope. |
 | `azure-net-debug` | Use `Reader` on the target network resources and `Log Analytics Reader` on the workspace. Effective routes, effective NSGs, and Network Watcher may require additional permissions for specific diagnostic actions. |

@@ -59,8 +59,9 @@ public partial class TriageTests
         // Neither event has an operation ID, so both are counted as events and none as an operation.
         Assert.Equal((0, 0, 2, 1), (details.ActivityOperations, details.FailedOperations, details.ActivityEventsWithoutOperationId, details.FailedEventsWithoutOperationId));
         // The success is not swallowed, and its time and caller are those of that one event.
-        Assert.Contains(report.Conclusion, c => c.Contains("1 succeeded, 1 failed") &&
-            c.Contains("Latest successful write or delete event: Microsoft.Compute/virtualMachines/write by 00000000-0000-0000-0000-0000000000bb at 2026-12-05 12:00:00"));
+        Assert.Contains(report.Basis, c => c.Contains("1 succeeded, 1 failed"));
+        Assert.Contains(report.Conclusion, c =>
+            c.Contains("Latest write or delete with an Activity Log record: Microsoft.Compute/virtualMachines/write by 00000000-0000-0000-0000-0000000000bb at 2026-12-05 12:00:00, status Succeeded."));
     }
 
     [Fact]
@@ -142,7 +143,7 @@ public partial class TriageTests
     {
         var report = ResourceCheck.Evaluate(Check(health: "[]"), false);
         Assert.Equal((TriageReport.Complete, "NoIssueFound (partial coverage)"), (report.Status, report.Verdict));
-        Assert.Contains("this is not a clean result: Resource Health returned no current status", report.Answer);
+        Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy: Resource Health returned no current status", report.Answer);
         Assert.Contains("COMPLETE: every planned read finished. That describes the run, not the result; read the conclusion.", Render(report));
         Assert.Contains("Complete means every planned read finished. It does not mean healthy or not blocked.", TriageArgs.Help);
     }
@@ -387,11 +388,11 @@ public partial class TriageTests
     [Fact]
     public async Task CapabilityIdIsFixedAndPrintedByItsOwnCommand()
     {
-        Assert.Equal("azure-sre-preview-5", TriageArgs.Capability);
+        Assert.Equal("azure-sre-preview-6", TriageArgs.Capability);
         Assert.True(TriageArgs.Handles([TriageArgs.CapabilityCommand]));
         using var writer = new StringWriter();
         Assert.Equal(0, await Triage.RunAsync(["preview-capability"], writer, CancellationToken.None));
-        Assert.Equal("azure-sre-preview-5", writer.ToString().Trim());
+        Assert.Equal("azure-sre-preview-6", writer.ToString().Trim());
         await Assert.ThrowsAsync<UsageException>(() => Triage.RunAsync(["preview-capability", "x"], writer, CancellationToken.None));
     }
 

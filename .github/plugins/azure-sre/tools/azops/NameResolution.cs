@@ -9,7 +9,11 @@ internal sealed record ResolutionScope(int? SubscriptionsSearched, bool Complete
 internal sealed record Resolution(string Input, string InputKind, string? Match, string ResourceId, string? Type,
     string? ResourceGroup, string? SubscriptionId, string? Location, ResolutionScope? Scope);
 internal sealed record NameIssue(string Code, string? Reason, string Message, Candidate[] Candidates, int TotalCandidates,
-    ResolutionScope? Scope);
+    ResolutionScope? Scope)
+{
+    /// <summary>Not found only: up to 3 names that are close to the input. They are not matches and are never used.</summary>
+    public Candidate[]? Similar { get; init; }
+}
 internal sealed record NameFilter(string[]? Types = null, string? TypeText = null, string? ResourceGroup = null,
     string? Subscription = null);
 
@@ -29,6 +33,9 @@ internal static class NameResolver
     // A part never starts with a hyphen, so a name cannot look like an option.
     private const string Part = @"[A-Za-z0-9._(][A-Za-z0-9._()\-]{0,127}";
     private static readonly Regex NamePattern = new($@"\A{Part}(/{Part})?\z", RegexOptions.CultureInvariant);
+
+    /// <summary>True for a name that may be typed as input: the check a suggested name must pass before it is shown in a command.</summary>
+    public static bool IsPlainName(string name) => NamePattern.IsMatch(name);
 
     public static bool LooksLikeId(string input) => input.StartsWith("/subscriptions/", StringComparison.OrdinalIgnoreCase);
 
@@ -81,13 +88,63 @@ internal static class NameResolver
 
     public static KqlQuery Query(string name, NameFilter filter)
     {
+        var (typeClause, rgClause) = Clauses(filter);
+        return Kql.Load("resolve-name", ("name", Kql.Str(name.ToLowerInvariant())), ("typeClause", typeClause), ("rgClause", rgClause));
+    }
+
+    private static (string Type, string Group) Clauses(NameFilter filter)
+    {
         var typeClause = filter.Types is { Length: > 0 } types
             ? $"type in~ ({string.Join(", ", types.Select(t => Kql.Str(t.ToLowerInvariant())))})"
             : filter.TypeText is { } text
                 ? text.Contains('/') ? $"type =~ {Kql.Str(text.ToLowerInvariant())}" : $"tolower(type) contains {Kql.Str(text.ToLowerInvariant())}"
                 : "true";
         var rgClause = filter.ResourceGroup is { } rg ? $"resourceGroup =~ {Kql.Str(rg.ToLowerInvariant())}" : "true";
-        return Kql.Load("resolve-name", ("name", Kql.Str(name.ToLowerInvariant())), ("typeClause", typeClause), ("rgClause", rgClause));
+        return (typeClause, rgClause);
+    }
+
+    public const int MaxSimilar = 3;
+
+    /// <summary>
+    /// Up to three names close to one that was not found, by edit distance. They are shown as similar and never
+    /// used. A failed search returns null: it changes the suggestions and nothing else.
+    /// </summary>
+    internal static async Task<Candidate[]?> SimilarAsync(TriageContext context, string input, NameFilter filter, string[] scope)
+    {
+        var wanted = input.Split('/')[^1].ToLowerInvariant();
+        if (wanted.Length < 3)
+            return null;
+        var (typeClause, rgClause) = Clauses(filter);
+        var query = Kql.Load("resolve-similar", ("head", Kql.Str(wanted[..3])), ("tail", Kql.Str(wanted[^3..])),
+            ("typeClause", typeClause), ("rgClause", rgClause));
+        var page = await context.OptionalAsync(t => context.Azure.GraphFirstPageAsync(query, scope, t));
+        if (!page.Ok)
+            return null;
+        var limit = Math.Max(2, wanted.Length / 4);
+        var near = page.Value!.Rows.Select(ReadCandidate).Where(c => c.Name.Length > 0)
+            .Select(c => (Candidate: c with { Match = "similar" }, Distance: Distance(wanted, c.Name.Split('/')[^1].ToLowerInvariant())))
+            .Where(c => c.Distance > 0 && c.Distance <= limit)
+            .OrderBy(c => c.Distance).ThenBy(c => c.Candidate.Name, StringComparer.OrdinalIgnoreCase)
+            .DistinctBy(c => c.Candidate.Id.ToLowerInvariant()).Take(MaxSimilar).Select(c => c.Candidate).ToArray();
+        return near.Length == 0 ? null : near;
+    }
+
+    // Edit distance: the number of single-character insertions, deletions and replacements between two names.
+    internal static int Distance(string a, string b)
+    {
+        var row = Enumerable.Range(0, b.Length + 1).ToArray();
+        for (var i = 1; i <= a.Length; i++)
+        {
+            var diagonal = row[0];
+            row[0] = i;
+            for (var j = 1; j <= b.Length; j++)
+            {
+                var above = row[j];
+                row[j] = Math.Min(Math.Min(row[j] + 1, row[j - 1] + 1), diagonal + (a[i - 1] == b[j - 1] ? 0 : 1));
+                diagonal = above;
+            }
+        }
+        return row[b.Length];
     }
 
     /// <summary>Resolves a validated resource ID or name. Never guesses between candidates.</summary>
@@ -103,13 +160,19 @@ internal static class NameResolver
         var pageTask = context.Azure.GraphFirstPageAsync(Query(input, filter), scope, ct);
         var subscriptions = await context.CaptureAsync(context.Azure.SubscriptionsAsync);
         var page = await pageTask;
-        var outcome = Decide(input, page, filter.Subscription is null ? subscriptions.Value?.Length : 1);
+        var readable = subscriptions.Value;
+        var names = filter.Subscription is { } only
+            ? readable?.FirstOrDefault(s => s?.Id?.Equals(only, StringComparison.OrdinalIgnoreCase) == true)?.Name is { Length: > 0 } name ? [name] : null
+            : Triage.Names(readable);
+        var outcome = Decide(input, page, filter.Subscription is null ? readable?.Length : 1, names);
         if (outcome.Issue is { Code: Ambiguous } issue && context.Choose?.Invoke(issue) is { } chosen)
             return (FromCandidate(input, chosen, "Chosen", issue.Scope), null);
+        if (outcome.Issue is { Code: NotFound } missing)
+            return (null, missing with { Similar = await SimilarAsync(context, input, filter, scope) });
         return outcome;
     }
 
-    internal static (Resolution? Resolution, NameIssue? Issue) Decide(string input, GraphFirstPage page, int? subscriptions)
+    internal static (Resolution? Resolution, NameIssue? Issue) Decide(string input, GraphFirstPage page, int? subscriptions, string[]? names = null)
     {
         var rows = page.Rows.Select(ReadCandidate).DistinctBy(r => r.Id.ToLowerInvariant()).ToArray();
         var exact = rows.Where(r => r.Match == "exact").ToArray();
@@ -122,8 +185,7 @@ internal static class NameResolver
         if (page.TotalRecords > page.Rows.Count && rows.Length > 0 && rows[^1].Match == "exact")
             reasons.Add("More exact matches may exist beyond the first page of results.");
         var scope = new ResolutionScope(subscriptions, reasons.Count == 0, reasons.ToArray());
-        var where = subscriptions is { } n ? $"the {n} subscription{(n == 1 ? "" : "s")} you can read"
-            : "the subscriptions you can read (their number could not be listed)";
+        var where = Triage.SubscriptionList(subscriptions, names);
 
         if (exact.Length == 1 && scope.Complete)
             return (FromCandidate(input, exact[0], "Exact", scope), null);

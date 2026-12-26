@@ -23,6 +23,8 @@ internal sealed record ConnEvidence(string Src, string Dst, int Port, TimeSpan W
 {
     /// <summary>The subscription given with --sub. Endpoints, firewalls and flow logs outside it are not used.</summary>
     public string? SelectedSubscription { get; init; }
+    /// <summary>Display names of the subscriptions searched, for the text report. IDs stay in the JSON output.</summary>
+    public string[]? SubscriptionNames { get; init; }
     /// <summary>TCP, UDP or ICMP when the user named a protocol. Only records of that protocol then decide.</summary>
     public string? Protocol { get; init; }
     /// <summary>Sources that do not apply to this question. They are listed and do not make the run incomplete.</summary>
@@ -196,7 +198,11 @@ internal static class Connectivity
 
         var evidence = new ConnEvidence(src, dst, port, span, from, to, asOf, source, destination, firewallInfo, flowLogs,
             await srcRoutes, await srcNsg, await dstRoutes, await dstNsg, legs, skipped.ToArray(), subscriptions.Value?.Length)
-            { SelectedSubscription = a.Sub, Protocol = a.Protocol, Notes = notes.ToArray() };
+            {
+                SelectedSubscription = a.Sub, Protocol = a.Protocol, Notes = notes.ToArray(),
+                SubscriptionNames = a.Sub is null ? Triage.Names(subscriptions.Value)
+                    : subscriptions.Value?.FirstOrDefault(s => s?.Id?.Equals(a.Sub, StringComparison.OrdinalIgnoreCase) == true)?.Name is { Length: > 0 } name ? [name] : null
+            };
         return ConnEvaluator.Evaluate(evidence, context.DeadlineHit) with { Resolved = resolved };
     }
 
@@ -395,7 +401,10 @@ internal static class ConnEvaluator
         var sources = new List<SourceStatus>();
         var unknown = new List<string>();
         var next = new List<string>();
-        var inScope = e.SelectedSubscription is null ? Subscriptions(e.Subscriptions) : $"subscription {e.SelectedSubscription} (--sub)";
+        var inScope = e.SelectedSubscription is null ? Triage.SubscriptionList(e.Subscriptions, e.SubscriptionNames)
+            : $"subscription {(e.SubscriptionNames is [var only] ? $"{only} ({e.SelectedSubscription})" : e.SelectedSubscription)} (--sub)";
+        // Neither address is anything this sign-in can read: no NIC, no firewall address, no Azure public IP.
+        var neitherFound = e.Source.Kind == "notFoundInAzure" && e.Destination.Kind == "notFoundInAzure";
         if (e.Firewalls.Length == 0)
             sources.Add(new("Azure Firewall", SourceWords.NotEvaluated, $"No Azure Firewall is readable in {inScope}, so no firewall log was queried. A firewall this sign-in cannot see may still be on the path."));
         foreach (var firewall in e.Firewalls)
@@ -525,6 +534,10 @@ internal static class ConnEvaluator
         };
         if (history == "DenyAndAllowObserved")
             conclusion.Add(AllowNote);
+        if (neitherFound)
+            conclusion.Add($"Neither {e.Src} nor {e.Dst} is on a NIC or firewall that this sign-in can read in {inScope}. A longer time range does not change that.");
+        else
+            conclusion.Add($"Searched: {inScope}.");
 
         var basis = observations.Take(20).Select(o =>
             (o.Scope switch { InScope => "", "CrossesWindow" => "[does not decide: the interval crosses the edge of the window] ",
@@ -551,8 +564,12 @@ internal static class ConnEvaluator
 
         if (deadlineHit)
             unknown.Add("The time limit passed before every source returned. Sources marked QueryFailed with that reason are missing from this answer, and the conclusion may change when they return.");
-        foreach (var endpoint in new[] { (Side: "source", P: e.Source), (Side: "destination", P: e.Destination) }.Where(p => p.P.NicId is null))
-            unknown.Add($"The {endpoint.Side} {endpoint.P.Ip} is not on a NIC that this sign-in can read ({endpoint.P.Kind}), so its current NSG rules and routes are unknown.");
+        // Two ends with the same gap are one sentence.
+        if (e.Source.NicId is null && e.Destination.NicId is null && e.Source.Kind == e.Destination.Kind)
+            unknown.Add($"Neither the source {e.Source.Ip} nor the destination {e.Destination.Ip} is on a NIC that this sign-in can read ({e.Source.Kind}), so the current NSG rules and routes of both are unknown.");
+        else
+            foreach (var endpoint in new[] { (Side: "source", P: e.Source), (Side: "destination", P: e.Destination) }.Where(p => p.P.NicId is null))
+                unknown.Add($"The {endpoint.Side} {endpoint.P.Ip} is not on a NIC that this sign-in can read ({endpoint.P.Kind}), so its current NSG rules and routes are unknown.");
         if (current != "WouldBlock")
             unknown.Add($"Not evaluated: {string.Join("; ", NotEvaluatedLayers)}.");
         if (history is "Inconclusive" or "AllowObserved")
@@ -572,7 +589,14 @@ internal static class ConnEvaluator
         // A port makes the NSG check possible only for TCP, so the hint is not given for another protocol.
         if (e.Port <= 0 && e.Protocol is null or "TCP")
             next.Add("Give the port after the destination so NSG rules can be evaluated (they are evaluated for TCP).");
-        if (history == "Inconclusive" && e.Window < TimeSpan.FromDays(7))
+        if (neitherFound)
+        {
+            next.Add("Check the two IP addresses. Neither is on a NIC, a firewall or a public IP address that this sign-in can read.");
+            next.Add($"Check the tenant and subscription of the Azure CLI sign-in: azops searched {inScope}. The addresses may be in a tenant or subscription that this sign-in does not cover.");
+            next.Add("If the addresses are on-premises or in another tenant, ask the people who run that network to check there. azops reads Azure only, and only what this sign-in can read.");
+        }
+        // A longer time range helps only when a log was really queried.
+        if (history == "Inconclusive" && e.Window < TimeSpan.FromDays(7) && queried > 0)
             next.Add("Look further back by giving a longer time range, for example 7d.");
         foreach (var id in denies.Select(d => d.ResourceId).Where(id => id?.StartsWith('/') == true).Distinct().Take(2))
             next.Add($"Use azops check on the resource that recorded the Deny for its state and recent changes: {id}");
@@ -619,8 +643,6 @@ internal static class ConnEvaluator
 
     private static string More(Observation[] group, string action) =>
         group.Length > 1 ? $" {group.Length - 1} more {action} row group(s) are in Basis or the full JSON output (--json)." : "";
-
-    private static string Subscriptions(int? count) => count is { } n ? $"the {n} subscription{(n == 1 ? "" : "s")} you can read" : "the subscriptions you can read";
 
     private static IEnumerable<Observation> Observe(LogLeg leg, Dictionary<string, object?> r, ConnEvidence e,
         HashSet<string> firewallIds, HashSet<string> nicIds)

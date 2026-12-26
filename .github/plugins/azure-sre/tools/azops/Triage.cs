@@ -110,6 +110,10 @@ internal interface IAzureReader
     Task<IReadOnlyList<Dictionary<string, JsonElement>>> GraphAllAsync(KqlQuery query, string[] subscriptions, CancellationToken ct);
     Task<LogRows> LogsAsync(string workspaceCustomerId, KqlQuery query, DateTimeOffset from, DateTimeOffset to, CancellationToken ct);
     Task<JsonElement[]> ArmListAsync(ArmRead request, CancellationToken ct);
+    /// <summary>One GET whose reply is a single object, not a list.</summary>
+    Task<JsonElement> ArmGetAsync(ArmRead request, CancellationToken ct);
+    /// <summary>Directory objects for these IDs, for display names only. IDs the directory does not know are left out.</summary>
+    Task<JsonElement[]> DirectoryObjectsAsync(string[] ids, CancellationToken ct);
     /// <summary>
     /// True once any Resource Graph reply in this run said the tenant has more subscriptions than one
     /// query covers. Results without an explicit subscription list are then incomplete.
@@ -182,6 +186,11 @@ internal sealed partial class AzureOperations : IAzureReader
     Task<JsonElement[]> IAzureReader.ArmListAsync(ArmRead request, CancellationToken ct) =>
         ReadArmListAsync(request.Method == "POST" ? RequestMethod.Post : RequestMethod.Get, ApiUri(request.Path), ct,
             strict: ActivityLogGate.Counts(request.Path));
+
+    async Task<JsonElement> IAzureReader.ArmGetAsync(ArmRead request, CancellationToken ct) =>
+        Complete(await SendApiAsync(management, RequestMethod.Get, ApiUri(request.Path), ct), "The GET request").Body;
+
+    Task<JsonElement[]> IAzureReader.DirectoryObjectsAsync(string[] ids, CancellationToken ct) => DirectoryObjectsAsync(ids, ct);
 }
 
 /// <summary>Asks for the first token once, before the first read, so a sign-in failure is never one unread source.</summary>
@@ -204,12 +213,18 @@ internal sealed class SignedInReader(IAzureReader inner, Func<Task> signIn) : IA
     public Task<LogRows> LogsAsync(string workspaceCustomerId, KqlQuery query, DateTimeOffset from, DateTimeOffset to, CancellationToken ct) =>
         AfterSignIn(() => inner.LogsAsync(workspaceCustomerId, query, from, to, ct));
     public Task<JsonElement[]> ArmListAsync(ArmRead request, CancellationToken ct) => AfterSignIn(() => inner.ArmListAsync(request, ct));
+    public Task<JsonElement> ArmGetAsync(ArmRead request, CancellationToken ct) => AfterSignIn(() => inner.ArmGetAsync(request, ct));
+    public Task<JsonElement[]> DirectoryObjectsAsync(string[] ids, CancellationToken ct) => AfterSignIn(() => inner.DirectoryObjectsAsync(ids, ct));
 }
 
 /// <summary>Result of one source. Status uses the shared words in <see cref="SourceWords"/>.</summary>
 internal sealed record Outcome<T>(string Status, T? Value, string? Error) where T : class
 {
     [JsonIgnore] public bool Ok => Status == SourceWords.Queried && Value is not null;
+    /// <summary>The service's error code when the request failed with one. Error is text for people; this is compared.</summary>
+    [JsonIgnore] public string? Code { get; init; }
+    /// <summary>The HTTP status of a failed request. "Not applicable" needs the status and the code together.</summary>
+    [JsonIgnore] public int? HttpStatus { get; init; }
     public static Outcome<T> NotRun(string status, string reason) => new(status, null, reason);
 }
 
@@ -220,6 +235,8 @@ internal static class SourceWords
     public const string NotEvaluated = "NotEvaluated";
     public const string QueryFailed = "QueryFailed";
     public const string PermissionDenied = "PermissionDenied";
+    /// <summary>The service said this source does not exist for the resource type. It is not a gap.</summary>
+    public const string NotApplicable = "NotApplicable";
     public const string DeadlineReason = "Stopped at the time limit before this source returned.";
 }
 
@@ -282,7 +299,7 @@ internal sealed record TriageArgs(string Command, string[] Positional, bool Json
         """;
 
     /// <summary>Printed by "azops preview-capability". Callers compare it exactly; raise it when the output contract changes.</summary>
-    public const string Capability = "azure-sre-preview-5";
+    public const string Capability = "azure-sre-preview-6";
     public const string CapabilityCommand = "preview-capability";
 
     public static bool Handles(string[] args) => args.Length > 0 && args[0] is "conn" or "check" or "run" or CapabilityCommand;
@@ -392,16 +409,52 @@ internal sealed class TriageContext(IAzureReader azure, TriageArgs args, DateTim
         }
         catch (RequestFailedException ex) when (ex.Status is 401 or 403)
         {
-            return new(SourceWords.PermissionDenied, null, Triage.Describe(ex));
+            return new(SourceWords.PermissionDenied, null, Triage.Describe(ex)) { Code = Errors.SafeCode(ex.ErrorCode), HttpStatus = ex.Status };
         }
         catch (RequestFailedException ex)
         {
-            return new(SourceWords.QueryFailed, null, Triage.Describe(ex));
+            return new(SourceWords.QueryFailed, null, Triage.Describe(ex)) { Code = Errors.SafeCode(ex.ErrorCode), HttpStatus = ex.Status };
         }
         // A sign-in failure fails the command; it is never reported as one unread source.
         catch (Exception ex) when (Errors.Expected(ex) && ex is not (UsageException or AuthenticationFailedException or TokenFailureException))
         {
             return new(SourceWords.QueryFailed, null, Errors.Describe(ex, AuthMode.Cli));
+        }
+    }
+
+    public const string OptionalDeadlineReason = "Stopped at the time limit before this read, which is for names only, returned.";
+
+    /// <summary>
+    /// Runs a read that only adds names to the text: display names, a subscription name, similar names. Whatever
+    /// happens to it, the report is printed with the IDs it already has, and the time limit reached here is not
+    /// counted as a gap. Ctrl-C still stops the command, and so does a sign-in failure before any data was read.
+    /// </summary>
+    public async Task<Outcome<T>> OptionalAsync<T>(Func<CancellationToken, Task<T>> action) where T : class
+    {
+        try
+        {
+            return new(SourceWords.Queried, await action(deadline), null);
+        }
+        catch (Exception) when (userCancel.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            return new(SourceWords.NotEvaluated, null, OptionalDeadlineReason);
+        }
+        catch (RequestFailedException ex)
+        {
+            return new(SourceWords.NotEvaluated, null, Triage.Describe(ex)) { Code = Errors.SafeCode(ex.ErrorCode), HttpStatus = ex.Status };
+        }
+        // A token for another service (Microsoft Graph) that could not be had, after the command's own sign-in worked.
+        catch (TokenFailureException ex) when (!ex.BeforeData)
+        {
+            return new(SourceWords.NotEvaluated, null, Errors.Describe(ex, AuthMode.Cli));
+        }
+        catch (Exception ex) when (Errors.Expected(ex) && ex is not (UsageException or AuthenticationFailedException or TokenFailureException))
+        {
+            return new(SourceWords.NotEvaluated, null, Errors.Describe(ex, AuthMode.Cli));
         }
     }
 }
@@ -430,6 +483,24 @@ internal static class Triage
         };
         return $"Azure request failed (HTTP {ex.Status}, {code}).{hint}";
     }
+
+    /// <summary>
+    /// How the text report names the subscriptions searched: the number, and the first three names when every
+    /// name is known. IDs are not put in the sentence; they are in the JSON output.
+    /// </summary>
+    public static string SubscriptionList(int? count, string[]? names)
+    {
+        if (count is not { } n)
+            return "the subscriptions you can read (their number could not be listed)";
+        var text = $"the {n} subscription{(n == 1 ? "" : "s")} you can read";
+        if (names is null || names.Length != n || n == 0)
+            return text;
+        return $"{text} ({string.Join(", ", names.Take(3))}{(n > 3 ? $" and {n - 3} more" : "")})";
+    }
+
+    /// <summary>The display names of a subscription list, or null when any is missing.</summary>
+    public static string[]? Names(Subscription[]? subscriptions) =>
+        subscriptions is { Length: > 0 } list && list.All(s => s?.Name is { Length: > 0 }) ? list.Select(s => s.Name).ToArray() : null;
 
     public const string RunAgain = "Run the same command again with the same arguments and --timeout 10m added, or use a shorter time range.";
 
@@ -504,6 +575,17 @@ internal static class Triage
         }
     }
 
+    // One partial match is still not used. The user gets its resource ID to copy, so the command reads that resource and
+    // no other with the same name, whatever --sub, --rg or --type narrowed the search. The ID is shown only when it passes
+    // the same character check as a typed ID, so nothing else can reach a command line.
+    private static string[] OnlyCandidate(string command, NameIssue issue) =>
+        issue is { Reason: "PartialOnly", TotalCandidates: 1, Candidates: [var only] } && NameResolver.LooksLikeId(only.Id) &&
+        NameResolver.Validate(only.Id, new NameFilter()) is null
+            ? [command == "check"
+                ? $"Only one resource name contains what you typed ({only.Name}), and azops did not choose it. If you mean it, run: azops check '{only.Id}'"
+                : $"Only one resource name contains what you typed ({only.Name}), and azops did not choose it. If you mean it, run the same command again with the resource ID '{only.Id}' in its place."]
+            : [];
+
     internal static Task<TriageReport> DispatchAsync(TriageContext context) => context.Args.Command switch
     {
         "conn" => Connectivity.RunAsync(context),
@@ -517,9 +599,12 @@ internal static class Triage
         {
             Issue = issue,
             NextSteps = issue.Code == NameResolver.Ambiguous
-                ? [retry ?? $"Choose one candidate and run again with its resource ID: azops {command} '<resource-id>'"]
+                ? [.. OnlyCandidate(command, issue), retry ?? $"Choose one candidate and run again with its resource ID: azops {command} '<resource-id>'"]
                 : issue.Code == NameResolver.NotFound
-                    ? ["Check the spelling, or give the resource ID.",
+                    ? [.. issue.Similar is { Length: > 0 } similar
+                           ? new[] { $"These names are only similar to what you typed, and none was used: {string.Join(", ", similar.Select(s => s.Name))}. If you mean one of them, give its full name or resource ID." }
+                           : [],
+                       "Check the spelling, or give the resource ID.",
                        "List what this sign-in can read: azops whoami --subscription '<subscription-id>'"]
                     : [],
             ExitCode = (int)ExitCode.Validation
@@ -559,6 +644,12 @@ internal static class TriageOutput
             writer.WriteLine($"\nCandidates (showing {issue.Candidates.Length} of {issue.TotalCandidates})");
             WriteCandidates(writer, issue);
         }
+        if (report.Issue is { Similar.Length: > 0 } near)
+        {
+            writer.WriteLine("\nSimilar names (not matches; none was used)");
+            foreach (var c in near.Similar)
+                writer.WriteLine($"  - {Safe(c.Name)} | {Safe(c.Type)} | resource group {Safe(c.ResourceGroup)} | subscription {Safe(c.SubscriptionId)}");
+        }
         Section(writer, "Basis", report.Basis);
         if (report.Sources.Count > 0)
         {
@@ -570,7 +661,7 @@ internal static class TriageOutput
         Section(writer, "Next steps", report.NextSteps);
         if (report.Timing is { } timing)
             writer.WriteLine(FormattableString.Invariant(
-                $"\nElapsed\n  {timing.ElapsedSeconds:0.0} s (time limit {timing.TimeLimitSeconds:0} s{(timing.DeadlineHit ? ", reached" : "")})"));
+                $"\nTotal time\n  {timing.ElapsedSeconds:0.0} s (time limit {timing.TimeLimitSeconds:0} s{(timing.DeadlineHit ? ", reached" : "")})"));
     }
 
     private static void Section(TextWriter writer, string title, IReadOnlyList<string> lines, bool bullets = true)

@@ -3,12 +3,27 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Azure;
 using Azure.Core;
+using Azure.Core.Pipeline;
 
 namespace AzOps;
 
 internal sealed record ActivityError(string? Code, string? Message);
 internal sealed record ActivityEvent(string? CorrelationId, string? OperationId, string ResourceId, string? Caller,
-    string? ObjectId, string OperationName, string Status, DateTimeOffset Time, ActivityError? Error);
+    string? ObjectId, string OperationName, string Status, DateTimeOffset Time, ActivityError? Error)
+{
+    /// <summary>
+    /// The appid claim of the event, when it has one. It names the client that sent the request. For a user's request that
+    /// is the program the user signed in to, so it says nothing about ObjectId unless AppOnly is true.
+    /// </summary>
+    [JsonIgnore] public string? AppId { get; init; }
+    /// <summary>
+    /// The object ID from the event's claims only. ObjectId also falls back to a caller that is a GUID, which azops changes
+    /// uses; this one never does, so it is null when the claims hold no object ID.
+    /// </summary>
+    [JsonIgnore] public string? ClaimsObjectId { get; init; }
+    /// <summary>True when the token's idtyp claim is "app": the request was sent by the application itself, with no user.</summary>
+    [JsonIgnore] public bool AppOnly { get; init; }
+}
 internal sealed record ActivityOperation(string? CorrelationId, DateTimeOffset FirstSeen, DateTimeOffset LastSeen,
     DateTimeOffset? StartedAt, DateTimeOffset? EndedAt, string? Caller, string? CallerObjectId, string OperationName,
     string Status, string[] ResourceIds, ActivityError? Error, int EventCount);
@@ -108,7 +123,7 @@ internal static class ActivityChanges
                 final.Error, timeline.Length);
         }).OrderByDescending(op => op.LastSeen).ToArray();
 
-    private static bool Terminal(string status) => status.ToUpperInvariant() is
+    internal static bool Terminal(string status) => status.ToUpperInvariant() is
         "SUCCEEDED" or "FAILED" or "CANCELED" or "CANCELLED";
 
     internal static ActivityEvent ReadEvent(JsonElement row, string id)
@@ -118,8 +133,9 @@ internal static class ActivityChanges
             throw new OperationException("Activity Log didn't return a valid eventTimestamp.");
         var caller = row.String("caller");
         var claims = row.Field("claims");
-        var oid = ObjectId(claims.String("http://schemas.microsoft.com/identity/claims/objectidentifier")) ??
-            ObjectId(claims.String("oid")) ?? ObjectId(caller);
+        var claimed = ObjectId(claims.String("http://schemas.microsoft.com/identity/claims/objectidentifier")) ??
+            ObjectId(claims.String("oid"));
+        var oid = claimed ?? ObjectId(caller);
         var status = row.Label("status") ?? "Not reported";
         var props = row.Field("properties");
         var error = ParseStatusMessage(props.Field("statusMessage"));
@@ -127,7 +143,12 @@ internal static class ActivityChanges
             props.String("statusCode") is { Length: > 0 } code)
             error = new(code, props.String("message"));
         return new(row.String("correlationId"), row.String("operationId"), id, caller, oid,
-            row.Label("operationName") ?? "Not reported", status, time, error);
+            row.Label("operationName") ?? "Not reported", status, time, error)
+        {
+            ClaimsObjectId = claimed,
+            AppId = ObjectId(claims.String("appid")),
+            AppOnly = string.Equals(claims.String("idtyp"), "app", StringComparison.OrdinalIgnoreCase)
+        };
     }
 
     private static string? ObjectId(string? value) => Guid.TryParse(value, out var guid) && guid != Guid.Empty ? guid.ToString() : null;
@@ -530,6 +551,27 @@ internal sealed partial class AzureOperations
         };
     }
 
+    private const string DirectoryEndpoint = "https://graph.microsoft.com";
+    private static readonly Uri DirectoryLookup = new(DirectoryEndpoint + "/v1.0/directoryObjects/getByIds");
+
+    private static async Task<JsonElement[]> DirectoryPageAsync(HttpPipeline directory, Uri uri, object body, CancellationToken ct)
+    {
+        var page = Complete(await SendApiAsync(directory, RequestMethod.Post, uri, ct, body), "Microsoft Graph");
+        if (page.Body.Field("value").ValueKind != JsonValueKind.Array)
+            throw new OperationException("Microsoft Graph didn't return a list of directory objects.");
+        return page.Body.Field("value").Items().ToArray();
+    }
+
+    // The same lookup as azops changes uses for caller names. check uses it for names only.
+    private async Task<JsonElement[]> DirectoryObjectsAsync(string[] ids, CancellationToken ct)
+    {
+        var directory = AuthenticatedPipeline(DirectoryEndpoint);
+        var rows = new List<JsonElement>();
+        foreach (var batch in ids.Chunk(1000))
+            rows.AddRange(await DirectoryPageAsync(directory, DirectoryLookup, new { ids = batch }, ct));
+        return rows.ToArray();
+    }
+
     private async Task<ActivityOperation[]> ResolveCallersAsync(Scenario context, ActivityOperation[] operations)
     {
         var mapped = context.Profile.Identities;
@@ -539,20 +581,14 @@ internal sealed partial class AzureOperations
         Dictionary<string, string> resolved = new(StringComparer.OrdinalIgnoreCase);
         if (ids.Length > 0)
         {
-            const string endpoint = "https://graph.microsoft.com";
-            var uri = new Uri(endpoint + "/v1.0/directoryObjects/getByIds");
-            var directory = AuthenticatedPipeline(endpoint);
+            var uri = DirectoryLookup;
+            var directory = AuthenticatedPipeline(DirectoryEndpoint);
             foreach (var batch in ids.Chunk(1000))
             {
                 var body = new { ids = batch };
                 context.Add("Caller directory name", $"POST {uri}", body);
-                var reply = await context.CaptureAsync("Caller directory name", async () =>
-                {
-                    var page = Complete(await SendApiAsync(directory, RequestMethod.Post, uri, context.Token, body), "Microsoft Graph");
-                    if (page.Body.Field("value").ValueKind != JsonValueKind.Array)
-                        throw new OperationException("Microsoft Graph didn't return a list of directory objects.");
-                    return page.Body.Field("value").Items().ToArray();
-                }, required: false);
+                var reply = await context.CaptureAsync("Caller directory name",
+                    () => DirectoryPageAsync(directory, uri, body, context.Token), required: false);
                 if (reply is null)
                     break;
                 foreach (var row in reply)

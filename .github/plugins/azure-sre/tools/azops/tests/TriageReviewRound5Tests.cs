@@ -131,7 +131,7 @@ public partial class TriageTests
         Assert.True(report.Answer.IndexOf("operation(s) failed", StringComparison.Ordinal) < report.Answer.IndexOf("alert(s) are marked Fired", StringComparison.Ordinal));
         var gap = ResourceCheck.Evaluate(Check(activity: WithOperationId(Activity("Failed"), "op-1"), alerts: R4Mixed,
             healthOutcome: new(SourceWords.QueryFailed, null, "HTTP 409")), false);
-        Assert.StartsWith("Findings were recorded for vm-app-01: 1 operation(s) failed in the last 7d", gap.Answer);
+        Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy: findings were recorded, and not everything was read. Findings: 1 operation(s) failed in the last 7d", gap.Answer);
         Assert.True(gap.Answer.IndexOf("alert(s) are marked Fired", StringComparison.Ordinal) < gap.Answer.IndexOf("Resource Health could not be read", StringComparison.Ordinal));
     }
 }

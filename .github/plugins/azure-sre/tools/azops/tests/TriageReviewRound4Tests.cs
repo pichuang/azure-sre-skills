@@ -90,15 +90,15 @@ public partial class TriageTests
     [InlineData("ActivityLog", "Fired", "InPeriod", "AvailableWithFindings", "FiredWithoutState", "vm-app-01 is Available when read, but: 1 alert(s) fired in the last 7d from a rule that keeps no state, the latest al-1 at 2026-12-05 11:00:00", "it does not show that the condition still holds")]
     [InlineData("ActivityLog", "Fired", "BeforePeriod", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 from a rule that keeps no state started before the period and is still marked Fired.")]
     [InlineData("ActivityLog", "Fired", "AfterSnapshot", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 started after the time of this check (2026-12-06 12:00:00).")]
-    [InlineData("ActivityLog", "Fired", "TimeUnknown", "NoIssueFound (partial coverage)", "Uncertain", "No problem found with vm-app-01 in what could be read, but this is not a clean result: 1 alert(s) could not be classified", "the alert is from a rule that keeps no state and has no start time")]
+    [InlineData("ActivityLog", "Fired", "TimeUnknown", "NoIssueFound (partial coverage)", "Uncertain", "Can't yet tell whether vm-app-01 is healthy: 1 alert(s) could not be classified", "the alert is from a rule that keeps no state and has no start time")]
     [InlineData("ActivityLog", "Resolved", "InPeriod", "Healthy", "Resolved", "No problem found with vm-app-01: it exists", "1 alert(s) started in the last 7d and are resolved.")]
     [InlineData("ActivityLog", "Resolved", "BeforePeriod", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 resolved that started before the period.")]
     [InlineData("ActivityLog", "Resolved", "AfterSnapshot", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 started after the time of this check (2026-12-06 12:00:00).")]
     [InlineData("ActivityLog", "Resolved", "TimeUnknown", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 resolved with no start time, so whether it started in the period is not known.")]
-    [InlineData("ActivityLog", "Other", "InPeriod", "NoIssueFound (partial coverage)", "Uncertain", "No problem found with vm-app-01 in what could be read, but this is not a clean result: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
-    [InlineData("ActivityLog", "Other", "BeforePeriod", "NoIssueFound (partial coverage)", "Uncertain", "No problem found with vm-app-01 in what could be read, but this is not a clean result: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
+    [InlineData("ActivityLog", "Other", "InPeriod", "NoIssueFound (partial coverage)", "Uncertain", "Can't yet tell whether vm-app-01 is healthy: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
+    [InlineData("ActivityLog", "Other", "BeforePeriod", "NoIssueFound (partial coverage)", "Uncertain", "Can't yet tell whether vm-app-01 is healthy: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
     [InlineData("ActivityLog", "Other", "AfterSnapshot", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 started after the time of this check (2026-12-06 12:00:00).")]
-    [InlineData("ActivityLog", "Other", "TimeUnknown", "NoIssueFound (partial coverage)", "Uncertain", "No problem found with vm-app-01 in what could be read, but this is not a clean result: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
+    [InlineData("ActivityLog", "Other", "TimeUnknown", "NoIssueFound (partial coverage)", "Uncertain", "Can't yet tell whether vm-app-01 is healthy: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
     [InlineData("Other", "Fired", "InPeriod", "AvailableWithFindings", "FiredUnconfirmed", "vm-app-01 is Available when read, but: 1 alert(s) are marked Fired, the latest al-1 (severity Sev3) started at 2026-12-05 11:00:00; whether the condition still holds is not confirmed", "Check the alert under Alerts in the Azure portal")]
     [InlineData("Other", "Fired", "BeforePeriod", "AvailableWithFindings", "FiredUnconfirmed", "vm-app-01 is Available when read, but: 1 alert(s) are marked Fired, the latest al-1 (severity Sev3) started at 2026-11-10 11:00:00; whether the condition still holds is not confirmed", "Check the alert under Alerts in the Azure portal")]
     [InlineData("Other", "Fired", "AfterSnapshot", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 started after the time of this check (2026-12-06 12:00:00).")]
@@ -107,10 +107,10 @@ public partial class TriageTests
     [InlineData("Other", "Resolved", "BeforePeriod", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 resolved that started before the period.")]
     [InlineData("Other", "Resolved", "AfterSnapshot", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 started after the time of this check (2026-12-06 12:00:00).")]
     [InlineData("Other", "Resolved", "TimeUnknown", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 resolved with no start time, so whether it started in the period is not known.")]
-    [InlineData("Other", "Other", "InPeriod", "NoIssueFound (partial coverage)", "Uncertain", "No problem found with vm-app-01 in what could be read, but this is not a clean result: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
-    [InlineData("Other", "Other", "BeforePeriod", "NoIssueFound (partial coverage)", "Uncertain", "No problem found with vm-app-01 in what could be read, but this is not a clean result: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
+    [InlineData("Other", "Other", "InPeriod", "NoIssueFound (partial coverage)", "Uncertain", "Can't yet tell whether vm-app-01 is healthy: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
+    [InlineData("Other", "Other", "BeforePeriod", "NoIssueFound (partial coverage)", "Uncertain", "Can't yet tell whether vm-app-01 is healthy: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
     [InlineData("Other", "Other", "AfterSnapshot", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 started after the time of this check (2026-12-06 12:00:00).")]
-    [InlineData("Other", "Other", "TimeUnknown", "NoIssueFound (partial coverage)", "Uncertain", "No problem found with vm-app-01 in what could be read, but this is not a clean result: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
+    [InlineData("Other", "Other", "TimeUnknown", "NoIssueFound (partial coverage)", "Uncertain", "Can't yet tell whether vm-app-01 is healthy: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
     [InlineData("Unknown", "Fired", "InPeriod", "AvailableWithFindings", "FiredUnconfirmed", "vm-app-01 is Available when read, but: 1 alert(s) are marked Fired, the latest al-1 (severity Sev3) started at 2026-12-05 11:00:00; whether the condition still holds is not confirmed", "Check the alert under Alerts in the Azure portal")]
     [InlineData("Unknown", "Fired", "BeforePeriod", "AvailableWithFindings", "FiredUnconfirmed", "vm-app-01 is Available when read, but: 1 alert(s) are marked Fired, the latest al-1 (severity Sev3) started at 2026-11-10 11:00:00; whether the condition still holds is not confirmed", "Check the alert under Alerts in the Azure portal")]
     [InlineData("Unknown", "Fired", "AfterSnapshot", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 started after the time of this check (2026-12-06 12:00:00).")]
@@ -119,10 +119,10 @@ public partial class TriageTests
     [InlineData("Unknown", "Resolved", "BeforePeriod", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 resolved that started before the period.")]
     [InlineData("Unknown", "Resolved", "AfterSnapshot", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 started after the time of this check (2026-12-06 12:00:00).")]
     [InlineData("Unknown", "Resolved", "TimeUnknown", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 resolved with no start time, so whether it started in the period is not known.")]
-    [InlineData("Unknown", "Other", "InPeriod", "NoIssueFound (partial coverage)", "Uncertain", "No problem found with vm-app-01 in what could be read, but this is not a clean result: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
-    [InlineData("Unknown", "Other", "BeforePeriod", "NoIssueFound (partial coverage)", "Uncertain", "No problem found with vm-app-01 in what could be read, but this is not a clean result: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
+    [InlineData("Unknown", "Other", "InPeriod", "NoIssueFound (partial coverage)", "Uncertain", "Can't yet tell whether vm-app-01 is healthy: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
+    [InlineData("Unknown", "Other", "BeforePeriod", "NoIssueFound (partial coverage)", "Uncertain", "Can't yet tell whether vm-app-01 is healthy: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
     [InlineData("Unknown", "Other", "AfterSnapshot", "Healthy", "excluded", "No problem found with vm-app-01: it exists", "Left out of these counts: 1 started after the time of this check (2026-12-06 12:00:00).")]
-    [InlineData("Unknown", "Other", "TimeUnknown", "NoIssueFound (partial coverage)", "Uncertain", "No problem found with vm-app-01 in what could be read, but this is not a clean result: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
+    [InlineData("Unknown", "Other", "TimeUnknown", "NoIssueFound (partial coverage)", "Uncertain", "Can't yet tell whether vm-app-01 is healthy: 1 alert(s) could not be classified", "the state is neither Fired nor Resolved")]
     public void AlertKindStateAndTimeDecideTheVerdictTheFirstSentenceAndTheJson(string kind, string state, string timing,
         string verdict, string placed, string answerStart, string answerHas)
     {
@@ -173,7 +173,7 @@ public partial class TriageTests
         Assert.Equal(verdict == "AvailableWithFindings" ? "FindingsFound (partial coverage)" : "NoIssueFound (partial coverage)", gap.Verdict);
         if (placed == "FiredUnconfirmed")
         {
-            Assert.StartsWith("Findings were recorded for vm-app-01: 1 alert(s) are marked Fired, " + (timing == "TimeUnknown" ? "none with a start time" : "the latest al-1 (severity Sev3) started at"), gap.Answer);
+            Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy: findings were recorded, and not everything was read. Findings: 1 alert(s) are marked Fired, " + (timing == "TimeUnknown" ? "none with a start time" : "the latest al-1 (severity Sev3) started at"), gap.Answer);
             Assert.DoesNotContain("NoIssueFound", verdict + gap.Verdict);
             Assert.Contains("\"verdict\":\"FindingsFound (partial coverage)\"", Render(gap, json: true));
         }
@@ -224,7 +224,7 @@ public partial class TriageTests
         // With a gap as well, the alert is still named first and the resource is not called available.
         var partial = ResourceCheck.Evaluate(Check(activity: null, alerts: metric), false);
         Assert.Equal("FindingsFound (partial coverage)", partial.Verdict);
-        Assert.StartsWith("Findings were recorded for vm-app-01: 1 alert(s) are marked Fired", partial.Answer);
+        Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy: findings were recorded, and not everything was read. Findings: 1 alert(s) are marked Fired", partial.Answer);
     }
 
     [Fact]

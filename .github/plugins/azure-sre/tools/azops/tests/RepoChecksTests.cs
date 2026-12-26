@@ -9,7 +9,7 @@ namespace AzOps.Tests;
 /// files, and that the preview skills never tell an agent to run something on a VM.
 /// They run only inside a clone, where the repository root can be found.
 /// </summary>
-public class RepoChecksTests
+public partial class RepoChecksTests
 {
     private static readonly string? Root = FindRoot();
     private static readonly string[] SlashSkills = ["az-check", "az-conn", "az-help", "az-run"];
@@ -62,7 +62,7 @@ public class RepoChecksTests
             Assert.Contains(meta["argument-hint"], meta["description"]);
             Assert.Contains($"/{name}", meta["description"]);
             Assert.Contains("$ARGUMENTS", text);
-            Assert.Contains("結論、依據、還不知道的事、下一步、耗時", text);
+            Assert.Contains("結論、依據、還不知道的事、下一步、總耗時", text);
         }
     }
 

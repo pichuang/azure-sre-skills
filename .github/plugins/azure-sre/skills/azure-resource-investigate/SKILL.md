@@ -1,6 +1,6 @@
 ---
 name: azure-resource-investigate
-description: Investigate the state, changes, and failures of one Azure resource with read-only queries. Start with changes to find who changed a resource or which operation failed. Use for partial resource names, provisioningState Failed, FirewallPolicyUpdateFailed or faulted, VM startup, extension or Run Command failures, and 403 or 5xx responses from Key Vault, Storage, or App Service. Correlate az graph query, Resource Health, resourcechanges, AzureActivity, and diagnostic logs. For a quick state check of one resource (exists, health, recent changes, alerts), use az-check first.
+description: Investigate the state, changes, and failures of one Azure resource with read-only queries. Start with changes to find which operation failed and why; for who changed a resource, start with az-check. Use for partial resource names, provisioningState Failed, FirewallPolicyUpdateFailed or faulted, VM startup, extension or Run Command failures, and 403 or 5xx responses from Key Vault, Storage, or App Service. Correlate az graph query, Resource Health, resourcechanges, AzureActivity, and diagnostic logs. For a quick state check of one resource (exists, health, recent changes, alerts), use az-check first.
 ---
 
 # Investigate an Azure resource
@@ -15,7 +15,7 @@ Use `Reader` on the target resource and its dependencies for ARM, Resource Graph
 
 ## 1. Find the resource
 
-If you've configured [azops](../azops/SKILL.md), run `azops changes '<resource-id>' --subscription '<subscription-id>' --days 7 --json` to find who changed a resource or why an operation failed. Adjust the number of days to cover the event. Confirm that the resource exists before you read an empty result as "no change". For child resources, such as VM extensions, run `azops check '<resource-id>' --children`, which covers one day; a longer window over a whole resource group can time out. If azops isn't available, start with the Resource Graph query below and the queries in section 3.
+If you've configured [azops](../azops/SKILL.md), run `azops changes '<resource-id>' --subscription '<subscription-id>' --days 7 --json` to find which operation failed and why. For who changed a resource, start with `/az-check`; see section 3. Adjust the number of days to cover the event. Confirm that the resource exists before you read an empty result as "no change". For child resources, such as VM extensions, run `azops check '<resource-id>' --children`, which covers one day; a longer window over a whole resource group can time out. If azops isn't available, start with the Resource Graph query below and the queries in section 3.
 
 Read `operations` and `summary` in `result` to verify callers, failed operations, and errors. To investigate property changes or correlate operations, use `issues` and `evidence` to guide the queries in section 3.
 
@@ -65,6 +65,12 @@ az rest --subscription "$SUB" --method get \
 REST reports the occurrence time in `occuredTime`. Resource Graph uses `occurredTime`.
 
 ## 3. Find who changed what in the last seven days
+
+For "who changed it", run `/az-check` first and report its two sentences in its own words: the latest change record (最新的變更紀錄) and the latest write with an Activity Log record (最近一次有操作紀錄的寫入). The queries below are for digging further, and their results follow the same wording:
+
+- The account on a change record is where the record is filed: say 「紀錄掛在某某名下」. Without an Activity Log operation at about the same time, say that the record doesn't show that this account made the change itself. A change that the platform or an agent on the machine reports is also filed under an account.
+- List a write whose status is `Accepted` or another unfinished status, with that status. Don't skip it.
+- An application appears under its object ID in the Activity Log and under its application ID in a change record. Call two IDs the same application only when a directory lookup shows it.
 
 Check property changes in Resource Graph and management operations in Activity Log. Adjust the seven-day window below to match the incident. The Resource Graph query includes child resources. Compare the resource ID for each record. For events on a specific parent, child, or dependency, pass its full ID and subscription.
 

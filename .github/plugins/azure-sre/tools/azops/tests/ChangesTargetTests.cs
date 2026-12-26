@@ -224,4 +224,33 @@ public class ChangesTargetTests
         Assert.Contains("subscriptions.sandbox", invalid.Error);
         Assert.Empty(handler.Requests);
     }
+
+    // What azops check reads from the claims (the claims-only object ID, appid, idtyp) is internal. The JSON of azops changes
+    // has the same fields as before.
+    [Fact]
+    public async Task TheJsonOfDeletedAndOfRecordsHasNoClaimsObjectIdAndKeepsItsFields()
+    {
+        const string oid = "00000000-0000-0000-0000-0000000000a1";
+        static object WithClaims(object e, string id) => JsonSerializer.Deserialize<Dictionary<string, object>>(JsonSerializer.Serialize(e))!
+            .Append(new("claims", new Dictionary<string, string> { ["oid"] = id })).ToDictionary(p => p.Key, p => p.Value);
+        string[] fields = ["correlationId", "operationId", "resourceId", "caller", "objectId", "operationName", "status", "time", "error"];
+
+        var gone = await Azops.RunAsync(["changes", Id, "--json"], Fixture(Missing, null,
+            WithClaims(Event(Id, Delete, "Succeeded", "2026-12-20T10:00:00Z"), oid)), profile: Azops.Profile);
+        var deleted = gone.Json().GetProperty("result").GetProperty("deleted");
+        foreach (var added in new[] { "claimsObjectId", "appId", "appOnly" })
+            Assert.False(deleted.TryGetProperty(added, out _));
+        Assert.Equal(oid, deleted.GetProperty("objectId").GetString());
+        Assert.Equal("operator@example.com", deleted.GetProperty("caller").GetString());
+        Assert.Equal(fields.Order(), deleted.EnumerateObject().Select(p => p.Name).Order());
+
+        // A GUID caller is still the object ID when the claims hold none.
+        var listed = await Azops.RunAsync(["changes", Id, "--json"], Fixture(Missing, null,
+            Event(Id, "Microsoft.Network/firewallPolicies/write", "Succeeded", "2026-12-20T10:00:00Z", caller: oid)), profile: Azops.Profile);
+        var record = Assert.Single(listed.Json().GetProperty("result").GetProperty("records").EnumerateArray());
+        foreach (var added in new[] { "claimsObjectId", "appId", "appOnly" })
+            Assert.False(record.TryGetProperty(added, out _));
+        Assert.Equal(oid, record.GetProperty("objectId").GetString());
+        Assert.Equal(fields.Order(), record.EnumerateObject().Select(p => p.Name).Order());
+    }
 }
