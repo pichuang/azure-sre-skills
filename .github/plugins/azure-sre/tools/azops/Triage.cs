@@ -124,45 +124,26 @@ internal sealed partial class AzureOperations : IAzureReader
     private int graphScopeLimited;
     bool IAzureReader.GraphScopeLimited => Volatile.Read(ref graphScopeLimited) > 0;
 
-    // Sent here, not through SendApiAsync, because the reply header that says the tenant has more
-    // subscriptions than one query can cover must be kept.
-    private async Task<(JsonElement Body, bool Limited)> TriageGraphPageAsync(KqlQuery query, string[] subscriptions,
-        string? skipToken, CancellationToken ct)
+    // The same request as azops arg sends. A reply that says the tenant has more subscriptions than one query
+    // covers is remembered for the whole run.
+    private async Task<GraphPage> TriageGraphPageAsync(KqlQuery query, string[] subscriptions, string? skipToken, CancellationToken ct)
     {
-        var options = new Dictionary<string, object?> { ["resultFormat"] = "objectArray", ["$top"] = 1000 };
-        if (skipToken is not null)
-            options["$skipToken"] = skipToken;
-        var body = new Dictionary<string, object?> { ["query"] = query.Text, ["options"] = options };
-        if (subscriptions.Length > 0)
-            body["subscriptions"] = subscriptions;
-        using var message = management.CreateMessage();
-        message.Request.Method = RequestMethod.Post;
-        message.Request.Uri.Reset(GraphEndpoint);
-        message.Request.Headers.SetValue("Content-Type", "application/json");
-        message.Request.Content = RequestContent.Create(JsonSerializer.SerializeToUtf8Bytes(body));
-        await management.SendAsync(message, ct);
-        if (message.Response.Status is < 200 or >= 300)
-            throw new RequestFailedException(message.Response);
-        var limited = message.Response.Headers.TryGetValue("x-ms-tenant-subscription-limit-hit", out var hit) &&
-            string.Equals(hit, "true", StringComparison.OrdinalIgnoreCase);
-        if (limited)
+        var page = await GraphPageAsync(query.Text, subscriptions, skipToken, ct);
+        if (page.ScopeLimited)
             Interlocked.Increment(ref graphScopeLimited);
-        using var doc = JsonDocument.Parse(message.Response.Content.ToMemory());
-        return (doc.RootElement.Clone(), limited);
+        if (page.Data.ValueKind != JsonValueKind.Array)
+            throw new OperationException("Resource Graph did not return an object array.");
+        return page;
     }
+
+    private static IEnumerable<Dictionary<string, JsonElement>> GraphRows(GraphPage page) =>
+        page.Data.EnumerateArray().Select(row => row.EnumerateObject().ToDictionary(p => p.Name, p => p.Value));
 
     async Task<GraphFirstPage> IAzureReader.GraphFirstPageAsync(KqlQuery query, string[] subscriptions, CancellationToken ct)
     {
-        var reply = await TriageGraphPageAsync(query, subscriptions, null, ct);
-        var limited = reply.Limited;
-        var data = reply.Body.Field("data");
-        if (data.ValueKind != JsonValueKind.Array)
-            throw new OperationException("Resource Graph did not return an object array.");
-        var rows = data.EnumerateArray().Select(row => row.EnumerateObject().ToDictionary(p => p.Name, p => p.Value)).ToArray();
-        var total = reply.Body.Field("totalRecords") is { ValueKind: JsonValueKind.Number } n && n.TryGetInt64(out var count)
-            ? count : rows.Length;
-        var truncated = string.Equals(reply.Body.Field("resultTruncated").ToString(), "true", StringComparison.OrdinalIgnoreCase);
-        return new(rows, total, truncated, limited);
+        var page = await TriageGraphPageAsync(query, subscriptions, null, ct);
+        var rows = GraphRows(page).ToArray();
+        return new(rows, page.TotalRecords ?? rows.Length, page.Truncated, page.ScopeLimited);
     }
 
     async Task<IReadOnlyList<Dictionary<string, JsonElement>>> IAzureReader.GraphAllAsync(KqlQuery query,
@@ -173,15 +154,12 @@ internal sealed partial class AzureOperations : IAzureReader
         string? skipToken = null;
         do
         {
-            var (page, _) = await TriageGraphPageAsync(query, subscriptions, skipToken, ct);
-            var data = page.Field("data");
-            if (data.ValueKind != JsonValueKind.Array)
-                throw new OperationException("Resource Graph did not return an object array.");
-            rows.AddRange(data.EnumerateArray().Select(row => row.EnumerateObject().ToDictionary(p => p.Name, p => p.Value)));
-            skipToken = page.String("$skipToken");
+            var page = await TriageGraphPageAsync(query, subscriptions, skipToken, ct);
+            rows.AddRange(GraphRows(page));
+            skipToken = page.SkipToken;
             // A cut-short listing is a failure of this source, never a shorter list.
             if (string.IsNullOrEmpty(skipToken))
-                return string.Equals(page.Field("resultTruncated").ToString(), "true", StringComparison.OrdinalIgnoreCase)
+                return page.Truncated
                     ? throw new OperationException("Resource Graph returned a truncated result without a way to read the rest.") : rows;
             if (!tokens.Add(skipToken))
                 throw new OperationException("Resource Graph repeated a continuation token, so the result is incomplete.");
@@ -199,8 +177,33 @@ internal sealed partial class AzureOperations : IAzureReader
         return new(result.Tables[0].Rows, result.Partial);
     }
 
+    // An Activity Log read is strict, as it is for azops changes: every page is a complete 200 and stays on the
+    // first request's path, so each request passes the limit of 50 in 30 seconds.
     Task<JsonElement[]> IAzureReader.ArmListAsync(ArmRead request, CancellationToken ct) =>
-        ReadArmListAsync(request.Method == "POST" ? RequestMethod.Post : RequestMethod.Get, ApiUri(request.Path), ct);
+        ReadArmListAsync(request.Method == "POST" ? RequestMethod.Post : RequestMethod.Get, ApiUri(request.Path), ct,
+            strict: ActivityLogGate.Counts(request.Path));
+}
+
+/// <summary>Asks for the first token once, before the first read, so a sign-in failure is never one unread source.</summary>
+internal sealed class SignedInReader(IAzureReader inner, Func<Task> signIn) : IAzureReader
+{
+    private readonly Lazy<Task> ready = new(signIn);
+    public bool GraphScopeLimited => inner.GraphScopeLimited;
+
+    private async Task<T> AfterSignIn<T>(Func<Task<T>> read)
+    {
+        await ready.Value;
+        return await read();
+    }
+
+    public Task<Subscription[]> SubscriptionsAsync(CancellationToken ct) => AfterSignIn(() => inner.SubscriptionsAsync(ct));
+    public Task<GraphFirstPage> GraphFirstPageAsync(KqlQuery query, string[] subscriptions, CancellationToken ct) =>
+        AfterSignIn(() => inner.GraphFirstPageAsync(query, subscriptions, ct));
+    public Task<IReadOnlyList<Dictionary<string, JsonElement>>> GraphAllAsync(KqlQuery query, string[] subscriptions, CancellationToken ct) =>
+        AfterSignIn(() => inner.GraphAllAsync(query, subscriptions, ct));
+    public Task<LogRows> LogsAsync(string workspaceCustomerId, KqlQuery query, DateTimeOffset from, DateTimeOffset to, CancellationToken ct) =>
+        AfterSignIn(() => inner.LogsAsync(workspaceCustomerId, query, from, to, ct));
+    public Task<JsonElement[]> ArmListAsync(ArmRead request, CancellationToken ct) => AfterSignIn(() => inner.ArmListAsync(request, ct));
 }
 
 /// <summary>Result of one source. Status uses the shared words in <see cref="SourceWords"/>.</summary>
@@ -279,7 +282,7 @@ internal sealed record TriageArgs(string Command, string[] Positional, bool Json
         """;
 
     /// <summary>Printed by "azops preview-capability". Callers compare it exactly; raise it when the output contract changes.</summary>
-    public const string Capability = "azure-sre-preview-4";
+    public const string Capability = "azure-sre-preview-5";
     public const string CapabilityCommand = "preview-capability";
 
     public static bool Handles(string[] args) => args.Length > 0 && args[0] is "conn" or "check" or "run" or CapabilityCommand;
@@ -354,7 +357,7 @@ internal sealed record TriageArgs(string Command, string[] Positional, bool Json
 }
 
 internal sealed class TriageContext(IAzureReader azure, TriageArgs args, DateTimeOffset now, CancellationToken deadline,
-    Func<NameIssue, Candidate?>? choose = null)
+    Func<NameIssue, Candidate?>? choose = null, CancellationToken userCancel = default)
 {
     private int deadlineHits;
     public IAzureReader Azure => azure;
@@ -377,6 +380,11 @@ internal sealed class TriageContext(IAzureReader azure, TriageArgs args, DateTim
         {
             return new(SourceWords.Queried, await action(deadline), null);
         }
+        // Ctrl-C stops the command. It is not a source that reached the time limit.
+        catch (OperationCanceledException) when (userCancel.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
             Interlocked.Increment(ref deadlineHits);
@@ -391,7 +399,7 @@ internal sealed class TriageContext(IAzureReader azure, TriageArgs args, DateTim
             return new(SourceWords.QueryFailed, null, Triage.Describe(ex));
         }
         // A sign-in failure fails the command; it is never reported as one unread source.
-        catch (Exception ex) when (Errors.Expected(ex) && ex is not (UsageException or AuthenticationFailedException))
+        catch (Exception ex) when (Errors.Expected(ex) && ex is not (UsageException or AuthenticationFailedException or TokenFailureException))
         {
             return new(SourceWords.QueryFailed, null, Errors.Describe(ex, AuthMode.Cli));
         }
@@ -436,8 +444,14 @@ internal static class Triage
     public const string DeniedNote = "PermissionDenied means the service answered HTTP 401 or 403. The cause can be a missing role or a " +
         "network rule such as Private Link; the service's error code is under Sources.";
 
-    public static async Task<int> RunAsync(string[] args, TextWriter writer, CancellationToken cancel)
+    public static Task<int> RunAsync(string[] args, TextWriter writer, CancellationToken cancel) =>
+        RunAsync(args, new AppHost { Out = writer }, cancel);
+
+    // The sign-in, the token check, the time limit, the request limits and the output are the host's, as for every other command.
+    // onParsed tells the caller the output mode once the arguments are parsed, so a later error is printed in that mode.
+    public static async Task<int> RunAsync(string[] args, AppHost host, CancellationToken cancel, Action<TriageArgs>? onParsed = null)
     {
+        var writer = host.Out;
         if (args[0] == TriageArgs.CapabilityCommand)
         {
             TriageArgs.Require(args.Length == 1, $"Use: azops {TriageArgs.CapabilityCommand}");
@@ -450,18 +464,27 @@ internal static class Triage
             writer.WriteLine(TriageArgs.Help);
             return (int)ExitCode.Success;
         }
+        onParsed?.Invoke(parsed);
         var watch = Stopwatch.StartNew();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        deadline.CancelAfter(parsed.Timeout);
-        var options = new AzureCliCredentialOptions();
-        if (!string.IsNullOrWhiteSpace(parsed.Subscription)) options.Subscription = parsed.Subscription;
-        var azure = new AzureOperations(new AzureCliCredential(options));
-        var interactive = !parsed.Json && !Console.IsInputRedirected && !Console.IsOutputRedirected;
-        var context = new TriageContext(azure, parsed, DateTimeOffset.UtcNow, deadline.Token,
-            interactive ? issue => TriageOutput.Prompt(Console.Out, Console.In, issue) : null);
+        host.StartDeadline(deadline, parsed.Timeout);
+        using var auth = await host.Authenticate(Cli.ForSignIn(parsed.Subscription, parsed.Json, parsed.Timeout), deadline.Token);
+        var credential = new CommandCredential(auth.Credential, AuthMode.Cli, cancel);
+        // The token is asked for at the first read, after the input was checked, and once for all sources.
+        var azure = new SignedInReader(new AzureOperations(credential, host), async () =>
+        {
+            if (await TokenCheck.RunAsync(credential, TokenCheck.ManagementScope, deadline.Token) is { } failure)
+                throw new TokenFailureException(failure, beforeData: true);
+        });
+        // The prompt is for a person at a terminal: never when the output goes anywhere else.
+        var interactive = !parsed.Json && ReferenceEquals(writer, Console.Out) && !Console.IsInputRedirected && !Console.IsOutputRedirected;
+        var context = new TriageContext(azure, parsed, host.Now(), deadline.Token,
+            interactive ? issue => TriageOutput.Prompt(writer, Console.In, issue) : null, cancel);
         try
         {
             var report = await DispatchAsync(context);
+            // A cancelled command prints no report, whatever its sources returned before the cancel.
+            cancel.ThrowIfCancellationRequested();
             report = report with
             {
                 Timing = new(AzureOperations.Seconds(watch), parsed.Timeout.TotalSeconds, context.DeadlineHit)

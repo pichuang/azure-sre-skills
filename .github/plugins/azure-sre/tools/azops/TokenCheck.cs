@@ -71,14 +71,19 @@ internal static class TokenCheck
     // The first resource the command reads. The Logs scope is the one the Logs client asks for.
     internal static string Scope(Cli cli) =>
         cli.Command == Command.FwDeny || (cli.Command == Command.Kql && cli.Workspace?.StartsWith('/') == false)
-            ? "https://api.loganalytics.io//.default" : "https://management.azure.com/.default";
+            ? "https://api.loganalytics.io//.default" : ManagementScope;
 
-    public static async Task<TokenFailure?> RunAsync(CommandCredential credential, Cli cli, CancellationToken ct)
+    internal const string ManagementScope = "https://management.azure.com/.default";
+
+    public static Task<TokenFailure?> RunAsync(CommandCredential credential, Cli cli, CancellationToken ct) =>
+        RunAsync(credential, Scope(cli), ct);
+
+    public static async Task<TokenFailure?> RunAsync(CommandCredential credential, string scope, CancellationToken ct)
     {
         try
         {
             // Asked for the way the Azure clients ask, so the data requests reuse this token.
-            await credential.GetTokenAsync(new TokenRequestContext([Scope(cli)], isCaeEnabled: true), ct);
+            await credential.GetTokenAsync(new TokenRequestContext([scope], isCaeEnabled: true), ct);
             credential.StartData();
             return null;
         }

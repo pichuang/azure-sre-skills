@@ -550,7 +550,7 @@ public partial class TriageTests
     {
         var report = ResourceCheck.Evaluate(Check(), false);
         Assert.Equal("Healthy", report.Verdict);
-        Assert.StartsWith("No problem found with vm-app-01: it exists, provisioningState is Succeeded, Resource Health reports Available now", report.Answer);
+        Assert.StartsWith("No problem found with vm-app-01: it exists, provisioningState is Succeeded, Resource Health reports Available when read", report.Answer);
         Assert.Contains(report.Conclusion, c => c.Contains("Changes in the last 7d (2026-11-29 12:00:00 to 2026-12-06 12:00:00): 0 Activity Log operation(s) with an operation ID (0 succeeded, 0 failed, 0 not finished or with another status); 0 Resource Graph change record(s)."));
         Assert.Contains("no alert marked Fired can be read as the current state.", report.Answer);
         Assert.Contains(report.Conclusion, c => c.Contains("child resources were not checked"));

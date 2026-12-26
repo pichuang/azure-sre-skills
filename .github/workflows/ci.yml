@@ -86,6 +86,15 @@ jobs:
           # A missing subscription is a usage error (exit 2) on every platform, before any Azure call.
           & $exe whoami
           if ($LASTEXITCODE -ne 2) { Write-Host "::error::azops whoami exited $LASTEXITCODE, expected 2"; exit 1 }
+          # The preview commands are in the same executable. The az-* skills use it only when it prints this ID.
+          # Exactly one line with exactly this text: -ne ignores case, and on several lines it filters instead of comparing.
+          $capability = @(& $exe preview-capability)
+          if ($LASTEXITCODE -ne 0 -or $capability.Count -ne 1 -or $capability[0] -cne 'azure-sre-preview-5') { Write-Host "::error::azops preview-capability printed '$capability' (exit $LASTEXITCODE)"; exit 1 }
+          $preview = & $exe conn --help
+          if ($LASTEXITCODE -ne 0 -or $preview[0] -ne 'Preview commands (read-only; they need no profile):') { Write-Host "::error::azops conn --help failed"; exit 1 }
+          # Bad input is refused (exit 2) before any sign-in or Azure call, and the unknown option isn't repeated.
+          $refused = & $exe check --no-such-option-Zx9 --json | Out-String
+          if ($LASTEXITCODE -ne 2 -or $refused -notmatch 'Unknown option for check' -or $refused -match 'Zx9') { Write-Host "::error::azops check with an unknown option exited $LASTEXITCODE"; exit 1 }
           exit 0
 
       # Packager, installer, and build script tests. The installers run against a fake release served

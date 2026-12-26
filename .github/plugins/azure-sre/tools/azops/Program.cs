@@ -6,12 +6,18 @@ namespace AzOps;
 
 internal static class Program
 {
-    public static Task<int> Main(string[] args) => RunAsync(args, new AppHost());
+    // The console is set to UTF-8 before the host takes Console.Out: on Windows, changing the encoding replaces that writer.
+    public static async Task<int> Main(string[] args)
+    {
+        using var console = Platform.UseUtf8Console();
+        return await RunAsync(args, new AppHost());
+    }
 
     internal static async Task<int> RunAsync(string[] args, AppHost host)
     {
         Cli? cli = null;
-        using var console = Platform.UseUtf8Console();
+        // The output mode of conn, check and run, known once their own arguments are parsed.
+        bool? previewJson = null;
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; cancel.Cancel(); };
         Console.CancelKeyPress += onCancel;
@@ -19,7 +25,7 @@ internal static class Program
         try
         {
             if (TriageArgs.Handles(args))
-                return await Triage.RunAsync(args, host.Out, cancel.Token);
+                return await Triage.RunAsync(args, host, cancel.Token, parsed => previewJson = parsed.Json);
             cli = Cli.Parse(args);
             if (cli is null)
             {
@@ -41,22 +47,22 @@ internal static class Program
             using var auth = await host.Authenticate(cli, ct);
             var credential = new CommandCredential(auth.Credential, cli.Auth, cancel.Token);
             if (await TokenCheck.RunAsync(credential, cli, ct) is { } failure)
-                return NoToken(failure, cli, host);
+                return NoToken(failure, cli.Json, host);
             var azure = new AzureOperations(credential, host);
             if (profile is not null)
                 return (int)await azure.RunScenarioAsync(cli, profile, host.Out, ct);
             return (int)await ExecuteAsync(azure, auth, cli, query, script, ct, cancel.Token, host);
         }
         // A later token request that fails before any data request was sent: still nothing to show.
-        catch (TokenFailureException ex) when (ex.BeforeData && cli is not null)
+        catch (TokenFailureException ex) when (ex.BeforeData)
         {
-            return NoToken(ex.Failure, cli, host);
+            return NoToken(ex.Failure, WantsJson(cli, previewJson, args), host);
         }
         catch (Exception ex) when (Errors.Expected(ex))
         {
             var code = Errors.Exit(ex);
             var message = cancel.IsCancellationRequested ? "Cancelled." : Errors.Describe(ex, cli?.Auth ?? AuthMode.Cli);
-            if (cli?.Json == true || (cli is null && args.TakeWhile(a => a != "--").Contains("--json")))
+            if (WantsJson(cli, previewJson, args))
                 Output.Json(host.Out, new ErrorResult(message, (int)code));
             else
                 host.Error.WriteLine($"azops: {message}");
@@ -69,9 +75,13 @@ internal static class Program
     }
 
     // No header, no evidence level and no query list: nothing here is a result.
-    private static int NoToken(TokenFailure failure, Cli cli, AppHost host)
+    // The parsed arguments decide. Only when parsing itself failed is a --json among the arguments taken as the mode.
+    private static bool WantsJson(Cli? cli, bool? previewJson, string[] args) =>
+        cli?.Json ?? previewJson ?? args.TakeWhile(a => a != "--").Contains("--json");
+
+    private static int NoToken(TokenFailure failure, bool json, AppHost host)
     {
-        if (cli.Json)
+        if (json)
             Output.Json(host.Out, new ErrorResult($"{failure.FirstLine}. {failure.Reason} {failure.Fix}", (int)failure.Exit));
         else
             host.Error.WriteLine($"{failure.FirstLine}\n{failure.Reason}\n{failure.Fix}");

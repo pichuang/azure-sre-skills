@@ -114,15 +114,23 @@ Releases cover macOS, Linux (glibc), and Windows on x64 and Arm64.
 
 ## Try the preview commands
 
-The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. They work as slash commands and as plain questions, need no profile, and only read from Azure. `/az-run` previews a script; it never runs one.
+The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. They work as slash commands and as plain questions, need no profile, and only read from Azure. `/az-run` previews a script; it never runs one. It does write on your machine: it keeps the script in a temporary file while it runs and removes it afterwards.
 
-1. On macOS or Linux, sign in with `az login`, and build `azops` with the .NET 10 SDK. Windows isn't supported in this preview. The skills use the copy this builds inside the plugin folder; you don't need to add it to `PATH`.
+1. Sign in with `az login`, and build `azops` with the .NET 10 SDK. The skills use the copy this builds inside the plugin folder; you don't need to add it to `PATH`. On macOS or Linux:
 
    ```bash
    bash .github/plugins/azure-sre/tools/azops/build.sh
    ```
 
-2. Start GitHub Copilot CLI with the plugin folder from your clone, without installing it:
+   On Windows, in PowerShell:
+
+   ```powershell
+   .\.github\plugins\azure-sre\tools\azops\build.ps1
+   ```
+
+   The skills have PowerShell steps for Windows, where the executable is `azops.exe`. Those steps and the preview commands haven't been run on a Windows machine yet.
+
+2. Start GitHub Copilot CLI with the plugin folder from your clone, without installing it. The same line works in PowerShell:
 
    ```bash
    copilot --plugin-dir "$PWD/.github/plugins/azure-sre"

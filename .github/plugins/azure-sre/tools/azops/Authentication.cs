@@ -19,8 +19,13 @@ internal sealed class Authentication(TokenCredential credential, Identity? princ
     public static async Task<Authentication> CreateAsync(Cli cli, CancellationToken ct)
     {
         if (cli.Auth == AuthMode.Cli)
-            return new(new AzureCliCredential(new AzureCliCredentialOptions { Subscription = cli.AuthSubscription }),
-                null, cli.AuthSubscription);
+        {
+            // conn, check and run can leave the subscription out and use the Azure CLI's current one. The option refuses null.
+            var options = new AzureCliCredentialOptions();
+            if (cli.AuthSubscription is not null)
+                options.Subscription = cli.AuthSubscription;
+            return new(new AzureCliCredential(options), null, cli.AuthSubscription);
+        }
 
         if (!OperatingSystem.IsMacOS())
             throw new UsageException(Platform.SpUnsupportedMessage(Platform.Name));

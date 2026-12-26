@@ -177,7 +177,9 @@ internal static class RunPreview
     {
         try
         {
-            return File.ReadAllText(path);
+            // PowerShell passes ~ to a program as it is, so it is expanded here as it is for --profile.
+            return File.ReadAllText(Platform.ExpandHome(path, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                OperatingSystem.IsWindows()));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {

@@ -67,8 +67,11 @@ internal sealed partial class AzureOperations
         private readonly Queue<TimeSpan> sent = new();
 
         public override ValueTask ProcessAsync(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline) =>
-            message.Request.Uri.Path.Contains("/providers/Microsoft.Insights/eventtypes/management/values", StringComparison.OrdinalIgnoreCase)
-                ? SendInTurnAsync(message, pipeline) : ProcessNextAsync(message, pipeline);
+            Counts(message.Request.Uri.Path) ? SendInTurnAsync(message, pipeline) : ProcessNextAsync(message, pipeline);
+
+        // True for an Activity Log request. The limit is counted by this path.
+        internal static bool Counts(string path) =>
+            path.Contains("/providers/Microsoft.Insights/eventtypes/management/values", StringComparison.OrdinalIgnoreCase);
 
         public override void Process(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline) =>
             ProcessAsync(message, pipeline).AsTask().GetAwaiter().GetResult();
@@ -134,7 +137,11 @@ internal sealed partial class AzureOperations
         return subscriptions.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ThenBy(s => s.Id).ToArray();
     }
 
-    private sealed record GraphPage(JsonElement Data, string? SkipToken, bool Truncated);
+    private sealed record GraphPage(JsonElement Data, string? SkipToken, bool Truncated)
+    {
+        public long? TotalRecords { get; init; }
+        public bool ScopeLimited { get; init; }
+    }
 
     public async Task<GraphResult> GraphAsync(string query, string[] subscriptions, CancellationToken ct)
     {
@@ -178,12 +185,26 @@ internal sealed partial class AzureOperations
             throw new RequestFailedException(message.Response);
         using var json = JsonDocument.Parse(message.Response.Content.ToMemory());
         var page = json.RootElement;
+        // A reply in another form can't be paged, so nothing is known about how complete it is.
+        const string unexpected = "Resource Graph returned a reply in an unexpected format, so the result may be incomplete.";
+        if (page.ValueKind != JsonValueKind.Object)
+            throw new OperationException(unexpected);
         if (!page.TryGetProperty("data", out var data))
             throw new OperationException("Resource Graph response is missing its data field.");
+        var next = page.TryGetProperty("$skipToken", out var token) ? token : default;
+        if (next.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String))
+            throw new OperationException(unexpected);
         return new(data.Clone(),
-            page.TryGetProperty("$skipToken", out var next) ? next.GetString() : null,
+            next.ValueKind == JsonValueKind.String ? next.GetString() : null,
             page.TryGetProperty("resultTruncated", out var truncated) &&
-                string.Equals(truncated.ToString(), "true", StringComparison.OrdinalIgnoreCase));
+                string.Equals(truncated.ToString(), "true", StringComparison.OrdinalIgnoreCase))
+        {
+            TotalRecords = page.TryGetProperty("totalRecords", out var total) && total.ValueKind == JsonValueKind.Number &&
+                total.TryGetInt64(out var count) ? count : null,
+            // The tenant has more subscriptions than one query covers, so a query without a subscription list missed some.
+            ScopeLimited = message.Response.Headers.TryGetValue("x-ms-tenant-subscription-limit-hit", out var hit) &&
+                string.Equals(hit, "true", StringComparison.OrdinalIgnoreCase)
+        };
     }
 
     public async Task<LogsResult> LogsAsync(Cli cli, string query, CancellationToken ct)

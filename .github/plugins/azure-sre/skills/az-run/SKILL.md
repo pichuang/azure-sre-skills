@@ -21,7 +21,7 @@ If one is missing, ask for that one only and show the example `/az-run vm-app-01
 
 ## 2. Run azops
 
-The script can hold secrets, so it goes in a private folder outside the repository and is removed on every path out of this skill.
+The script can hold secrets, so it goes in a private folder outside the repository and is removed on every path out of this skill. If the session is ended from outside, the file can remain; the removal step can't cover that.
 
 1. Make the folder. `mktemp -d` creates it for the current user only, under the system's temporary folder:
 
@@ -30,11 +30,32 @@ The script can hold secrets, so it goes in a private folder outside the reposito
    ```
 
    If the printed path is inside the current repository or working tree, don't use it: remove it and stop.
+
+   In PowerShell on Windows, run this block as one command. It stops before it creates anything when a folder on the way to the temporary folder is a link, or when the new folder would be inside the repository or the working folder (compared by whole folder names). It then creates the folder, limits it to the current user, and reads the permissions back:
+
+   ```powershell
+   $ErrorActionPreference = 'Stop'
+   $d = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())))
+   for ($p = Split-Path -Parent $d; $p; $p = Split-Path -Parent $p) { if ((Get-Item -LiteralPath $p -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "stop: $p is a link" } }
+   $roots = @((Get-Location).ProviderPath); try { $top = & git rev-parse --show-toplevel 2>$null; if ($LASTEXITCODE -eq 0 -and $top) { $roots += $top } } catch { }
+   foreach ($r in $roots) { $root = [System.IO.Path]::GetFullPath($r).TrimEnd('\', '/') + '\'; if (($d + '\').StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'stop: the folder would be inside the repository or the working folder' } }
+   $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+   $acl = New-Object System.Security.AccessControl.DirectorySecurity
+   $acl.SetAccessRuleProtection($true, $false)
+   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+   New-Item -ItemType Directory -Path $d | Out-Null
+   try { Set-Acl -LiteralPath $d -AclObject $acl; $now = Get-Acl -LiteralPath $d; $others = @($now.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -ne $me }); if (-not $now.AreAccessRulesProtected -or $others.Count -gt 0) { throw 'stop: the folder is not private' } } catch { [System.IO.Directory]::Delete($d, $false); throw }
+   $d
+   ```
+
+   If the block stops with an error, or prints anything other than one folder path, don't write the script anywhere. Quote the error and stop.
 2. Write the script to `<that folder>/script.txt` exactly as the user gave it. Use the file-writing tool, not a shell command, so the text never passes through the shell. Then limit the file to the current user:
 
    ```bash
    chmod 600 '<that folder>/script.txt'
    ```
+
+   On Windows, the file is `<that folder>\script.txt` and this step is skipped.
 
 3. Run the preview:
 
@@ -42,11 +63,21 @@ The script can hold secrets, so it goes in a private folder outside the reposito
    azops run '<VM or scope>' --file '<that folder>/script.txt'
    ```
 
+   ```powershell
+   & '<full path to azops.exe>' run '<VM or scope>' --file '<that folder>\script.txt'
+   ```
+
 4. Remove the file and the folder. Do this after the run, and also when you stop early for any reason after step 1: azops isn't available, the input is refused, the run fails, or the user cancels.
 
    ```bash
    rm -f '<that folder>/script.txt' && rmdir '<that folder>'
    ```
+
+   ```powershell
+   $d = '<that folder>'; $f = Join-Path $d 'script.txt'; try { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction Stop }; [System.IO.Directory]::Delete($d, $false); 'removed' } catch { "not removed: $($_.Exception.Message)" }
+   ```
+
+   The PowerShell line skips a file that was never written, stops when an existing file can't be removed, and removes the folder only when it is empty.
 
    If the removal fails or the environment blocks it, don't try another way to delete it. Tell the user that the script is still at that path, give the path, and ask them to delete it.
 
@@ -79,12 +110,13 @@ Do this for every value that goes on the command line. Check the user's own text
 - A name can't start with `-`. azops refuses a name that looks like an option.
 - Put each accepted value in single quotes as its own argument. The allowed characters contain no quote, so nothing needs escaping. Never build the command with `eval`, `sh -c`, a here-document, or command substitution, and never join values into one string.
 - A folder or file path that you put on the command line isn't user input, but it can contain a single quote. Inside the single quotes, write each one as `'\''`. Change nothing else in the path.
+- In PowerShell the same rules hold, with three differences. Start the line with the call operator and the full path, `& '<full path to azops.exe>'`, because a quoted path alone is only a string. Inside the single quotes, write a single quote in a path as `''`. Never build the command with `Invoke-Expression`, `cmd /c`, `Start-Process`, or a string that is run later, and don't use double quotes, which expand `$` and backticks. In `cmd`, start `powershell` or `pwsh` first; there are no steps for `cmd` quoting.
 - If the user gives a resource ID together with a subscription, the two must agree. azops checks every resource ID in the command first and refuses a mismatch before it reads anything; pass that on and ask which one is right.
 - azops checks the values again. If it refuses one, quote its message and ask the user for the value.
 
 ## Find azops
 
-These steps work on macOS and Linux. Windows isn't supported in this preview: if the shell is PowerShell or cmd, say so and stop.
+Use the bash steps on macOS and Linux. On Windows, use the PowerShell steps, in Windows PowerShell 5.1 or PowerShell 7, where the executable is `azops.exe`. The PowerShell steps haven't been run on a Windows machine yet. If one of them fails, quote the error, say that the Windows steps of this preview are untested, and stop. Don't try another way.
 
 Use the first copy that passes the capability check. Don't build or install anything without being asked.
 
@@ -94,8 +126,18 @@ Use the first copy that passes the capability check. Don't build or install anyt
    cd -P '<folder that holds this SKILL.md>' && cd -P ../../tools/azops/out && pwd -P
    ```
 
-   If that folder has an executable `azops`, it is a candidate. Call it by that full path.
-2. `azops` on `PATH` is the second candidate.
+   In PowerShell, this line follows the link first when the skill folder is one, and prints the full path of the plugin's `azops.exe`, or `no copy in the plugin`:
+
+   ```powershell
+   $s = Get-Item -LiteralPath '<folder that holds this SKILL.md>' -Force; if ($s.LinkType) { $t = @($s.Target)[0]; if (-not [System.IO.Path]::IsPathRooted($t)) { $t = Join-Path $s.Parent.FullName $t }; $s = Get-Item -LiteralPath $t -Force }; $exe = [System.IO.Path]::GetFullPath((Join-Path $s.FullName '../../tools/azops/out/azops.exe')); if (Test-Path -LiteralPath $exe -PathType Leaf) { $exe } else { 'no copy in the plugin' }
+   ```
+
+   If that folder has an executable `azops` (`azops.exe` on Windows), it is a candidate. Call it by that full path.
+2. `azops` on `PATH` is the second candidate. In PowerShell, look for `azops.exe` by that name, so a `.cmd` or `.bat` file is never taken, and call it by the full path this prints:
+
+   ```powershell
+   (Get-Command azops.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+   ```
 
 The capability check is the same for both. Run the candidate with the one argument `preview-capability`:
 
@@ -103,9 +145,15 @@ The capability check is the same for both. Run the candidate with the one argume
 '<full path to azops>' preview-capability
 ```
 
-Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-4`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
+In PowerShell, print the exit code on the next line:
 
-If no candidate passes, tell the user which copies you tried and what each printed, and that `bash tools/azops/build.sh` in the plugin folder rebuilds azops with the .NET 10 SDK (the first build downloads packages and takes a few minutes). Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.
+```powershell
+& '<full path to azops.exe>' preview-capability; "exit code $LASTEXITCODE"
+```
+
+Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-5`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
+
+If no candidate passes, tell the user which copies you tried and what each printed, and that `bash tools/azops/build.sh` in the plugin folder rebuilds azops with the .NET 10 SDK (the first build downloads packages and takes a few minutes). On Windows, `.\tools\azops\build.ps1` run from PowerShell in the plugin folder does the same. Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.
 
 ## Read the result
 

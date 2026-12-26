@@ -65,6 +65,11 @@ internal sealed record Cli(
         The default is --auth cli. Provide --subscription unless a single subscription can be inferred.
         """;
 
+    // conn, check and run have their own arguments. This carries what the sign-in needs from them.
+    internal static Cli ForSignIn(string? subscription, bool json, TimeSpan timeout) =>
+        new(Command.WhoAmI, AuthMode.Cli, json, timeout, string.IsNullOrWhiteSpace(subscription) ? null : subscription,
+            null, null, null, null, null, null, [], [], null, null, null, null, 4, false, false, DefaultFullMaxChunks, true);
+
     public static Cli? Parse(string[] args)
     {
         if (args.Length == 0)

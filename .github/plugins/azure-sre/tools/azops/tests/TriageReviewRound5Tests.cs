@@ -58,7 +58,7 @@ public partial class TriageTests
     }
 
     [Fact]
-    public void VerifyR4HealthTransitionAfterSnapshotCannotDecideSnapshotVerdict()
+    public void VerifyR4CurrentHealthThatStartedAfterTheCutOffStillDecidesTheVerdict()
     {
         var report = ResourceCheck.Evaluate(Check(health: Health("Degraded", "2026-12-06T04:00:01Z"), alerts: R4Mixed), false);
         var details = (CheckDetails)report.Details!;
@@ -117,7 +117,7 @@ public partial class TriageTests
         var alerts = new[] { Alert("a", "2026-12-04T03:00:00Z"), Alert("b", "2026-12-05T03:00:00Z") }.Take(timed)
             .Concat(Enumerable.Range(0, untimed).Select(i => Alert($"u{i}", null)));
         var report = ResourceCheck.Evaluate(Check(alerts: $"[{string.Join(',', alerts)}]"), false);
-        Assert.StartsWith("vm-app-01 is Available now, but: " + expected, report.Answer);
+        Assert.StartsWith("vm-app-01 is Available when read, but: " + expected, report.Answer);
         Assert.Equal(timed + untimed, ((CheckDetails)report.Details!).AlertsFiredUnconfirmed);
         if (untimed > 0)
             Assert.DoesNotContain("the latest u", report.Answer);
@@ -127,7 +127,7 @@ public partial class TriageTests
     public void TheFirstSentenceListsFailedOperationsThenAlerts()
     {
         var report = ResourceCheck.Evaluate(Check(activity: WithOperationId(Activity("Failed"), "op-1"), alerts: R4Mixed), false);
-        Assert.StartsWith("vm-app-01 is Available now, but: 1 operation(s) failed in the last 7d", report.Answer);
+        Assert.StartsWith("vm-app-01 is Available when read, but: 1 operation(s) failed in the last 7d", report.Answer);
         Assert.True(report.Answer.IndexOf("operation(s) failed", StringComparison.Ordinal) < report.Answer.IndexOf("alert(s) are marked Fired", StringComparison.Ordinal));
         var gap = ResourceCheck.Evaluate(Check(activity: WithOperationId(Activity("Failed"), "op-1"), alerts: R4Mixed,
             healthOutcome: new(SourceWords.QueryFailed, null, "HTTP 409")), false);

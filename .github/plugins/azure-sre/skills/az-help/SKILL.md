@@ -29,7 +29,7 @@ Answer from this page, in the user's language. Don't run any command. If the use
 - IP addresses are plain decimal with no leading zero: `10.0.1.4`, not `010.0.1.4`.
 - Every command is read-only and uses the current Azure CLI sign-in (`az login`). No profile is needed.
 - Every answer has the same five parts: 結論、依據、還不知道的事、下一步、耗時. Times are Taiwan time (UTC+8).
-- The commands need `azops` from this plugin. If it isn't built, or it is an older build, run `bash tools/azops/build.sh` in the plugin folder (it needs the .NET 10 SDK). The commands use a copy only when `azops preview-capability` prints `azure-sre-preview-4`. Otherwise they stop and say so; they don't fall back to other queries. Windows isn't supported in this preview.
+- The commands need `azops` from this plugin. If it isn't built, or it is an older build, run `bash tools/azops/build.sh` in the plugin folder (it needs the .NET 10 SDK). On Windows, run `.\tools\azops\build.ps1` from PowerShell in the plugin folder. The commands use a copy only when `azops preview-capability` prints `azure-sre-preview-5`. Otherwise they stop and say so; they don't fall back to other queries. On Windows the commands use PowerShell steps that haven't been run on a Windows machine yet.
 - `/az-conn` searches every protocol unless you name one (TCP, UDP, or ICMP); then it answers from that protocol's records only.
 - A resource ID and a subscription given together must agree, or nothing is read.
 - When a source fails or the time limit passes, the answer says first that it isn't final. Ask again and allow up to 10 minutes, or use a shorter time range.

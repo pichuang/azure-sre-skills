@@ -41,6 +41,8 @@ internal sealed record CheckDetails(string Verdict, bool? Exists, string? Type, 
     public int? AlertsFiredWithoutState { get; init; }
     /// <summary>Alerts left out of the counts: started before the period (stateless or resolved) or after the snapshot time.</summary>
     public AlertRecord[] AlertsExcluded { get; init; } = [];
+    /// <summary>Activity Log records with no resourceId or resourceUri. They are in no count, and the run is incomplete.</summary>
+    public int? ActivityRecordsWithoutResourceId { get; init; }
     /// <summary>ActivityOperations and FailedOperations count rows that have an operation ID. These two count single events without one.</summary>
     public int? ActivityEventsWithoutOperationId { get; init; }
     public int? FailedEventsWithoutOperationId { get; init; }
@@ -163,12 +165,16 @@ internal static class ResourceCheck
         // 3. Changes: Activity Log operations and Resource Graph change records.
         CheckOperation[]? operations = null;
         ActivityEvent? latestWrite = null;
+        var unattributed = 0;
         if (e.Activity.Ok)
         {
             try
             {
-                var events = e.Activity.Value!
-                    .Select(r => (Row: r, Id: r.String("resourceId") ?? r.String("resourceUri") ?? r.Field("authorization").String("scope")))
+                // As in azops changes: only resourceId or resourceUri names the resource of a record. One with neither
+                // is counted and never guessed at from authorization.scope.
+                var named = e.Activity.Value!.Select(r => (Row: r, Id: ActivityChanges.EventResourceId(r))).ToArray();
+                unattributed = named.Count(r => r.Id is null);
+                var events = named
                     .Where(r => ActivityChanges.InScope(r.Id, e.Id, e.Children))
                     .Select(r => (Event: ActivityChanges.ReadEvent(r.Row, r.Id!), Category: r.Row.Label("category"))).ToArray();
                 operations = Group(events.Select(ev => ev.Event));
@@ -270,6 +276,8 @@ internal static class ResourceCheck
             gaps.Add("provisioningState is Canceled");
         if (operations is null)
             gaps.Add("the Activity Log could not be read");
+        else if (unattributed > 0)
+            gaps.Add($"{unattributed} Activity Log record(s) have no resource ID, so it is not known whether they belong to this resource, and they are in no count");
         if (!e.Changes.Ok)
             gaps.Add("Resource Graph change records could not be read");
         if (!e.Diagnostics.Ok)
@@ -326,8 +334,8 @@ internal static class ResourceCheck
             "FindingsFound (partial coverage)" => $"Findings were recorded for {name}: {string.Join("; ", findings)}. " +
                 $"Its current state is not confirmed, because {string.Join("; ", gaps)}.",
             "Healthy" => $"No problem found with {name}: it exists" + (state is null ? "" : $", provisioningState is {state}") +
-                $", Resource Health reports Available now, every source was read, no failed operation or event was recorded in the last {changeText}, and no alert marked Fired can be read as the current state.{resolvedNote}{excludedNote}",
-            "AvailableWithFindings" => $"{name} is Available now, but: {string.Join("; ", findings)}.{resolvedNote}{excludedNote}",
+                $", Resource Health reports Available when read, every source was read, no failed operation or event was recorded in the last {changeText}, and no alert marked Fired can be read as the current state.{resolvedNote}{excludedNote}",
+            "AvailableWithFindings" => $"{name} is Available when read, but: {string.Join("; ", findings)}.{resolvedNote}{excludedNote}",
             _ => $"No problem found with {name} in what could be read, but this is not a clean result: {string.Join("; ", gaps.Concat(findings))}."
         };
 
@@ -420,7 +428,7 @@ internal static class ResourceCheck
         if (type == "microsoft.compute/virtualmachines" && row is not null)
             next.Add("For a connection problem to or from this VM, use azops conn with the two IP addresses.");
 
-        var incomplete = Triage.Exit(sources, deadlineHit) != 0;
+        var incomplete = Triage.Incomplete(sources, deadlineHit, skipped: unattributed > 0);
         return new("check", incomplete ? TriageReport.Partial : TriageReport.Complete, verdict, answer)
         {
             Query = new CheckQuery(e.Id, healthText, changeText, alertText, Triage.Tw(from), Triage.Tw(e.Now), e.Children),
@@ -434,11 +442,12 @@ internal static class ResourceCheck
                 e.Alerts.Ok ? fired.Length : null, e.Alerts.Ok ? resolved.Length : null, e.Alerts.Ok ? uncertain.Length : null, settings)
                 {
                     AlertsFiredWithoutState = e.Alerts.Ok ? stateless.Length : null, AlertsExcluded = excluded,
-                    ActivityEventsWithoutOperationId = loose?.Length, FailedEventsWithoutOperationId = operations is null ? null : failedEvents
+                    ActivityEventsWithoutOperationId = loose?.Length, FailedEventsWithoutOperationId = operations is null ? null : failedEvents,
+                    ActivityRecordsWithoutResourceId = unattributed > 0 ? unattributed : null
                 },
             // The main target not found, or not readable for lack of permission, is "no result for what was asked".
             ExitCode = verdict == "NotFound" || e.Resource.Status == SourceWords.PermissionDenied
-                ? (int)ExitCode.Validation : Triage.Exit(sources, deadlineHit)
+                ? (int)ExitCode.Validation : incomplete ? (int)ExitCode.Failure : (int)ExitCode.Success
         };
     }
 
