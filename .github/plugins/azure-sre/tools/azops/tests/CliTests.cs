@@ -6,14 +6,37 @@ public class CliTests
     private const string VmId = $"/subscriptions/{Id}/resourceGroups/example/providers/Microsoft.Compute/virtualMachines/vm01";
 
     [Fact]
-    public void DefaultGraphScopeIsAllAndQueriesCanBeLiteral()
+    public void GraphScopeDefaultsToTheAuthSubscriptionAndQueriesCanBeLiteral()
     {
         var cli = Cli.Parse(["arg", "--subscription", Id, "--json", "--timeout=42", "--", "--query"])!;
         Assert.Equal(AuthMode.Cli, cli.Auth);
-        Assert.Empty(cli.Subscriptions);
+        Assert.Equal([Id], cli.Subscriptions);
         Assert.True(cli.Json);
         Assert.Equal("--query", cli.Query);
         Assert.Equal(TimeSpan.FromSeconds(42), cli.Timeout);
+    }
+
+    [Fact]
+    public void SubsAllIsRecordedApartFromAnOmittedSubs()
+    {
+        var all = Cli.Parse(["arg", "Resources", "--subscription", Id, "--subs", "all"])!;
+        Assert.True(all.AllSubscriptions);
+        Assert.Empty(all.Subscriptions);
+        var omitted = Cli.Parse(["arg", "Resources", "--subscription", Id])!;
+        Assert.False(omitted.AllSubscriptions);
+        Assert.Equal([Id], omitted.Subscriptions);
+        var sp = Cli.Parse(["arg", "Resources", "--auth", "sp"])!;
+        Assert.False(sp.AllSubscriptions);
+        Assert.Empty(sp.Subscriptions);
+    }
+
+    [Fact]
+    public void FirewallDenyTakesDestinationPortAndSrcAsSource()
+    {
+        var cli = Cli.Parse(["fw-deny", "--subscription", Id, "--src", "2001:0db8::1", "--dst", "2001:0db8:1::9", "--port", "8443"])!;
+        Assert.Equal(("2001:db8::1", "2001:db8:1::9", 8443), (cli.SourceIp, cli.DestinationIp, cli.DestinationPort));
+        var plain = Cli.Parse(["fw-deny", "--subscription", Id, "--source", "2001:db8::1"])!;
+        Assert.Equal(("2001:db8::1", null, null), (plain.SourceIp, plain.DestinationIp, plain.DestinationPort));
     }
 
     [Fact]
@@ -104,6 +127,11 @@ public class CliTests
     [InlineData($"kql table --workspace {Id} --tz Not/A_TimeZone")]
     [InlineData("fw-deny --fqdn *.example.com")]
     [InlineData("fw-deny --source example.com")]
+    [InlineData("fw-deny --dst 2001:db8:1::9 --fqdn example.com")]
+    [InlineData("fw-deny --dst example.com")]
+    [InlineData("fw-deny --port 0")]
+    [InlineData("fw-deny --src 2001:db8::1 --source 2001:db8::1")]
+    [InlineData("changes policy --dst 2001:db8:1::9")]
     [InlineData("changes policy --days 91")]
     [InlineData("net-path vm example.com --port 65536")]
     public void RejectsInvalidArguments(string args) => Assert.Throws<UsageException>(() => Cli.Parse(args.Split(' ')));

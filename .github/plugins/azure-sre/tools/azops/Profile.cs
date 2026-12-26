@@ -15,8 +15,11 @@ internal sealed record OpsProfile(Dictionary<string, ProfileSubscription> Subscr
     public string[] SubscriptionIds => Subscriptions.Values.Select(s => s.Id).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     public ProfileHost? Host(string ip) => IPAddress.TryParse(ip, out var parsed) ? Hosts.GetValueOrDefault(parsed.ToString()) : null;
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web);
+    internal static string DefaultPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        ".config", "azops", "profile.json");
 
-    public static async Task<OpsProfile> LoadAsync(string? path, CancellationToken ct)
+    // optional: a file that is not there gives the empty profile. A file that is there but cannot be read is still an error.
+    public static async Task<OpsProfile> LoadAsync(string? path, CancellationToken ct, string? needs = null, bool optional = false)
     {
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         path ??= Environment.GetEnvironmentVariable("AZOPS_PROFILE") ?? Path.Combine(home, ".config", "azops", "profile.json");
@@ -25,13 +28,30 @@ internal sealed record OpsProfile(Dictionary<string, ProfileSubscription> Subscr
         {
             return Parse(await File.ReadAllTextAsync(path, ct));
         }
-        catch (FileNotFoundException) { throw new UsageException($"Couldn't find the azops profile: {path}."); }
-        catch (DirectoryNotFoundException) { throw new UsageException($"Couldn't find the azops profile: {path}."); }
+        catch (Exception ex) when (optional && ex is FileNotFoundException or DirectoryNotFoundException) { return Empty; }
+        catch (FileNotFoundException) { throw NotFound(path, needs); }
+        catch (DirectoryNotFoundException) { throw NotFound(path, needs); }
         catch (JsonException ex) { throw new UsageException($"Invalid JSON in the azops profile: {path} (field {ex.Path ?? "$"})."); }
         catch (UsageException ex) { throw new UsageException($"azops profile {path}: {ex.Message}"); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         { throw new UsageException($"Couldn't read the azops profile: {path}. Check the path and permissions."); }
     }
+
+    // `changes` uses a profile only for the name lookup scope and the identity map, so it runs without one.
+    internal static readonly OpsProfile Empty = new([], "", "", new("", ""), [], new("", 0),
+        new(StringComparer.OrdinalIgnoreCase), null);
+
+    internal static Task<OpsProfile> LoadForAsync(Cli cli, AppHost host, CancellationToken ct) =>
+        LoadAsync(cli.ProfilePath ?? host.ProfileEnvPath ?? host.ProfileDefaultPath, ct, cli.Command switch
+        {
+            Command.FwDeny => "fw-deny reads firewallResourceId, socWorkspace and hosts from it.",
+            Command.NetPath => "net-path reads subscriptions, firewallResourceId, socWorkspace and proxy from it.",
+            _ => null
+        }, optional: cli.Command == Command.Changes && cli.ProfilePath is null && host.ProfileEnvPath is null);
+
+    private static UsageException NotFound(string path, string? needs) => new(
+        $"Couldn't find the azops profile: {path}. {needs} ".Replace("  ", " ", StringComparison.Ordinal) +
+        "Copy profiles/azops.example.json from the azure-sre plugin, fill it in, and pass it with --profile <file>.");
 
     internal static OpsProfile Parse(string json)
     {

@@ -6,23 +6,26 @@ namespace AzOps;
 
 internal static class Program
 {
-    public static async Task<int> Main(string[] args)
+    public static Task<int> Main(string[] args) => RunAsync(args, new AppHost());
+
+    internal static async Task<int> RunAsync(string[] args, AppHost host)
     {
         Cli? cli = null;
         using var console = Platform.UseUtf8Console();
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; cancel.Cancel(); };
         Console.CancelKeyPress += onCancel;
+        using var external = host.UserCancel.Register(cancel.Cancel);
         try
         {
             cli = Cli.Parse(args);
             if (cli is null)
             {
-                Console.WriteLine(Cli.Help);
+                host.Out.WriteLine(Cli.Help);
                 return (int)ExitCode.Success;
             }
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
-            deadline.CancelAfter(cli.Timeout);
+            host.StartDeadline(deadline, cli.Timeout);
             var ct = deadline.Token;
             var query = cli.Query;
             if (cli.Command == Command.Kql && query?.StartsWith('@') == true)
@@ -32,21 +35,29 @@ internal static class Program
                 script = await ReadInputAsync(cli.ScriptFile, "PowerShell script", ct);
             if (cli.Command == Command.RunCmd && !cli.Managed && !cli.Full && cli.ScriptKind == ScriptKind.PowerShell)
                 ActionRunCommand.ValidatePowerShellLength(script!);
-            var profile = cli.IsScenario ? await OpsProfile.LoadAsync(cli.ProfilePath, ct) : null;
-            using var auth = await Authentication.CreateAsync(cli, ct);
-            var azure = new AzureOperations(auth.Credential);
+            var profile = cli.IsScenario ? await OpsProfile.LoadForAsync(cli, host, ct) : null;
+            using var auth = await host.Authenticate(cli, ct);
+            var credential = new CommandCredential(auth.Credential, cli.Auth, cancel.Token);
+            if (await TokenCheck.RunAsync(credential, cli, ct) is { } failure)
+                return NoToken(failure, cli, host);
+            var azure = new AzureOperations(credential, host);
             if (profile is not null)
-                return (int)await azure.RunScenarioAsync(cli, profile, Console.Out, ct);
-            return (int)await ExecuteAsync(azure, auth, cli, query, script, ct, cancel.Token);
+                return (int)await azure.RunScenarioAsync(cli, profile, host.Out, ct);
+            return (int)await ExecuteAsync(azure, auth, cli, query, script, ct, cancel.Token, host);
+        }
+        // A later token request that fails before any data request was sent: still nothing to show.
+        catch (TokenFailureException ex) when (ex.BeforeData && cli is not null)
+        {
+            return NoToken(ex.Failure, cli, host);
         }
         catch (Exception ex) when (Errors.Expected(ex))
         {
             var code = Errors.Exit(ex);
             var message = cancel.IsCancellationRequested ? "Cancelled." : Errors.Describe(ex, cli?.Auth ?? AuthMode.Cli);
             if (cli?.Json == true || (cli is null && args.TakeWhile(a => a != "--").Contains("--json")))
-                Output.Json(Console.Out, new ErrorResult(message, (int)code));
+                Output.Json(host.Out, new ErrorResult(message, (int)code));
             else
-                Console.Error.WriteLine($"azops: {message}");
+                host.Error.WriteLine($"azops: {message}");
             return (int)code;
         }
         finally
@@ -55,10 +66,20 @@ internal static class Program
         }
     }
 
-    private static async Task<ExitCode> ExecuteAsync(AzureOperations azure, Authentication auth, Cli cli,
-        string? query, string? script, CancellationToken ct, CancellationToken cancel)
+    // No header, no evidence level and no query list: nothing here is a result.
+    private static int NoToken(TokenFailure failure, Cli cli, AppHost host)
     {
-        var writer = Console.Out;
+        if (cli.Json)
+            Output.Json(host.Out, new ErrorResult($"{failure.FirstLine}. {failure.Reason} {failure.Fix}", (int)failure.Exit));
+        else
+            host.Error.WriteLine($"{failure.FirstLine}\n{failure.Reason}\n{failure.Fix}");
+        return (int)failure.Exit;
+    }
+
+    private static async Task<ExitCode> ExecuteAsync(AzureOperations azure, Authentication auth, Cli cli,
+        string? query, string? script, CancellationToken ct, CancellationToken cancel, AppHost host)
+    {
+        var writer = host.Out;
         switch (cli.Command)
         {
             case Command.WhoAmI:
@@ -79,7 +100,13 @@ internal static class Program
             }
             case Command.Arg:
             {
-                var result = await azure.GraphAsync(query!, cli.Subscriptions, ct);
+                // An empty list sends no subscriptions field, and Resource Graph then searches every readable subscription.
+                const string everything = "all readable subscriptions";
+                var result = await azure.GraphAsync(query!, cli.Subscriptions, ct) with
+                    { Scope = cli.Subscriptions.Length > 0 ? cli.Subscriptions : everything };
+                // Printed with the result, so a query that failed is not followed by a scope it never searched.
+                if (!cli.Json)
+                    host.Error.WriteLine($"Scope: {(cli.Subscriptions.Length > 0 ? string.Join(", ", cli.Subscriptions) : everything)}");
                 if (cli.Json)
                     Output.Json(writer, result);
                 else
@@ -88,7 +115,7 @@ internal static class Program
                     Output.Table(writer, keys, result.Rows.Select(row => keys.Select(key =>
                         row.TryGetValue(key, out var value) ? (object)value : null).ToArray()));
                     if (result.Warning is not null)
-                        Console.Error.WriteLine(result.Warning);
+                        host.Error.WriteLine(result.Warning);
                 }
                 return result.Truncated ? ExitCode.Failure : ExitCode.Success;
             }
@@ -107,7 +134,7 @@ internal static class Program
                         Output.Table(writer, table.Columns, table.Rows.Select(row => table.Columns.Select(key => row[key]).ToArray()));
                     }
                     if (result.Error is not null)
-                        Console.Error.WriteLine(result.Error);
+                        host.Error.WriteLine(result.Error);
                 }
                 return result.Partial ? ExitCode.Failure : ExitCode.Success;
             }
@@ -161,10 +188,10 @@ internal static class Program
 
 internal static class Errors
 {
-    public static bool Expected(Exception ex) => ex is UsageException or OperationException or
+    public static bool Expected(Exception ex) => ex is UsageException or OperationException or TokenFailureException { BeforeData: false } or
         RequestFailedException or AuthenticationFailedException or OperationCanceledException or JsonException or HttpRequestException;
 
-    public static ExitCode Exit(Exception ex) => ex is UsageException or AuthenticationFailedException or
+    public static ExitCode Exit(Exception ex) => ex is TokenFailureException token ? token.Failure.Exit : ex is UsageException or AuthenticationFailedException or
         RequestFailedException { Status: 400 or 401 or 403 or 404 } ? ExitCode.Validation : ExitCode.Failure;
 
     public static string Describe(Exception ex, AuthMode auth, CancellationToken ct = default)
@@ -174,6 +201,8 @@ internal static class Errors
         return ex switch
         {
             UsageException or OperationException => ex.Message,
+            // Fixed wording only: the exception under it can carry claims and account details.
+            TokenFailureException token => $"A token request failed: {token.Failure.FirstLine["FAILED: ".Length..]}. {token.Failure.Reason} {token.Failure.Fix}",
             OperationCanceledException => "Operation cancelled or timed out; check --timeout and connectivity.",
             AuthenticationFailedException => auth == AuthMode.Cli
                 ? "Azure CLI authentication failed. Check az login and the intended --subscription."
