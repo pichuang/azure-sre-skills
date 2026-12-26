@@ -1,0 +1,23 @@
+// Log Analytics, Traffic Analytics for virtual network flow logs. Aggregated flows
+// for the pair. One row is many flows in one processing interval, not one connection,
+// and the interval bounds are not event times.
+// InWindow is true only for intervals that lie completely inside the window; intervals
+// that cross an edge are returned separately and never decide the answer.
+// Public addresses are not in SrcIp or DestIp, so this query covers private pairs only.
+// params: src, dst (string literals), port (int, -1 = any), start, end (datetime literals)
+NTANetAnalytics
+| where TimeGenerated between ({{start}} .. ({{end}} + 1h))
+| where SubType == "FlowLog"
+| where FlowIntervalStartTime <= {{end}} and FlowIntervalEndTime >= {{start}}
+| where (SrcIp == {{src}} and DestIp == {{dst}} and ({{port}} < 0 or DestPort == {{port}}))
+     or (SrcIp == {{dst}} and DestIp == {{src}})
+| extend Direction = iff(SrcIp == {{src}}, 'forward', 'reverse'),
+         InWindow = FlowIntervalStartTime >= {{start}} and FlowIntervalEndTime <= {{end}}
+| summarize intervals = count(),
+            allowedOut = sum(coalesce(AllowedOutFlows, 0)), allowedIn = sum(coalesce(AllowedInFlows, 0)),
+            deniedOut = sum(coalesce(DeniedOutFlows, 0)), deniedIn = sum(coalesce(DeniedInFlows, 0)),
+            firstSeen = min(FlowIntervalStartTime), lastSeen = max(FlowIntervalEndTime)
+    by Direction, InWindow, DestPort, L4Protocol, AclGroup, AclRule,
+       CapturedAt = tolower(FlowCapturedAtResourceId), FlowLogResourceId = tolower(FlowLogResourceId)
+| extend allowed = allowedOut + allowedIn, denied = deniedOut + deniedIn
+| order by lastSeen desc

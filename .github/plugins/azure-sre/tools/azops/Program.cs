@@ -18,6 +18,8 @@ internal static class Program
         using var external = host.UserCancel.Register(cancel.Cancel);
         try
         {
+            if (TriageArgs.Handles(args))
+                return await Triage.RunAsync(args, host.Out, cancel.Token);
             cli = Cli.Parse(args);
             if (cli is null)
             {

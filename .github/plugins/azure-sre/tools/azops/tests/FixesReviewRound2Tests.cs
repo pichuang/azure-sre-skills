@@ -9,7 +9,7 @@ namespace AzOps.Tests;
 
 // Round 2 review: an event that cannot be tied to a resource, a reply that is not a complete 200,
 // and requests sent at the same time must not turn into "not found", "zero" or more than 50 in 30 seconds.
-public class ReviewRound2Tests
+public class FixesReviewRound2Tests
 {
     private const string Group = $"/subscriptions/{Azops.Sub}/resourceGroups/rg-example";
     private const string Id = $"{Group}/providers/Microsoft.Network/firewallPolicies/policy-example";

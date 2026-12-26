@@ -11,17 +11,28 @@ internal sealed record NicPath(string NicId, string SourceIp, string Path, strin
 
 internal static class NetworkRules
 {
-    internal static RouteMatch? Route(IEnumerable<JsonElement> routes, IPAddress ip) => routes
-        .Where(r => r.String("state")?.Equals("Active", StringComparison.OrdinalIgnoreCase) == true)
-        .SelectMany(r => Values(r, "addressPrefix", "addressPrefixes")
-            .Where(prefix => PrefixMatches(prefix, ip) == true)
-            .Select(prefix => new RouteMatch(prefix, r.String("nextHopType") ?? "Unknown",
-                Values(r, "nextHopIpAddress", "nextHopIpAddresses"), r.String("source"))))
-        .OrderByDescending(r => r.Prefix.Contains('/') ? int.Parse(r.Prefix.Split('/')[1], CultureInfo.InvariantCulture) : ip.GetAddressBytes().Length * 8)
-        .ThenBy(r => r.Source?.ToUpperInvariant() switch { "USER" => 0, "VIRTUALNETWORKGATEWAY" => 1, _ => 2 })
-        .FirstOrDefault();
+    internal static RouteMatch? Route(IEnumerable<JsonElement> routes, IPAddress ip) => Routes(routes, ip).FirstOrDefault();
 
-    internal static (string Access, NsgMatch[] Rules) Nsg(JsonElement[]? groups, IPAddress source, IPAddress destination, int port)
+    /// <summary>
+    /// Every active route that ties for the best match: same prefix length and same source rank.
+    /// More than one entry with different next hops means the next hop is not determined here.
+    /// </summary>
+    internal static RouteMatch[] Routes(IEnumerable<JsonElement> routes, IPAddress ip)
+    {
+        int Length(RouteMatch r) => r.Prefix.Contains('/') ? int.Parse(r.Prefix.Split('/')[1], CultureInfo.InvariantCulture) : ip.GetAddressBytes().Length * 8;
+        static int Rank(RouteMatch r) => r.Source?.ToUpperInvariant() switch { "USER" => 0, "VIRTUALNETWORKGATEWAY" => 1, _ => 2 };
+        var ordered = routes
+            .Where(r => r.String("state")?.Equals("Active", StringComparison.OrdinalIgnoreCase) == true)
+            .SelectMany(r => Values(r, "addressPrefix", "addressPrefixes")
+                .Where(prefix => PrefixMatches(prefix, ip) == true)
+                .Select(prefix => new RouteMatch(prefix, r.String("nextHopType") ?? "Unknown",
+                    Values(r, "nextHopIpAddress", "nextHopIpAddresses"), r.String("source"))))
+            .OrderByDescending(Length).ThenBy(Rank).ToArray();
+        return ordered.TakeWhile(r => Length(r) == Length(ordered[0]) && Rank(r) == Rank(ordered[0])).ToArray();
+    }
+
+    internal static (string Access, NsgMatch[] Rules) Nsg(JsonElement[]? groups, IPAddress source, IPAddress destination, int port,
+        string direction = "Outbound")
     {
         if (groups is null)
             return ("Unknown", []);
@@ -29,7 +40,7 @@ internal static class NetworkRules
         {
             var id = group.Field("networkSecurityGroup").String("id")?.Split('/')[^1] ?? "Unknown";
             foreach (var rule in group.Field("effectiveSecurityRules").Items()
-                .Where(r => r.String("direction")?.Equals("Outbound", StringComparison.OrdinalIgnoreCase) == true)
+                .Where(r => r.String("direction")?.Equals(direction, StringComparison.OrdinalIgnoreCase) == true)
                 .OrderBy(Priority))
             {
                 var protocol = rule.String("protocol")?.ToUpperInvariant();

@@ -1,0 +1,12 @@
+// Log Analytics. DNAT rows from the source where the destination is the address
+// before or after translation.
+// params: src, dst (string literals), port (int, -1 = any), start, end (datetime literals)
+AZFWNatRule
+| where TimeGenerated between ({{start}} .. {{end}})
+| where SourceIp == {{src}}
+| where (DestinationIp == {{dst}} and ({{port}} < 0 or DestinationPort == {{port}}))
+     or (TranslatedIp == {{dst}} and ({{port}} < 0 or TranslatedPort == {{port}}))
+| summarize hits = count(), firstSeen = min(TimeGenerated), lastSeen = max(TimeGenerated)
+    by Protocol, DestinationIp, DestinationPort, TranslatedIp, TranslatedPort, Policy, RuleCollectionGroup,
+       RuleCollection, Rule, ResourceId = tolower(_ResourceId)
+| order by lastSeen desc

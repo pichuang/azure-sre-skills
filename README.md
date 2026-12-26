@@ -112,6 +112,44 @@ The installer reports failures with these exit codes: 2 for an invalid option, 3
 
 Releases cover macOS, Linux (glibc), and Windows on x64 and Arm64.
 
+## Try the preview commands
+
+The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. They work as slash commands and as plain questions, need no profile, and only read from Azure. `/az-run` previews a script; it never runs one.
+
+1. On macOS or Linux, sign in with `az login`, and build `azops` with the .NET 10 SDK. Windows isn't supported in this preview. The skills use the copy this builds inside the plugin folder; you don't need to add it to `PATH`.
+
+   ```bash
+   bash .github/plugins/azure-sre/tools/azops/build.sh
+   ```
+
+2. Start GitHub Copilot CLI with the plugin folder from your clone, without installing it:
+
+   ```bash
+   copilot --plugin-dir "$PWD/.github/plugins/azure-sre"
+   ```
+
+   When Copilot asks for permission to run `azops`, allow it. The skills run nothing else.
+
+3. Type a command, or ask in your own words:
+
+   | Command | Example |
+   | --- | --- |
+   | `/az-conn <src-ip> <dst-ip> [port] [time range]` | `/az-conn 10.0.1.4 10.0.2.5 443 2h` |
+   | `/az-check <resource-id or name> [time range]` | `/az-check vm-app-01 7d` |
+   | `/az-run <VM or scope> <script>` | `/az-run vm-app-01 systemctl status nginx` |
+   | `/az-help [command]` | `/az-help` |
+
+Each answer has five parts: conclusion, basis, what is still unknown, next steps, and elapsed time. A source that wasn't logged, wasn't evaluated, was denied, or failed is reported as such and never as "not blocked" or "healthy".
+
+What to expect:
+
+- Addresses, names, resource IDs, ports, and time ranges may use letters, digits, and `/ . _ - ( )` only. A value with any other character isn't run, and the skill asks for it again. Write IP addresses without leading zeros.
+- The skills use `azops` only when it prints the capability ID they expect (`azops preview-capability`). The first time, and after you update the plugin, run the build in step 1; an older `azops` in the plugin folder or on `PATH` is refused. If no copy passes, the skill says so and stops. It doesn't fall back to other queries.
+- If you name a protocol (TCP, UDP, or ICMP), `/az-conn` answers from records of that protocol only.
+- If a source fails or the 150-second time limit passes, the answer starts by saying it isn't final. Ask again and allow up to 10 minutes, or use a shorter time range.
+- `/az-run` reports the script's line count, size, SHA-256, and risk categories. It never shows the script text. It keeps the script in a private temporary folder outside the repository and removes it afterwards; if it can't, it tells you where the file is.
+ See the [azops reference](.github/plugins/azure-sre/tools/azops/README.md#preview-commands-conn-check-run).
+
 ## Install the plugin
 
 In the GitHub Copilot interactive interface, run:
@@ -259,6 +297,10 @@ dotnet publish .github/plugins/azure-sre/tools/azops/AzOps.csproj -c Release -o 
 
 | Skill | What it does | When to use it |
 | --- | --- | --- |
+| [`az-conn`](.github/plugins/azure-sre/skills/az-conn/SKILL.md) | Preview. Checks whether traffic between two addresses was blocked and whether the two routes differ | `/az-conn 10.0.1.4 10.0.2.5 443 2h` |
+| [`az-check`](.github/plugins/azure-sre/skills/az-check/SKILL.md) | Preview. Checks one resource: exists, health, recent changes, alerts, diagnostic settings | `/az-check vm-app-01 7d` |
+| [`az-run`](.github/plugins/azure-sre/skills/az-run/SKILL.md) | Preview. Shows the targets, risks, and expected time of a script for VMs. It never runs anything | `/az-run vm-app-01 systemctl status nginx` |
+| [`az-help`](.github/plugins/azure-sre/skills/az-help/SKILL.md) | Lists the slash commands with usage and examples | `/az-help` |
 | [`azops`](.github/plugins/azure-sre/skills/azops/SKILL.md) | Queries identity, resources, logs, VM status, firewall denials, and resource changes | `fw-deny`, `changes`, KQL, Resource Graph |
 | [`azure-daily-ops`](.github/plugins/azure-sre/skills/azure-daily-ops/SKILL.md) | Checks resource health, alerts, costs, expiration dates, and backups | Daily health checks, Heartbeat, cost spikes, failed backups |
 | [`azure-net-debug`](.github/plugins/azure-sre/skills/azure-net-debug/SKILL.md) | Traces connectivity through DNS, routes, NSGs, firewalls, and proxies | DNS, TLS, `HTTP 470`, private endpoints, VPN |
@@ -301,6 +343,14 @@ Keep tenant, subscription, and resource values in your private profile, not in s
 |   |       |   |-- azops.example.json
 |   |       |   `-- example.md
 |   |       |-- skills/
+|   |       |   |-- az-check/
+|   |       |   |   `-- SKILL.md
+|   |       |   |-- az-conn/
+|   |       |   |   `-- SKILL.md
+|   |       |   |-- az-help/
+|   |       |   |   `-- SKILL.md
+|   |       |   |-- az-run/
+|   |       |   |   `-- SKILL.md
 |   |       |   |-- azops/
 |   |       |   |   `-- SKILL.md
 |   |       |   |-- azure-daily-ops/
@@ -320,6 +370,10 @@ Keep tenant, subscription, and resource values in your private profile, not in s
 |   |       `-- tools/
 |   |           `-- azops/
 |   |-- skills/
+|   |   |-- az-check
+|   |   |-- az-conn
+|   |   |-- az-help
+|   |   |-- az-run
 |   |   |-- azops
 |   |   |-- azure-daily-ops
 |   |   |-- azure-net-debug

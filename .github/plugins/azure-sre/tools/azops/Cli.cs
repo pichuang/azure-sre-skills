@@ -47,6 +47,9 @@ internal sealed record Cli(
           fw-deny [--since 2h] [--top 5] [--src <IP>] [--fqdn <name> | --dst <IP>] [--port <n>]
           changes <resource name or ID> [--days 7] [--include-children]
 
+        Read-only preview commands (no profile needed):
+          conn | check | run   see azops conn --help
+
         Commands that run inside a VM:
         These change guest state and need VM Run Command permission. Get approval before you run one.
           runcmd <VM name or ID>[,...] (--ps "<script>" | --file x.ps1 | --sh "<script>")

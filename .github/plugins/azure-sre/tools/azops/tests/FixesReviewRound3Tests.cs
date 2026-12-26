@@ -9,7 +9,7 @@ namespace AzOps.Tests;
 
 // Round 3 review: a record without a resource ID is counted and reported, not guessed at and not a reason
 // to drop the records around it; and a request is counted at a time that is never earlier than its send.
-public class ReviewRound3Tests
+public class FixesReviewRound3Tests
 {
     private const string Group = $"/subscriptions/{Azops.Sub}/resourceGroups/rg-example";
     private const string Id = $"{Group}/providers/Microsoft.Network/firewallPolicies/policy-example";

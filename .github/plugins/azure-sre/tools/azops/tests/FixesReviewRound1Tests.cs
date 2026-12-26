@@ -8,7 +8,7 @@ namespace AzOps.Tests;
 
 // Round 1 review: missing data, an unexpected status, a partial read or a later token failure
 // must never become "not found", "success" or "read".
-public class ReviewRound1Tests
+public class FixesReviewRound1Tests
 {
     private const string Id = $"/subscriptions/{Azops.Sub}/resourceGroups/rg-example/providers/Microsoft.Network/firewallPolicies/policy-example";
     private const string Child = Id + "/ruleCollectionGroups/group-example";

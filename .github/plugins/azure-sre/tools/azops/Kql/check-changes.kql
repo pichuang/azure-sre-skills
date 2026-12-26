@@ -1,0 +1,14 @@
+// Resource Graph. Change records for one resource. Resource Graph keeps 14 days.
+// params: id (lowercase string literal), childClause (boolean expression built by azops),
+//         start, end (datetime literals)
+resourcechanges
+| extend target = tolower(tostring(properties.targetResourceId)),
+         changedAt = todatetime(properties.changeAttributes.timestamp)
+| where changedAt between ({{start}} .. {{end}})
+| where target == {{id}} or {{childClause}}
+| project changedAt, target, changeType = tostring(properties.changeType),
+          changedBy = tostring(properties.changeAttributes.changedBy),
+          clientType = tostring(properties.changeAttributes.clientType),
+          operation = tostring(properties.changeAttributes.operation),
+          changedProperties = bag_keys(properties.changes)
+| order by changedAt desc
