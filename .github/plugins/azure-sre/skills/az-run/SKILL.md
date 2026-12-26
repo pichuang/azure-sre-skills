@@ -1,0 +1,151 @@
+---
+name: az-run
+description: "Preview a script before anyone runs it on Azure VMs: the targets, the script's size and hash, the risk category, and the expected time with its confidence. Arguments: <VM or scope> <script>. Preview only; this skill never runs anything on a VM. Use for /az-run and for questions such as '我想在這台 VM 跑這段指令，先幫我看會影響什麼', 'preview this script for these VMs', or 'what would this command do on vm-app-01'."
+argument-hint: "<VM or scope> <script>"
+---
+
+# Preview a script for VMs
+
+Arguments from the slash command: `$ARGUMENTS`
+
+This skill previews. It doesn't run the script, and it doesn't give the user a command that would run it. If the user asks you to run the script, say that this trial version only previews.
+
+## 1. Get the arguments
+
+| Argument | Required | Format |
+| --- | --- | --- |
+| VM or scope | Yes | A VM resource ID or name, several separated by commas (up to 50), or a resource group ID such as `/subscriptions/<subscription-id>/resourceGroups/<resource-group>` for every VM in it. |
+| Script | Yes | The text to preview. Everything after the first argument. It can hold any character, because it never goes on the command line. |
+
+If one is missing, ask for that one only and show the example `/az-run vm-app-01 systemctl status nginx`.
+
+## 2. Run azops
+
+The script can hold secrets, so it goes in a private folder outside the repository and is removed on every path out of this skill.
+
+1. Make the folder. `mktemp -d` creates it for the current user only, under the system's temporary folder:
+
+   ```bash
+   d="$(mktemp -d)" && chmod 700 "$d" && cd -P "$d" && pwd -P
+   ```
+
+   If the printed path is inside the current repository or working tree, don't use it: remove it and stop.
+2. Write the script to `<that folder>/script.txt` exactly as the user gave it. Use the file-writing tool, not a shell command, so the text never passes through the shell. Then limit the file to the current user:
+
+   ```bash
+   chmod 600 '<that folder>/script.txt'
+   ```
+
+3. Run the preview:
+
+   ```bash
+   azops run '<VM or scope>' --file '<that folder>/script.txt'
+   ```
+
+4. Remove the file and the folder. Do this after the run, and also when you stop early for any reason after step 1: azops isn't available, the input is refused, the run fails, or the user cancels.
+
+   ```bash
+   rm -f '<that folder>/script.txt' && rmdir '<that folder>'
+   ```
+
+   If the removal fails or the environment blocks it, don't try another way to delete it. Tell the user that the script is still at that path, give the path, and ask them to delete it.
+
+Don't use `--script` from this skill. `--rg '<resource-group>'` or `--sub '<subscription-id>'` narrows a name search.
+
+azops reads the targets from Resource Graph and sends nothing to any VM. A target found by name always needs the user's confirmation: show its full resource ID and ask whether it is the VM they mean. A partial name match is never a target.
+
+In the answer, put these under 結論: the targets with their full resource IDs and reported power state, the script (kind when azops names one, line count, SHA-256), the risk level with the matched categories, and the expected time as a range with its confidence.
+
+- Don't show the script text in the answer, and don't quote parts of it. azops prints only its line count, size, hash, and risk categories, and so do you.
+- `NoChangePatternFound` is a text check. It doesn't prove the script is read-only, so don't call the script safe.
+- A reported power state isn't readiness. azops doesn't check the VM agent, so don't say the script would succeed or fail on a target.
+- When the targets mix operating systems or one doesn't report its OS, the script kind is undetermined. Don't guess it.
+
+<!-- shared:az-rules -->
+## Check the input before you run anything
+
+Do this for every value that goes on the command line. Check the user's own text; don't clean it up or guess what they meant.
+
+| Value | Allowed |
+| --- | --- |
+| IP address | Four decimal numbers from 0 to 255 separated by dots, with no leading zero: `10.0.1.4` |
+| Name or resource ID | Letters, digits, and `/ . _ - ( )` only. A list of `/az-run` targets may also use commas. |
+| Port | Digits only, 1 to 65535 |
+| Time range | Digits followed by one of `m`, `h`, `d` |
+| Subscription ID | A GUID |
+| Protocol (`/az-conn` only) | `tcp`, `udp`, or `icmp` |
+
+- If a value has any other character (a space, a quote, `$`, `;`, `|`, `&`, `<`, `>`, a backtick, a backslash, or a line break), don't run azops. Tell the user which value isn't accepted, show the allowed characters, and ask for it again.
+- A name can't start with `-`. azops refuses a name that looks like an option.
+- Put each accepted value in single quotes as its own argument. The allowed characters contain no quote, so nothing needs escaping. Never build the command with `eval`, `sh -c`, a here-document, or command substitution, and never join values into one string.
+- A folder or file path that you put on the command line isn't user input, but it can contain a single quote. Inside the single quotes, write each one as `'\''`. Change nothing else in the path.
+- If the user gives a resource ID together with a subscription, the two must agree. azops checks every resource ID in the command first and refuses a mismatch before it reads anything; pass that on and ask which one is right.
+- azops checks the values again. If it refuses one, quote its message and ask the user for the value.
+
+## Find azops
+
+These steps work on macOS and Linux. Windows isn't supported in this preview: if the shell is PowerShell or cmd, say so and stop.
+
+Use the first copy that passes the capability check. Don't build or install anything without being asked.
+
+1. The copy in this plugin. Resolve the real folder of this file first, because the skill can be reached through a symlink:
+
+   ```bash
+   cd -P '<folder that holds this SKILL.md>' && cd -P ../../tools/azops/out && pwd -P
+   ```
+
+   If that folder has an executable `azops`, it is a candidate. Call it by that full path.
+2. `azops` on `PATH` is the second candidate.
+
+The capability check is the same for both. Run the candidate with the one argument `preview-capability`:
+
+```bash
+'<full path to azops>' preview-capability
+```
+
+Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-4`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
+
+If no candidate passes, tell the user which copies you tried and what each printed, and that `bash tools/azops/build.sh` in the plugin folder rebuilds azops with the .NET 10 SDK (the first build downloads packages and takes a few minutes). Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.
+
+## Read the result
+
+Run azops once, in text mode, with a tool time limit of at least 180 seconds. It uses the current Azure CLI sign-in and needs no profile. Don't sign in, switch tenants, or change the default subscription.
+
+The exit code says how the run went. The report says what was found. Read both.
+
+| Exit code | Meaning | What to do |
+| --- | --- | --- |
+| 0 | Every planned source finished. | Answer from the report. The verdict can still be inconclusive or unhealthy. |
+| 1 | The run is incomplete: a source failed, was cut short, was skipped, or the time limit passed. | If a report was printed, answer from it first, then say which sources are missing. If the time limit passed before azops found the resources to query, only an error is printed: quote it and stop. |
+| 2 | No result for what was asked: bad input, a resource ID and subscription that disagree, a name that needs a choice or wasn't found, a sign-in problem, the resource to check wasn't found or can't be read, or `run` found none of the VMs that were named. | If a report was printed, answer from it. Otherwise quote the error and explain the format. |
+
+`Complete` on the first line means every planned read finished. It doesn't mean healthy, and it doesn't mean not blocked. A `Complete` report can still have a verdict of `Inconclusive`, `Unknown`, or `NoIssueFound (partial coverage)`. An empty resource group in `/az-run` is a report with exit code 0.
+
+- `PARTIAL:` on the second line: answer from the report, and say in the first sentence that the result isn't final and covers only what was read. A report that already contains a known failure or a Deny keeps that as its first statement; the gap comes second. Never say "no block was recorded", "healthy", or "nothing changed" from a partial report. Only when the report says the time limit passed, you may run the same command once more with the same arguments and `--timeout 10m` added, with a tool time limit above 600 seconds, and answer from that run. If you don't, tell the user to ask again and allow up to 10 minutes, or to use a shorter time range. A source that failed for another reason fails again, so don't rerun for it.
+- `NeedsInput` with a candidate list: show the list as it is (name, type, resource group, subscription, region, and the total) and ask the user to choose one. Never choose for the user, and never use a partial match. After the user chooses, run the same command again with that candidate's resource ID, so the user doesn't retype it.
+- `NeedsInput` without candidates: quote the message. "Not found" means not found in the subscriptions this sign-in can read. Don't say the resource doesn't exist.
+- A resolved name: state the full resource ID, type, resource group, and subscription before the conclusion.
+- An error shows a status and an error code only. Don't guess the cause beyond the hint azops prints. `PermissionDenied` means the service answered 401 or 403; the cause can be a missing role or a network rule such as Private Link, so don't say the user lacks a role unless the error code says so.
+- azops never repeats an unknown option in its error. Don't repeat it either.
+
+## Write the answer
+
+Answer in the user's language. Use these five headings in this order; in Traditional Chinese they are 結論、依據、還不知道的事、下一步、耗時.
+
+1. **結論 (Conclusion).** The first sentence answers the question in plain words, taken from the first line under `Conclusion`. Then the other lines.
+2. **依據 (Basis).** The records and settings under `Basis`, and the status of each source under `Sources`.
+3. **還不知道的事 (Still unknown).** Everything under `Still unknown`.
+4. **下一步 (Next steps).** The sentences under `Next steps`, unchanged. Don't write a shell command that contains the user's values. If the user should run something again, give the slash command form.
+5. **耗時 (Elapsed).** The elapsed time azops printed.
+
+Keep these rules:
+
+- Copy every time, count, rule name, resource ID, caller, protocol, port, and status word from the azops output. Times are already Taiwan time (UTC+8); don't convert them again.
+- `NotLogged`, `NotEvaluated`, `PermissionDenied`, and `QueryFailed` are four different things. Report each as it is. None of them means "not blocked" or "healthy".
+- Logs and history describe the past. Effective rules, routes, and the current state describe now. Keep them in separate sentences, and never use a past record as the present state.
+- A line under `Basis` that starts with `[does not decide` is listed for reference. Don't use it to change the conclusion.
+- If two sources disagree, list both. Don't pick one. If azops says it can't tell, the answer is 無法判斷 (can't tell).
+- Don't add causes, numbers, or advice that the output doesn't contain.
+
+Before you send the answer, check each number, time, and name in it against the azops output. Remove or correct anything that isn't there.
+<!-- /shared:az-rules -->

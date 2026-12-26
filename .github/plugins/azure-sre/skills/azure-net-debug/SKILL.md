@@ -1,6 +1,6 @@
 ---
 name: azure-net-debug
-description: Troubleshoot Azure connectivity with read-only checks of source identity, DNS, effective routes, NSGs, Azure Firewall, proxies, and the destination. Use for unreachable IPs, TLS handshake failures, ERR_CONNECTION_RESET, private endpoints resolving to public IPs, WinHTTP/PAC proxy failures, HTTP 470, AZFWApplicationRule, IDPS, unexpected NSG or UDR behavior, and VPN or vWAN hub connectivity issues.
+description: Troubleshoot Azure connectivity with read-only checks of source identity, DNS, effective routes, NSGs, Azure Firewall, proxies, and the destination. Use for unreachable IPs, TLS handshake failures, ERR_CONNECTION_RESET, private endpoints resolving to public IPs, WinHTTP/PAC proxy failures, HTTP 470, AZFWApplicationRule, IDPS, unexpected NSG or UDR behavior, and VPN or vWAN hub connectivity issues. For a quick answer on whether one source and destination IP pair was blocked, use az-conn first.
 ---
 
 # Troubleshoot Azure network connectivity
@@ -27,7 +27,7 @@ If the response includes `skip_token`, run the same query with `--skip-token` to
 
 ## 1. Identify the connection path
 
-If the user has `azops net-path` results, review `layers` and `firstFailures` in `result` to find which layers need more evidence. Check `issues` and `evidence` as well. The probe runs as SYSTEM, so verify the signed-in user's proxy and PAC settings separately. If no results are available, start with the following checks.
+If the question is whether one source and destination IP pair was blocked, start with [az-conn](../az-conn/SKILL.md). It reads firewall logs, Traffic Analytics, effective NSG rules, and effective routes in one command. Use the following checks for the layers it doesn't cover.
 
 Record Taiwan time (UTC+8), device, app or service, execution identity, source NIC and IP address, destination FQDN or IP address, destination port, protocol, and exact error. Identify whether the app uses WinHTTP, a user PAC or system proxy, an app-specific proxy, or a direct connection. Record any VPN or security agent in the path.
 

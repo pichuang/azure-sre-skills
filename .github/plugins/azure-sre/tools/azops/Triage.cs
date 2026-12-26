@@ -1,0 +1,587 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using Azure;
+using Azure.Core;
+using Azure.Identity;
+using Azure.Monitor.Query;
+
+namespace AzOps;
+
+// Shared parts of the preview commands conn, check and run: arguments, the read-only
+// Azure surface, embedded KQL, the report shape and its two renderings.
+
+internal sealed record KqlQuery(string Name, string Text);
+
+internal static class Kql
+{
+    private const string Prefix = "AzOps.Kql.";
+
+    public static IEnumerable<string> Names => typeof(Kql).Assembly.GetManifestResourceNames()
+        .Where(n => n.StartsWith(Prefix, StringComparison.Ordinal) && n.EndsWith(".kql", StringComparison.Ordinal))
+        .Select(n => n[Prefix.Length..^4]);
+
+    public static string Template(string name)
+    {
+        using var stream = typeof(Kql).Assembly.GetManifestResourceStream($"{Prefix}{name}.kql")
+            ?? throw new InvalidOperationException($"Missing embedded query {name}.");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    // Values are inserted as Kusto literals built by Str, Int and Time, or as clauses built
+    // from such literals. Raw user text never reaches a template.
+    public static KqlQuery Load(string name, params (string Key, string Value)[] values)
+    {
+        var text = string.Join('\n', Template(name).Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n')
+            .Where(line => !line.TrimStart().StartsWith("//", StringComparison.Ordinal))).Trim();
+        foreach (var (key, value) in values)
+        {
+            var slot = "{{" + key + "}}";
+            if (!text.Contains(slot, StringComparison.Ordinal))
+                throw new InvalidOperationException($"Query {name} has no parameter {key}.");
+            text = text.Replace(slot, value, StringComparison.Ordinal);
+        }
+        if (text.Contains("{{", StringComparison.Ordinal))
+            throw new InvalidOperationException($"Query {name} has an unbound parameter.");
+        return new(name, text);
+    }
+
+    public static string Str(string value)
+    {
+        if (value.Length > 2048 || value.Any(c => c is '"' or '\'' or '\\' or '{' or '}' || char.IsControl(c)))
+            throw new UsageException("A value contains characters that azops does not place in a query.");
+        return "\"" + value + "\"";
+    }
+
+    public static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
+    public static string Time(DateTimeOffset time) =>
+        $"datetime({time.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture)}Z)";
+}
+
+/// <summary>One read request to Azure Resource Manager. Only these shapes can be built.</summary>
+internal sealed class ArmRead
+{
+    internal const string NetworkApiVersion = "2024-05-01";
+    public string Method { get; }
+    public string Path { get; }
+
+    // The Run Command child path of a VM or scale set. A VM whose name contains "runcommand" is not matched.
+    private static readonly Regex ActionPath = new(@"/virtualMachines?(ScaleSets)?/[^/?]+(/[^?]*)?/runCommands?([/?]|\z)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private ArmRead(string method, string path)
+    {
+        Method = method;
+        Path = path;
+    }
+
+    /// <summary>True for a Run Command child resource of a VM or scale set. The preview commands do not read these.</summary>
+    public static bool IsActionPath(string path) => ActionPath.IsMatch(path);
+
+    public static ArmRead Get(string path)
+    {
+        if (!path.StartsWith('/') || ActionPath.IsMatch(path))
+            throw new InvalidOperationException("Only read requests are allowed here.");
+        return new("GET", path);
+    }
+
+    // Both are POST actions that only read the NIC's effective configuration.
+    public static ArmRead EffectiveRoutes(string nicId) => NicAction(nicId, "effectiveRouteTable");
+    public static ArmRead EffectiveNsgs(string nicId) => NicAction(nicId, "effectiveNetworkSecurityGroups");
+
+    private static ArmRead NicAction(string nicId, string action) =>
+        Cli.IsResourceId(nicId, "Microsoft.Network", "networkInterfaces")
+            ? new("POST", $"{nicId}/{action}?api-version={NetworkApiVersion}")
+            : throw new InvalidOperationException("Effective settings are read from a NIC resource ID.");
+}
+
+internal sealed record GraphFirstPage(IReadOnlyList<Dictionary<string, JsonElement>> Rows, long TotalRecords, bool Truncated,
+    bool ScopeLimited = false);
+internal sealed record LogRows(IReadOnlyList<Dictionary<string, object?>> Rows, bool Partial);
+
+/// <summary>The read-only Azure surface that conn, check and run may use.</summary>
+internal interface IAzureReader
+{
+    Task<Subscription[]> SubscriptionsAsync(CancellationToken ct);
+    Task<GraphFirstPage> GraphFirstPageAsync(KqlQuery query, string[] subscriptions, CancellationToken ct);
+    Task<IReadOnlyList<Dictionary<string, JsonElement>>> GraphAllAsync(KqlQuery query, string[] subscriptions, CancellationToken ct);
+    Task<LogRows> LogsAsync(string workspaceCustomerId, KqlQuery query, DateTimeOffset from, DateTimeOffset to, CancellationToken ct);
+    Task<JsonElement[]> ArmListAsync(ArmRead request, CancellationToken ct);
+    /// <summary>
+    /// True once any Resource Graph reply in this run said the tenant has more subscriptions than one
+    /// query covers. Results without an explicit subscription list are then incomplete.
+    /// </summary>
+    bool GraphScopeLimited { get; }
+}
+
+internal sealed partial class AzureOperations : IAzureReader
+{
+    private LogsQueryClient? triageLogs;
+
+    private int graphScopeLimited;
+    bool IAzureReader.GraphScopeLimited => Volatile.Read(ref graphScopeLimited) > 0;
+
+    // Sent here, not through SendApiAsync, because the reply header that says the tenant has more
+    // subscriptions than one query can cover must be kept.
+    private async Task<(JsonElement Body, bool Limited)> TriageGraphPageAsync(KqlQuery query, string[] subscriptions,
+        string? skipToken, CancellationToken ct)
+    {
+        var options = new Dictionary<string, object?> { ["resultFormat"] = "objectArray", ["$top"] = 1000 };
+        if (skipToken is not null)
+            options["$skipToken"] = skipToken;
+        var body = new Dictionary<string, object?> { ["query"] = query.Text, ["options"] = options };
+        if (subscriptions.Length > 0)
+            body["subscriptions"] = subscriptions;
+        using var message = management.CreateMessage();
+        message.Request.Method = RequestMethod.Post;
+        message.Request.Uri.Reset(GraphEndpoint);
+        message.Request.Headers.SetValue("Content-Type", "application/json");
+        message.Request.Content = RequestContent.Create(JsonSerializer.SerializeToUtf8Bytes(body));
+        await management.SendAsync(message, ct);
+        if (message.Response.Status is < 200 or >= 300)
+            throw new RequestFailedException(message.Response);
+        var limited = message.Response.Headers.TryGetValue("x-ms-tenant-subscription-limit-hit", out var hit) &&
+            string.Equals(hit, "true", StringComparison.OrdinalIgnoreCase);
+        if (limited)
+            Interlocked.Increment(ref graphScopeLimited);
+        using var doc = JsonDocument.Parse(message.Response.Content.ToMemory());
+        return (doc.RootElement.Clone(), limited);
+    }
+
+    async Task<GraphFirstPage> IAzureReader.GraphFirstPageAsync(KqlQuery query, string[] subscriptions, CancellationToken ct)
+    {
+        var reply = await TriageGraphPageAsync(query, subscriptions, null, ct);
+        var limited = reply.Limited;
+        var data = reply.Body.Field("data");
+        if (data.ValueKind != JsonValueKind.Array)
+            throw new OperationException("Resource Graph did not return an object array.");
+        var rows = data.EnumerateArray().Select(row => row.EnumerateObject().ToDictionary(p => p.Name, p => p.Value)).ToArray();
+        var total = reply.Body.Field("totalRecords") is { ValueKind: JsonValueKind.Number } n && n.TryGetInt64(out var count)
+            ? count : rows.Length;
+        var truncated = string.Equals(reply.Body.Field("resultTruncated").ToString(), "true", StringComparison.OrdinalIgnoreCase);
+        return new(rows, total, truncated, limited);
+    }
+
+    async Task<IReadOnlyList<Dictionary<string, JsonElement>>> IAzureReader.GraphAllAsync(KqlQuery query,
+        string[] subscriptions, CancellationToken ct)
+    {
+        var rows = new List<Dictionary<string, JsonElement>>();
+        var tokens = new HashSet<string>(StringComparer.Ordinal);
+        string? skipToken = null;
+        do
+        {
+            var (page, _) = await TriageGraphPageAsync(query, subscriptions, skipToken, ct);
+            var data = page.Field("data");
+            if (data.ValueKind != JsonValueKind.Array)
+                throw new OperationException("Resource Graph did not return an object array.");
+            rows.AddRange(data.EnumerateArray().Select(row => row.EnumerateObject().ToDictionary(p => p.Name, p => p.Value)));
+            skipToken = page.String("$skipToken");
+            // A cut-short listing is a failure of this source, never a shorter list.
+            if (string.IsNullOrEmpty(skipToken))
+                return string.Equals(page.Field("resultTruncated").ToString(), "true", StringComparison.OrdinalIgnoreCase)
+                    ? throw new OperationException("Resource Graph returned a truncated result without a way to read the rest.") : rows;
+            if (!tokens.Add(skipToken))
+                throw new OperationException("Resource Graph repeated a continuation token, so the result is incomplete.");
+        } while (true);
+    }
+
+    async Task<LogRows> IAzureReader.LogsAsync(string workspaceCustomerId, KqlQuery query, DateTimeOffset from,
+        DateTimeOffset to, CancellationToken ct)
+    {
+        triageLogs ??= CreateLogsClient();
+        var result = await QueryLogsAsync(triageLogs, workspaceCustomerId, query.Text, new QueryTimeRange(from, to),
+            TimeSpan.FromMinutes(3), null, ct);
+        if (result.Tables.Count == 0)
+            throw new OperationException("Log Analytics didn't return a results table.");
+        return new(result.Tables[0].Rows, result.Partial);
+    }
+
+    Task<JsonElement[]> IAzureReader.ArmListAsync(ArmRead request, CancellationToken ct) =>
+        ReadArmListAsync(request.Method == "POST" ? RequestMethod.Post : RequestMethod.Get, ApiUri(request.Path), ct);
+}
+
+/// <summary>Result of one source. Status uses the shared words in <see cref="SourceWords"/>.</summary>
+internal sealed record Outcome<T>(string Status, T? Value, string? Error) where T : class
+{
+    [JsonIgnore] public bool Ok => Status == SourceWords.Queried && Value is not null;
+    public static Outcome<T> NotRun(string status, string reason) => new(status, null, reason);
+}
+
+internal static class SourceWords
+{
+    public const string Queried = "Queried";
+    public const string NotLogged = "NotLogged";
+    public const string NotEvaluated = "NotEvaluated";
+    public const string QueryFailed = "QueryFailed";
+    public const string PermissionDenied = "PermissionDenied";
+    public const string DeadlineReason = "Stopped at the time limit before this source returned.";
+}
+
+internal sealed record SourceStatus(string Source, string Status, string Detail);
+internal sealed record TriageTiming(double ElapsedSeconds, double TimeLimitSeconds, bool DeadlineHit);
+
+internal sealed record TriageReport(string Command, string Status, string Verdict, string Answer)
+{
+    public const string Complete = "Complete";
+    public const string Partial = "Partial";
+    public const string NeedsInput = "NeedsInput";
+
+    public string SchemaVersion => "0.1-preview";
+    public string TimeZone => "Taiwan time (UTC+8)";
+    public object? Query { get; init; }
+    public IReadOnlyList<Resolution> Resolved { get; init; } = [];
+    public IReadOnlyList<string> Conclusion { get; init; } = [];
+    public IReadOnlyList<string> Basis { get; init; } = [];
+    public IReadOnlyList<SourceStatus> Sources { get; init; } = [];
+    public IReadOnlyList<string> Unknown { get; init; } = [];
+    public IReadOnlyList<string> NextSteps { get; init; } = [];
+    public NameIssue? Issue { get; init; }
+    public object? Details { get; init; }
+    public TriageTiming? Timing { get; init; }
+    [JsonIgnore] public int ExitCode { get; init; }
+}
+
+internal sealed record TriageArgs(string Command, string[] Positional, bool Json, string? Subscription, TimeSpan Timeout,
+    string? Type, string? ResourceGroup, string? Sub, string? Since, string? Script, string? ScriptFile, bool Children)
+{
+    /// <summary>conn only: TCP, UDP or ICMP when the user named a protocol.</summary>
+    public string? Protocol { get; init; }
+
+    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(150);
+
+    public const string Help = """
+        Preview commands (read-only; they need no profile):
+          conn <src> <dst> [port] [window]   Was traffic between two ends blocked, and do the two routes differ?
+               src, dst: IPv4 address (preferred), or a VM or NIC resource ID or name.
+               port: 1-65535 (TCP for the NSG check). window: 30m, 2h, 24h (default), 7d.
+               --proto tcp|udp|icmp answers from records of that protocol only.
+          check <resource ID or name> [window] [--children]
+               State of one resource: whether Resource Graph has a row for it, provisioning state,
+               Resource Health (24h), changes and alerts (7d), diagnostic settings. window overrides both periods.
+               Every source is read at the same time; without a row, the rest is listed and is not evidence.
+          run <VM resource ID or name>[,...] (--script "<text>" | --file <path>)
+               Preview only: targets, script size and hash, risks and expected time. It never runs anything.
+          preview-capability   Prints the capability ID of these commands, for callers that must not use an older build.
+          Names: [--type <namespace/type>] [--rg <resource group>] [--sub <subscription ID>]
+               --sub must match the subscription of a resource ID given with it.
+          All three: [--subscription <ID of the Azure CLI sign-in to use>] [--timeout 150s] [--json]
+          Status and exit code say how the run went, not what was found. Read the conclusion.
+                      Complete means every planned read finished. It does not mean healthy or not blocked.
+                      0 every planned source finished (the verdict can still be Inconclusive or Unhealthy);
+                      1 the run is incomplete: a source failed, was cut short, was skipped or hit the time
+                        limit. A report is printed when there is one; before discovery finishes there is only an error;
+                      2 no result for what was asked: bad input, a name that needs a choice or was
+                        not found, a sign-in problem, the resource to check was not found or not readable,
+                        or run found none of the VMs that were named.
+        """;
+
+    /// <summary>Printed by "azops preview-capability". Callers compare it exactly; raise it when the output contract changes.</summary>
+    public const string Capability = "azure-sre-preview-4";
+    public const string CapabilityCommand = "preview-capability";
+
+    public static bool Handles(string[] args) => args.Length > 0 && args[0] is "conn" or "check" or "run" or CapabilityCommand;
+
+    public static TriageArgs? Parse(string[] args)
+    {
+        var command = args[0];
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        var positional = new List<string>();
+        bool json = false, children = false, ended = false;
+        for (var i = 1; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (!ended && arg == "--")
+            {
+                ended = true;
+                continue;
+            }
+            if (ended || !arg.StartsWith("--", StringComparison.Ordinal))
+            {
+                // The text of an unknown option is never repeated: it can be a mistyped secret.
+                Require(ended || !arg.StartsWith('-') || arg.Length == 1, $"Unknown option for {command}. See azops {command} --help.");
+                positional.Add(arg);
+                continue;
+            }
+            switch (arg)
+            {
+                case "--help": return null;
+                case "--json": json = true; continue;
+                case "--children" when command == "check": children = true; continue;
+            }
+            var key = arg.Split('=', 2)[0];
+            var allowed = key is "--subscription" or "--timeout" or "--type" or "--rg" or "--sub" ||
+                (key == "--since" && command is "conn" or "check") || (key is "--script" or "--file" && command == "run") ||
+                (key == "--proto" && command == "conn");
+            Require(allowed, $"Unknown option for {command}. See azops {command} --help.");
+            Require(!values.ContainsKey(key), $"{key} can only be specified once.");
+            var value = arg.Length > key.Length ? arg[(key.Length + 1)..] : i + 1 < args.Length ? args[++i] : "";
+            Require(!string.IsNullOrWhiteSpace(value), $"{key} requires a value.");
+            values.Add(key, value);
+        }
+        string? Get(string key) => values.GetValueOrDefault(key);
+        var timeout = Get("--timeout") is { } t
+            ? Duration(t, allowBareSeconds: true) ?? throw new UsageException("--timeout takes a duration such as 150s or 10m.")
+            : DefaultTimeout;
+        Require(timeout <= TimeSpan.FromHours(1), "--timeout can be at most 1h.");
+        foreach (var key in new[] { "--subscription", "--sub" })
+            Require(Get(key) is not { } id || IsGuid(id), $"{key} requires a subscription ID (GUID).");
+        var protocol = Get("--proto")?.ToUpperInvariant();
+        Require(protocol is null or "TCP" or "UDP" or "ICMP", "--proto takes tcp, udp or icmp.");
+        return new(command, positional.ToArray(), json, Get("--subscription"), timeout, Get("--type"), Get("--rg"),
+            Get("--sub"), Get("--since"), Get("--script"), Get("--file"), children) { Protocol = protocol };
+    }
+
+    internal static bool IsGuid(string value) => Guid.TryParseExact(value, "D", out var id) && id != Guid.Empty;
+
+    internal static TimeSpan? Duration(string value, bool allowBareSeconds = false)
+    {
+        var m = Regex.Match(value, allowBareSeconds ? @"\A([0-9]{1,6})([smhd]?)\z" : @"\A([0-9]{1,6})([mhd])\z");
+        if (!m.Success)
+            return null;
+        var n = long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+        var seconds = n * m.Groups[2].Value switch { "m" => 60, "h" => 3600, "d" => 86400, _ => 1 };
+        return seconds > 0 ? TimeSpan.FromSeconds(seconds) : null;
+    }
+
+    internal static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new UsageException(message);
+    }
+}
+
+internal sealed class TriageContext(IAzureReader azure, TriageArgs args, DateTimeOffset now, CancellationToken deadline,
+    Func<NameIssue, Candidate?>? choose = null)
+{
+    private int deadlineHits;
+    public IAzureReader Azure => azure;
+    public TriageArgs Args => args;
+    /// <summary>
+    /// The cut-off time: one instant taken before the command's first Azure read. It is the shared end of every
+    /// period of records (changes, alerts, health history), and a record that started after it is left out. It is not
+    /// a snapshot of the past: the Resource Health current status, the provisioning state and the power state are the
+    /// state when they were read, and are used even when they started after this time.
+    /// </summary>
+    public DateTimeOffset Now => now;
+    public CancellationToken Deadline => deadline;
+    public bool DeadlineHit => Volatile.Read(ref deadlineHits) > 0;
+    public Func<NameIssue, Candidate?>? Choose => choose;
+
+    /// <summary>Runs one source. A failure or the time limit becomes a status, never an empty result.</summary>
+    public async Task<Outcome<T>> CaptureAsync<T>(Func<CancellationToken, Task<T>> action) where T : class
+    {
+        try
+        {
+            return new(SourceWords.Queried, await action(deadline), null);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            Interlocked.Increment(ref deadlineHits);
+            return new(SourceWords.QueryFailed, null, SourceWords.DeadlineReason);
+        }
+        catch (RequestFailedException ex) when (ex.Status is 401 or 403)
+        {
+            return new(SourceWords.PermissionDenied, null, Triage.Describe(ex));
+        }
+        catch (RequestFailedException ex)
+        {
+            return new(SourceWords.QueryFailed, null, Triage.Describe(ex));
+        }
+        // A sign-in failure fails the command; it is never reported as one unread source.
+        catch (Exception ex) when (Errors.Expected(ex) && ex is not (UsageException or AuthenticationFailedException))
+        {
+            return new(SourceWords.QueryFailed, null, Errors.Describe(ex, AuthMode.Cli));
+        }
+    }
+}
+
+internal static class Triage
+{
+    public static string Tw(DateTimeOffset time) =>
+        Scenario.Local(time).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+
+    public static string Span(TimeSpan span) => span.TotalDays >= 2 && span.TotalHours % 24 == 0 ? $"{span.TotalDays:0}d" :
+        span.TotalHours >= 1 && span.TotalMinutes % 60 == 0 ? $"{span.TotalHours:0}h" : $"{span.TotalMinutes:0}m";
+
+    public static string Last(string id) => id.Split('/')[^1];
+
+    /// <summary>Status and the service's error code only. The service's message text is never copied.</summary>
+    public static string Describe(RequestFailedException ex)
+    {
+        var code = Errors.SafeCode(ex.ErrorCode);
+        var hint = (ex.Status, code) switch
+        {
+            (_, "MissingSubscriptionRegistration") => " The subscription is not registered for this resource provider.",
+            // A 401 or 403 can be a missing role or a network rule such as Private Link. Only the service's code is given.
+            (404, _) => " The source was not found in this scope.",
+            (429, _) => " Azure throttled the request.",
+            _ => ""
+        };
+        return $"Azure request failed (HTTP {ex.Status}, {code}).{hint}";
+    }
+
+    public const string RunAgain = "Run the same command again with the same arguments and --timeout 10m added, or use a shorter time range.";
+
+    /// <summary>Exit code per the UX contract: 0 when every planned source finished, 1 when the run is incomplete.</summary>
+    public static int Exit(IEnumerable<SourceStatus> sources, bool deadlineHit) =>
+        Incomplete(sources, deadlineHit) ? (int)ExitCode.Failure : (int)ExitCode.Success;
+
+    /// <summary>The one test for "this run is incomplete". Status Partial and exit code 1 both come from it.</summary>
+    public static bool Incomplete(IEnumerable<SourceStatus> sources, bool deadlineHit, bool skipped = false) =>
+        deadlineHit || skipped || sources.Any(s => s.Status is SourceWords.QueryFailed or SourceWords.PermissionDenied);
+
+    public const string DeniedNote = "PermissionDenied means the service answered HTTP 401 or 403. The cause can be a missing role or a " +
+        "network rule such as Private Link; the service's error code is under Sources.";
+
+    public static async Task<int> RunAsync(string[] args, TextWriter writer, CancellationToken cancel)
+    {
+        if (args[0] == TriageArgs.CapabilityCommand)
+        {
+            TriageArgs.Require(args.Length == 1, $"Use: azops {TriageArgs.CapabilityCommand}");
+            writer.WriteLine(TriageArgs.Capability);
+            return (int)ExitCode.Success;
+        }
+        var parsed = TriageArgs.Parse(args);
+        if (parsed is null)
+        {
+            writer.WriteLine(TriageArgs.Help);
+            return (int)ExitCode.Success;
+        }
+        var watch = Stopwatch.StartNew();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        deadline.CancelAfter(parsed.Timeout);
+        var options = new AzureCliCredentialOptions();
+        if (!string.IsNullOrWhiteSpace(parsed.Subscription)) options.Subscription = parsed.Subscription;
+        var azure = new AzureOperations(new AzureCliCredential(options));
+        var interactive = !parsed.Json && !Console.IsInputRedirected && !Console.IsOutputRedirected;
+        var context = new TriageContext(azure, parsed, DateTimeOffset.UtcNow, deadline.Token,
+            interactive ? issue => TriageOutput.Prompt(Console.Out, Console.In, issue) : null);
+        try
+        {
+            var report = await DispatchAsync(context);
+            report = report with
+            {
+                Timing = new(AzureOperations.Seconds(watch), parsed.Timeout.TotalSeconds, context.DeadlineHit)
+            };
+            TriageOutput.Write(writer, report, parsed.Json);
+            return report.ExitCode;
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancel.IsCancellationRequested)
+        {
+            throw new OperationException($"The time limit of {parsed.Timeout.TotalSeconds:0} s passed before azops found the " +
+                "resources to query, so there is no result. Nothing was concluded. " + RunAgain);
+        }
+        // A request that the read-only surface refuses is reported as an error line, never as a stack trace.
+        catch (InvalidOperationException)
+        {
+            throw new OperationException("azops stopped before sending a request that is outside its read-only surface. Nothing was concluded.");
+        }
+    }
+
+    internal static Task<TriageReport> DispatchAsync(TriageContext context) => context.Args.Command switch
+    {
+        "conn" => Connectivity.RunAsync(context),
+        "check" => ResourceCheck.RunAsync(context),
+        _ => RunPreview.RunAsync(context)
+    };
+
+    /// <summary>The same report for every name problem, so each command answers it the same way.</summary>
+    public static TriageReport NameProblem(string command, NameIssue issue, string? retry = null) =>
+        new(command, TriageReport.NeedsInput, issue.Code, issue.Message)
+        {
+            Issue = issue,
+            NextSteps = issue.Code == NameResolver.Ambiguous
+                ? [retry ?? $"Choose one candidate and run again with its resource ID: azops {command} '<resource-id>'"]
+                : issue.Code == NameResolver.NotFound
+                    ? ["Check the spelling, or give the resource ID.",
+                       "List what this sign-in can read: azops whoami --subscription '<subscription-id>'"]
+                    : [],
+            ExitCode = (int)ExitCode.Validation
+        };
+}
+
+internal static class TriageOutput
+{
+    private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = false,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    public static string Json(TriageReport report) => JsonSerializer.Serialize(report, Options);
+
+    public static void Write(TextWriter writer, TriageReport report, bool json)
+    {
+        if (json)
+        {
+            writer.WriteLine(Json(report));
+            return;
+        }
+        writer.WriteLine($"azops {report.Command} | {report.Status} | {report.TimeZone}");
+        if (report.Status == TriageReport.Partial)
+            writer.WriteLine("PARTIAL: at least one source failed, was cut short, was skipped or did not return before the time limit. " +
+                "The conclusion covers only what was read and is not final.");
+        else if (report.Status == TriageReport.Complete)
+            writer.WriteLine("COMPLETE: every planned read finished. That describes the run, not the result; read the conclusion.");
+        foreach (var r in report.Resolved.Where(r => r.InputKind == "Name"))
+            writer.WriteLine($"Resolved name {Safe(r.Input)} ({r.Match} match): {Safe(r.ResourceId)} | type {Safe(r.Type ?? "-")} | " +
+                $"resource group {Safe(r.ResourceGroup ?? "-")} | subscription {Safe(r.SubscriptionId ?? "-")}");
+        Section(writer, "Conclusion", [report.Answer, .. report.Conclusion], bullets: false);
+        if (report.Issue is { Candidates.Length: > 0 } issue)
+        {
+            writer.WriteLine($"\nCandidates (showing {issue.Candidates.Length} of {issue.TotalCandidates})");
+            WriteCandidates(writer, issue);
+        }
+        Section(writer, "Basis", report.Basis);
+        if (report.Sources.Count > 0)
+        {
+            writer.WriteLine(report.Basis.Count == 0 ? "\nBasis" : "  Sources");
+            foreach (var source in report.Sources)
+                writer.WriteLine($"  - {Safe(source.Source)}: {source.Status}. {Safe(source.Detail)}");
+        }
+        Section(writer, "Still unknown", report.Unknown);
+        Section(writer, "Next steps", report.NextSteps);
+        if (report.Timing is { } timing)
+            writer.WriteLine(FormattableString.Invariant(
+                $"\nElapsed\n  {timing.ElapsedSeconds:0.0} s (time limit {timing.TimeLimitSeconds:0} s{(timing.DeadlineHit ? ", reached" : "")})"));
+    }
+
+    private static void Section(TextWriter writer, string title, IReadOnlyList<string> lines, bool bullets = true)
+    {
+        if (lines.Count == 0)
+            return;
+        writer.WriteLine($"\n{title}");
+        foreach (var line in lines)
+            writer.WriteLine($"  {(bullets ? "- " : "")}{Safe(line)}");
+    }
+
+    private static void WriteCandidates(TextWriter writer, NameIssue issue)
+    {
+        for (var i = 0; i < issue.Candidates.Length; i++)
+        {
+            var c = issue.Candidates[i];
+            writer.WriteLine($"  {i + 1}. {Safe(c.Name)} | {Safe(c.Type)} | resource group {Safe(c.ResourceGroup)} | " +
+                $"subscription {Safe(c.SubscriptionId)} | {Safe(c.Location)} | {c.Match}");
+            writer.WriteLine($"     {Safe(c.Id)}");
+        }
+    }
+
+    /// <summary>Interactive terminals only: the user picks a candidate by number and does not retype the ID.</summary>
+    public static Candidate? Prompt(TextWriter writer, TextReader reader, NameIssue issue)
+    {
+        if (issue.Candidates.Length == 0)
+            return null;
+        writer.WriteLine(Safe(issue.Message));
+        writer.WriteLine($"Candidates (showing {issue.Candidates.Length} of {issue.TotalCandidates})");
+        WriteCandidates(writer, issue);
+        writer.Write($"Choose 1-{issue.Candidates.Length}, or press Enter to stop: ");
+        return int.TryParse(reader.ReadLine()?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var n) &&
+            n >= 1 && n <= issue.Candidates.Length ? issue.Candidates[n - 1] : null;
+    }
+
+    private static string Safe(string text) => Output.SafeText(text);
+}

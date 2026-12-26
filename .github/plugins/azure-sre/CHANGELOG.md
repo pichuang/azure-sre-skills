@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Added four preview skills that work as slash commands and as plain questions: `az-conn`, `az-check`, `az-run` (preview only), and `az-help`.
+- Added `azops conn`, `azops check`, and `azops run`. They need no profile, find firewalls, flow logs, and workspaces with Resource Graph, and report the conclusion, basis, unknowns, next steps, and elapsed time. `azops run` only previews; it has no code path that sends Run Command.
+- Added name resolution shared by the three commands. A name is used only when exactly one resource has it and the search covered every subscription; otherwise azops lists up to 10 candidates and never guesses.
+- Added `azops preview-capability` and `azops conn --proto`. The preview skills use a copy of `azops` only when it prints the expected capability ID.
+- `azops check` counts Activity Log operations and events without an operation ID apart, and places an alert in the period only when it has a start time. An alert marked Fired is reported as a finding to confirm and never as the current state, except that an Activity Log alert, which is known to keep no state, counts only as history from the period; an alert that started after the check is left out. `azops conn` and `azops run` check every resource ID against `--sub` before the first read.
+- The preview commands exit with 0 when every planned source finished, 1 when the run is incomplete, and 2 when there is no result. Their output never contains a command built from the input, an Azure error message, or the text of a script.
+- The preview skills check each value against a list of allowed characters before they run `azops`, use the copy of `azops` in the plugin first, and stop when `azops` isn't available. They have no fallback queries. Windows isn't supported in this preview.
+- Removed the `net-path` and `--include-children` steps from the routing instructions and skills, and replaced `az resource show` with Resource Graph.
+
 ## 0.3.0
 
 - Removed the Claude Code manifests (`.claude-plugin/`). The plugin targets GitHub Copilot only.

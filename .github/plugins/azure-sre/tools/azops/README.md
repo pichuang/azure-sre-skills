@@ -38,6 +38,70 @@ azops changes '<resource-id>' --subscription '<subscription-id>' --days 7 --json
 
 Review `result`, `issues`, and `evidence` in the JSON output. Report query failures, incomplete results, and zero matches separately.
 
+## Preview commands: conn, check, run
+
+These three commands need no profile. They use the current Azure CLI sign-in, find firewalls, flow logs, and workspaces with Resource Graph, and only read. `--subscription` is optional and selects the sign-in context.
+
+```bash
+azops conn 10.0.1.4 10.0.2.5 443 2h
+azops check '<resource-id or name>' 7d
+azops run '<VM resource ID or name>' --file ./script.sh
+```
+
+| Command | What it reads | What it reports |
+| --- | --- | --- |
+| `conn <src> <dst> [port] [window] [--proto tcp\|udp\|icmp]` | Azure Firewall logs and Traffic Analytics (the past), effective NSG rules and effective routes on both NICs (now) | Whether a block was recorded for the pair, whether it would be blocked now, and whether the two routes differ. Other layers are listed as not evaluated. |
+| `check <resource ID or name> [window] [--children]` | Resource Graph, Resource Health (24 hours), Activity Log and change records (7 days), alerts, diagnostic settings | The resource's state. It asks Resource Graph for the resource's row at the same time as the other sources, and says so when there is none. `--children` covers one day at most. |
+| `run <VM or scope> (--script <text> \| --file <path>)` | Resource Graph only | A preview: targets with their reported power state, the script's line count, size and SHA-256, risk categories, and expected time. It sends nothing to any VM and never prints the script text. |
+
+The output has the same parts each time: `Conclusion`, `Basis` with `Sources`, `Still unknown`, `Next steps`, and `Elapsed`. Times are Taiwan time (UTC+8). Add `--json` for the same content as JSON. Each source has one status: `Queried`, `NotLogged`, `NotEvaluated`, `QueryFailed`, or `PermissionDenied`.
+
+Input that starts with `/subscriptions/` is a resource ID. Anything else is a name, which azops looks up in the subscriptions the sign-in can read. A name is used only when exactly one resource has it. Otherwise azops lists up to 10 candidates and exits with code 2 (`NameAmbiguous`, `NameNotFound`, `NameInvalid`, or `ResourceIdInvalid`). In a terminal, you can choose a candidate by number. Use `--type`, `--rg`, or `--sub` to narrow the search.
+
+A name is never chosen when the search was cut short or couldn't cover every subscription, and azops says which part wasn't searched even when it found nothing. A name has one part, or two as `<parent>/<child>`, and can't start with `-`. For a deeper child resource, give the resource ID. A subnet can't be looked up by name, and Resource Graph has no row of its own for a subnet ID, so `check` reports a subnet as not confirmed. `check` refuses a Run Command child resource ID.
+
+`--sub` must agree with every resource ID given with it. All IDs in a command are checked first, both ends of `conn` and the whole target list of `run`, so a mismatch in any position is refused before anything is read (exit code 2).
+
+`azops preview-capability` prints `azure-sre-preview-4`. A caller that must not use an older build compares that line exactly and needs exit code 0. A build without this command exits with code 2; an earlier preview build that has it exits with code 0 and prints another ID.
+
+How `conn` decides:
+
+- A record decides the answer only when it comes from an Azure Firewall found in scope, or is a Traffic Analytics record captured at the source or destination NIC by a flow log that azops found and that targets that NIC, its subnet, or its virtual network. Other records are listed under `Basis` with `[does not decide: ...]`.
+- A firewall record shows that the firewall saw the pair of addresses. It doesn't show that the traffic came from a given NIC or took a given path.
+- `--sub` limits the NICs, firewalls, and flow logs that are used to one subscription, and the NIC lookup is sent to that subscription only. Workspaces aren't limited, because logs are often kept elsewhere.
+- Logs are searched for any protocol, and the answer states the protocol and port of each record. With `--proto`, only records of that protocol decide; without a matching record the answer is that azops can't tell. A recorded protocol is matched against a fixed list (`T` or `TCP`, `U` or `UDP`, `ICMP`); any other value matches none. The NSG check is for TCP and isn't evaluated for another protocol, so azops asks for a port only when no protocol or TCP was named.
+- An Allow answer, and an answer that azops can't tell, speak only for evidence that matches the question's direction, protocol, time range, and scope. Neither says that no Deny was recorded. Deny records that don't decide (the other direction, another protocol, outside the window, or not tied to the path) are counted in the answer. `Basis` lists at most 20 row groups, so they are in `Basis` or in the JSON output.
+- Traffic Analytics rows count only when their processing intervals lie inside the window. Their times are interval bounds, not packet times.
+- An incomplete, truncated, failed, or skipped source makes the report `Partial` with exit code 1. That includes the table check, a workspace or firewall beyond the limits (5 and 10), and a tenant with more subscriptions than one Resource Graph query covers. An Allow record is never reported as "no block".
+- Other rows in a Traffic Analytics table don't show that these NICs are being logged. The application rule query is a sample of at most 50 row groups and is for reference only.
+- Routes are `Unknown` when a route lists several next hops, when routes of the same prefix and rank have different next hops, when more than one readable firewall uses the next hop address, or when translation can't be ruled out. Only a record from a firewall in scope, or legacy-format logs from a firewall that is a hop, can change the route judgement.
+- Next hop None on the return route is stated in the first line. It is stated as a fact only when the forward path is direct and no translation was recorded; otherwise it reads "if replies go back to the original address".
+- IPv4 addresses with a leading zero are rejected.
+
+How `check` decides:
+
+- `Healthy` needs a current Resource Health status of Available, every source read, no failed operation or event, no counted alert marked Fired, and no alert that couldn't be classified. Older health records aren't used as the current state.
+- `AvailableWithFindings` means Available now with failed operations or events in the period, a stateless alert in the period, or an alert marked Fired that needs confirming. `Degraded` comes from Resource Health only. `NoIssueFound (partial coverage)` means something wasn't read. `FindingsFound (partial coverage)` means both: the answer starts with "Findings were recorded", names the failures and alerts first, then what wasn't read, and doesn't say the resource is available.
+- Activity Log events are grouped by operation ID, and those groups are counted as operations. An event without one stays a line of its own and is counted as an event, because several such events can belong to one operation; a correlation ID is never used to merge events. The text names both counts, and the JSON has `activityOperations` and `activityEventsWithoutOperationId`, with `unit` on each row. A failure isn't replaced by a later success. The latest successful write or delete is one original event, so its time and caller belong together. Error messages aren't printed.
+- Alerts are reported as marked Fired and not confirmed, resolved, fired by a rule that keeps no state, or not classified. The query can't show whether a rule resolves its alerts on its own, so an alert marked Fired is never read as the current state and never makes the verdict `Degraded`. It rules out `Healthy`, and the first sentence gives the count, the latest one's severity and start time, and says to check Alerts in the Azure portal. "Latest" is said only among alerts that have a start time; the sentence says how many have none and can't be ordered, and names no latest alert when none has one. The count is `alertsFiredUnconfirmed` in the JSON. The first sentence lists failed operations first, then alerts.
+- An Activity Log alert (named by `monitorService` or `signalType`) keeps no state and stays marked Fired, so it counts as history: inside the period it is a finding, before the period it is left out, and without a start time it is not classified, which rules out `Healthy`. A resolved alert counts when it started inside the period and is left out otherwise; one without a start time is reported as not placed. Any alert that started after the time of the check is left out, whatever its kind or state. Alerts left out are counted in the answer and listed in the JSON as `alertsExcluded`.
+- The conclusion prints `No alert marked Fired can be read as the current state.` only when no counted alert is marked Fired or unclassified. It never says that nothing is marked Fired. Azure Monitor keeps alerts for 30 days; a longer period is reported as a gap.
+- The cut-off time of the check is one instant taken before the first Azure read. It is the shared end of every period of records: changes, alerts, and Resource Health history. It isn't a snapshot of the past. The current Resource Health status, the provisioning state, and the power state are the state when they were read; they are used even when they started after the cut-off, and the output says so and gives the start time. The sources are read at the same time. When the resource can't be confirmed, what the other sources returned is still listed and isn't evidence about the resource.
+
+The default time limit is 150 seconds. When it passes while sources are being read, or when a source fails, azops prints what it has and marks the report `PARTIAL`. When it passes earlier, while azops is still finding the resources to query, there is no report, only an error. Run the same command again with `--timeout 10m`, or use a shorter time range. The output never contains a command built from your input. The KQL for these commands is in [`Kql/`](Kql), one file per query.
+
+Errors show the HTTP status and error code only. `PermissionDenied` means the service answered 401 or 403; the cause can be a missing role or a network rule such as Private Link. An unknown option is never repeated in the error.
+
+`Complete` means every planned read finished. It doesn't mean healthy or not blocked.
+
+The exit code says how the run went. The report says what was found.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Every planned source finished. The verdict can still be inconclusive or unhealthy. |
+| 1 | The run is incomplete: a source failed, a result was cut short, a source was skipped, or the time limit passed. A report is printed when there is one. |
+| 2 | No result for what was asked: bad input, a resource ID and `--sub` that disagree, a name that needs a choice or wasn't found, a sign-in problem, the resource to check wasn't found or can't be read, or `run` found none of the VMs that were named. `run` on an empty resource group is a report with exit code 0. |
+
 ## Scope of VM Run Command
 
 `runcmd` and `net-path` run commands in the guest and require additional VM permissions. These commands are outside the plugin's read-only workflows.

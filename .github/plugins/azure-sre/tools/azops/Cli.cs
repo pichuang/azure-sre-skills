@@ -45,6 +45,7 @@ internal sealed record Cli(
           fw-deny [--since 2h] [--top 5] [--fqdn <name>] [--source <IP>]
           changes <resource name or ID> [--days 7] [--include-children]
           net-path <Windows VM name or ID> <FQDN> [--port 443] [--via-proxy auto|yes|no]
+          conn | check | run   read-only preview commands; see azops conn --help
 
         All commands: [--auth sp|cli] [--subscription <CLI auth subscription ID>]
                       [--json] [--timeout <seconds or 2m>]

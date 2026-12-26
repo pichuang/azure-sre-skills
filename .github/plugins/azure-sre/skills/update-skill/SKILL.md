@@ -56,7 +56,7 @@ Append one line to `tests/regressions.tsv` in the checkout. Create the file with
 # date	skill	question	expected behavior
 ```
 
-Write the question in general terms, without environment values. Describe the expected behavior as something a reviewer can check, such as "loads azure-net-debug and runs net-path first".
+Write the question in general terms, without environment values. Describe the expected behavior as something a reviewer can check, such as "loads azure-net-debug and runs az-conn first".
 
 ## 6. Review and commit
 

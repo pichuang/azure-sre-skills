@@ -14,6 +14,8 @@ internal static class Program
         Console.CancelKeyPress += onCancel;
         try
         {
+            if (TriageArgs.Handles(args))
+                return await Triage.RunAsync(args, Console.Out, cancel.Token);
             cli = Cli.Parse(args);
             if (cli is null)
             {

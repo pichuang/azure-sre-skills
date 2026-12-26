@@ -1,0 +1,8 @@
+// Resource Graph. Reads one resource by ID. Zero rows means Resource Graph has no row
+// for this ID in the searched scope; it does not prove the resource does not exist.
+// params: id (lowercase string literal)
+resources
+| where tolower(id) == {{id}}
+| project id, name, type = tolower(type), resourceGroup, subscriptionId, location,
+          provisioningState = tostring(properties.provisioningState),
+          powerState = tostring(properties.extended.instanceView.powerState.code)

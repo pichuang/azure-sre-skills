@@ -1,0 +1,9 @@
+// Resource Graph. Virtual machines selected for a Run Command preview. Read-only.
+// params: selector (boolean expression built by azops from validated IDs)
+resources
+| where type =~ 'microsoft.compute/virtualmachines'
+| where {{selector}}
+| project id, name, resourceGroup, subscriptionId, location,
+          osType = tostring(properties.storageProfile.osDisk.osType),
+          powerState = tostring(properties.extended.instanceView.powerState.code)
+| order by id asc

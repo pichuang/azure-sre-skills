@@ -1,6 +1,6 @@
 ---
 name: azops
-description: Run read-only queries for Azure sign-in identity, Resource Graph resources, Log Analytics, VM status, firewall denials (fw-deny), and resource changes (changes). Use to verify subscriptions, run KQL, investigate Firewall Deny or Activity Log events, or review Windows VM network diagnostics. Use Azure CLI when azops isn't available.
+description: Run read-only queries for Azure sign-in identity, Resource Graph resources, Log Analytics, VM status, firewall denials (fw-deny), and resource changes (changes). Use to verify subscriptions, run KQL, investigate Firewall Deny or Activity Log events, or run ad hoc inventory queries. For whether one source and destination pair was blocked, use az-conn. For the state of one resource, use az-check. Use Azure CLI when azops isn't available.
 ---
 
 # Query Azure resources and VMs with azops
@@ -20,7 +20,9 @@ By default, `azops` uses your Azure CLI sign-in. Use `--subscription` to select 
 | Firewall denials | `azops fw-deny --subscription '<subscription-id>' --since 2h --top 5 --json` |
 | Resource changes | `azops changes '<resource-id>' --subscription '<subscription-id>' --days 7 --json` |
 
-Review `result` first, then check `issues` and `evidence`. Report zero records, insufficient permissions, and query failures separately. For network issues, review any `net-path` results the user supplies. If none are available, use [azure-net-debug](../azure-net-debug/SKILL.md) to check existing settings and logs. Don't run `runcmd`, `net-path`, or `az vm run-command` as part of this skill.
+Review `result` first, then check `issues` and `evidence`. Report zero records, insufficient permissions, and query failures separately. For network issues, use [azure-net-debug](../azure-net-debug/SKILL.md) to check existing settings and logs. Don't run anything on a VM as part of this skill.
+
+Pass `--subscription` with every azops command. `azops arg` queries only the subscriptions in `--subs`; without it, the scope is the single subscription in `--subscription`, so an empty result can mean the resource is in another subscription.
 
 ## Use Azure CLI without azops
 

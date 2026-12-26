@@ -1,6 +1,6 @@
 ---
 name: azure-resource-investigate
-description: Investigate the state, changes, and failures of one Azure resource with read-only queries. Start with changes to find who changed a resource or which operation failed. Use for partial resource names, provisioningState Failed, FirewallPolicyUpdateFailed or faulted, VM startup, extension or Run Command failures, and 403 or 5xx responses from Key Vault, Storage, or App Service. Correlate az graph query, Resource Health, resourcechanges, AzureActivity, and diagnostic logs.
+description: Investigate the state, changes, and failures of one Azure resource with read-only queries. Start with changes to find who changed a resource or which operation failed. Use for partial resource names, provisioningState Failed, FirewallPolicyUpdateFailed or faulted, VM startup, extension or Run Command failures, and 403 or 5xx responses from Key Vault, Storage, or App Service. Correlate az graph query, Resource Health, resourcechanges, AzureActivity, and diagnostic logs. For a quick state check of one resource (exists, health, recent changes, alerts), use az-check first.
 ---
 
 # Investigate an Azure resource
@@ -15,7 +15,7 @@ Use `Reader` on the target resource and its dependencies for ARM, Resource Graph
 
 ## 1. Find the resource
 
-If you've configured [azops](../azops/SKILL.md), run `azops changes '<resource-id>' --subscription '<subscription-id>' --days 7 --json` to find who changed a resource or why an operation failed. Adjust the number of days to cover the event. Add `--include-children` to include child resources. If azops isn't available, start with the Resource Graph query below and the queries in section 3.
+If you've configured [azops](../azops/SKILL.md), run `azops changes '<resource-id>' --subscription '<subscription-id>' --days 7 --json` to find who changed a resource or why an operation failed. Adjust the number of days to cover the event. Confirm that the resource exists before you read an empty result as "no change". For child resources, such as VM extensions, run `azops check '<resource-id>' --children`, which covers one day; a longer window over a whole resource group can time out. If azops isn't available, start with the Resource Graph query below and the queries in section 3.
 
 Read `operations` and `summary` in `result` to verify callers, failed operations, and errors. To investigate property changes or correlate operations, use `issues` and `evidence` to guide the queries in section 3.
 
@@ -39,8 +39,10 @@ Use `--subscription` to select the CLI subscription context and `--subscriptions
 ## 2. Compare ARM state and Resource Health
 
 ```bash
-az resource show --subscription "$SUB" --ids "$RID" -o json \
-  --query '{id:id,type:type,location:location,provisioningState:properties.provisioningState}'
+az graph query --subscription "$SUB" --subscriptions "$SUB" -o json -q "
+resources
+| where id =~ '$RID'
+| project id, type, location, provisioningState=tostring(properties.provisioningState)"
 
 az graph query --subscription "$SUB" --subscriptions "$SUB" -o json -q "
 healthresources
@@ -161,7 +163,7 @@ az vm run-command show --subscription "$SUB" --resource-group "$RG" \
 
 - For a VM, find each NIC in `properties.networkProfile.networkInterfaces[].id`. Read `properties.ipConfigurations[].properties.subnet.id` and `properties.networkSecurityGroup.id`. Check the NIC and subnet NSGs separately. Check the subnet route table as well.
 - For a private endpoint (PE), verify the service ID, `groupIds`, `Approved` connection state, private IP of the PE NIC, DNS zone group, A record, and link to the client's virtual network. Service subresources can have different private endpoints. Verify name resolution and connectivity with observations from the client.
-- Across subscriptions, put the dependency IDs in one query. For example, use `resources | where id in~ ('<NIC ID>', '<NSG ID>', '<PE ID>', '<DNS zone ID>') | project id, type, resourceGroup, subscriptionId, state=tostring(properties.provisioningState)` with `--subscriptions` from section 1. For child resources that Resource Graph doesn't list, run `az resource show` with the subscription that owns the ID.
+- Across subscriptions, put the dependency IDs in one query. For example, use `resources | where id in~ ('<NIC ID>', '<NSG ID>', '<PE ID>', '<DNS zone ID>') | project id, type, resourceGroup, subscriptionId, state=tostring(properties.provisioningState)` with `--subscriptions` from section 1. For child resources that Resource Graph doesn't list, run `az rest --method get --url 'https://management.azure.com<resource-id>?api-version=<api-version>'` with the API version for that resource type. `az resource show` without `--api-version` can pick a version the type doesn't support.
 
 ## Report findings
 
