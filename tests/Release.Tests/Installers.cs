@@ -210,6 +210,18 @@ public sealed class PsInstaller(string name, string exe) : Installer
     public override RunResult Run(Case c, params string[] args) =>
         Proc.Run(exe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", Script, .. args.Select(Opt)], Environment(c), workDir: c.Dir);
 
+    // The same as Run, with the output in UTF-8. On Windows, PowerShell writes redirected output in the console's code
+    // page, which has no curly quotes, so a path that contains them would come back changed.
+    public RunResult RunUtf8(Case c, params string[] args)
+    {
+        var env = Environment(c);
+        env["AZOPS_TEST_SCRIPT"] = Script;
+        env["AZOPS_TEST_ARGS"] = string.Join('\n', args.Select(Opt));
+        return Proc.Run(exe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $a = @($env:AZOPS_TEST_ARGS -split [char]10); " +
+            "& $env:AZOPS_TEST_SCRIPT @a; exit $LASTEXITCODE"], env, workDir: c.Dir);
+    }
+
     public override RunResult OneLiner(Case c, string releasesUrl, string? version, bool continueAfter)
     {
         var env = Environment(c);

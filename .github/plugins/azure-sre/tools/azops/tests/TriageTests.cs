@@ -820,7 +820,8 @@ public partial class TriageTests
     [Fact]
     public void TextOutputAlwaysHasTheSameSectionsInTheSameOrder()
     {
-        var text = Render(ConnEvaluator.Evaluate(Evidence([Coverage(), Leg("conn-fw-network", FwRow("Deny", 42))]), false));
+        // The writer ends lines as the platform does, so the text is compared with one kind of line ending.
+        var text = Render(ConnEvaluator.Evaluate(Evidence([Coverage(), Leg("conn-fw-network", FwRow("Deny", 42))]), false)).ReplaceLineEndings("\n");
         var positions = new[] { "azops conn | Complete | Taiwan time (UTC+8)", "\nConclusion\n", "\nBasis\n", "  Sources\n", "\nStill unknown\n", "\nNext steps\n", "\nTotal time\n" }
             .Select(s => text.IndexOf(s, StringComparison.Ordinal)).ToArray();
         Assert.DoesNotContain(-1, positions);

@@ -61,23 +61,36 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        id: sdk
         with:
           dotnet-version: 10.0.x
 
+      # Every step below runs even when an earlier one failed, so that one run shows all the failures of a platform.
+      # A failed step still fails the job. Nothing runs after a cancel or without the SDK.
+
       # Unit tests, then a self-contained publish for the runner's own RID.
       - name: Test and publish azops (build.ps1)
+        id: build
         run: ./.github/plugins/azure-sre/tools/azops/build.ps1 -Output (Join-Path $env:RUNNER_TEMP 'azops')
+      # build.ps1 doesn't publish when a unit test fails. The steps below still need the executable, so it is
+      # published here without the tests. The step above stays failed.
+      - name: Publish azops after the step above failed
+        id: republish
+        if: ${{ !cancelled() && steps.build.outcome == 'failure' }}
+        run: ./.github/plugins/azure-sre/tools/azops/build.ps1 -SkipTests -Output (Join-Path $env:RUNNER_TEMP 'azops')
       - name: Publish with Windows PowerShell 5.1
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && runner.os == 'Windows' }}
         shell: powershell
         run: ./.github/plugins/azure-sre/tools/azops/build.ps1 -SkipTests -Output (Join-Path $env:RUNNER_TEMP 'azops51')
       - name: Publish through build.sh
-        if: runner.os != 'Windows'
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && runner.os != 'Windows' }}
         run: |
           sh .github/plugins/azure-sre/tools/azops/build.sh -SkipTests -Output (Join-Path $env:RUNNER_TEMP 'azops-sh')
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $env:RUNNER_TEMP 'azops-sh/azops'))) { exit 1 }
 
+      # Skipped, and shown as skipped, when neither publish step above produced the executable.
       - name: Run the published executable
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || steps.republish.outcome == 'success') }}
         run: |
           $exe = Join-Path $env:RUNNER_TEMP 'azops/azops'
           if ($IsWindows) { $exe += '.exe' }
@@ -99,15 +112,19 @@ jobs:
 
       # Packager, installer, and build script tests. The installers run against a fake release served
       # from 127.0.0.1, and install the build published above to check that it starts.
+      # Without a published build AZOPS_TEST_PUBLISH_DIR is empty, and the tests that install a real build are
+      # skipped by the test project; the others don't need it.
       - name: Release tooling tests
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
         env:
-          AZOPS_TEST_PUBLISH_DIR: ${{ runner.temp }}/azops
+          AZOPS_TEST_PUBLISH_DIR: ${{ (steps.build.outcome == 'success' || steps.republish.outcome == 'success') && format('{0}/azops', runner.temp) || '' }}
           AZOPS_TEST_REQUIRE: ${{ matrix.shells }}
         run: dotnet test tests/Release.Tests -c Release
       - name: install.sh tests with ${{ matrix.sh2 }}
-        if: matrix.sh2 != ''
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && matrix.sh2 != '' }}
         env:
           TEST_SHELL: ${{ matrix.sh2 }}
-          AZOPS_TEST_PUBLISH_DIR: ${{ runner.temp }}/azops
+          AZOPS_TEST_PUBLISH_DIR: ${{ (steps.build.outcome == 'success' || steps.republish.outcome == 'success') && format('{0}/azops', runner.temp) || '' }}
           AZOPS_TEST_REQUIRE: sh
-        run: dotnet test tests/Release.Tests -c Release --no-build --filter "FullyQualifiedName~Release.Tests.Sh"
+        # Builds for itself: with --no-build it would fail for want of the build of the step above when that step failed to compile.
+        run: dotnet test tests/Release.Tests -c Release --filter "FullyQualifiedName~Release.Tests.Sh"

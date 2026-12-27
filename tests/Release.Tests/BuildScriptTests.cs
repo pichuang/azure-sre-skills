@@ -145,7 +145,13 @@ public class BuildScriptTests
         var publish = calls[3][1];
         var at = publish.IndexOf(" -o ", StringComparison.Ordinal);
         Assert.True(at > 0, publish);
-        Assert.Equal(RealTree(Path.Combine(outer, relativeOutput)), RealTree(publish[(at + 4)..].Trim().Trim('"')), ignoreCase: OperatingSystem.IsWindows());
+        // The same folder can be spelled in more than one way (a link on macOS, a short name on Windows), so compare
+        // the folders themselves: a file written through one name is read through the other.
+        var reported = publish[(at + 4)..].Trim().Trim('"');
+        Assert.True(Path.IsPathRooted(reported), publish);
+        Assert.False(Directory.Exists(Path.Combine(outer, "my out")), "the fake SDK writes nothing");
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(reported).FullName, "marker"), "here");
+        Assert.True(File.Exists(Path.Combine(outer, relativeOutput, "marker")), publish);
     }
 
     [NeedsFact("pwsh")]

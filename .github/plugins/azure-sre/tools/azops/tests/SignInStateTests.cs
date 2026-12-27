@@ -553,7 +553,7 @@ public class SignInStateTests
         await CliSignIn.StopAsync(gone);
     }
 
-    // Windows only, and not run on a Windows machine yet: the SDK starts az through cmd and azops starts az.cmd itself,
+    // Windows only: the SDK starts az through cmd and azops starts az.cmd itself,
     // so both must reach the same file with the same arguments, also from a folder with a space and brackets in its name
     // and with other entries before it on PATH.
     [Fact]
@@ -571,7 +571,12 @@ public class SignInStateTests
         Assert.Equal(6, run.Calls.Length);
         Assert.All(run.Calls, c => Assert.StartsWith(az + " account get-access-token --output ", c, StringComparison.OrdinalIgnoreCase));
         Assert.Equal(3, run.Calls.Count(c => c.Contains("--output none --resource https://management.azure.com", StringComparison.Ordinal)));
-        Assert.All(run.Calls, c => Assert.Contains($"--subscription {Azops.Sub}", c));
+        // AzureCliCredential (in Azure.Core 1.64.0, the version azops references) builds one command line for cmd and
+        // writes the subscription as --subscription "<id>". cmd's %* hands the quotes to az.cmd as typed, where az itself
+        // takes them off. azops's own question passes the value as an argument of its own, without quotes. Only these
+        // two spellings of this one value are accepted; the call is shown when neither is there.
+        Assert.All(run.Calls, c => Assert.True(
+            c.Contains($"--subscription {Azops.Sub}", StringComparison.Ordinal) || c.Contains($"--subscription \"{Azops.Sub}\"", StringComparison.Ordinal), c));
     }
 }
 

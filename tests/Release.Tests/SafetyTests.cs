@@ -280,7 +280,8 @@ public abstract class SafetyScenarios(string installer) : ScenarioBase(installer
         var odd = Path.Combine(c.Dir, OperatingSystem.IsWindows() ? "it's O\u2019Brien\u2018s \u201A\u201B $HOME dir" : "it's O\u2019Brien\u2018s \u201A\u201B $HOME \"dir\"");
         Directory.CreateDirectory(odd);
         var dir = Path.Combine(odd, "azops");
-        var r = i.Run(c, "--install-dir", dir);
+        RunResult Run(params string[] args) => i is PsInstaller utf8 ? utf8.RunUtf8(c, args) : i.Run(c, args);
+        var r = Run("--install-dir", dir);
         Assert.True(r.ExitCode == 0 && r.Has($"Installed azops 0.5.0 ({i.DefaultRid}) in {dir}"), r.ToString());
         Assert.True(File.Exists(Path.Combine(dir, i.ExeName)));
 
@@ -292,13 +293,13 @@ public abstract class SafetyScenarios(string installer) : ScenarioBase(installer
 
             // A folder with a semicolon can't be one PATH entry, so no command is printed for it.
             var split = Path.Combine(odd, "a;b", "azops");
-            r = i.Run(c, "--install-dir", split);
+            r = Run("--install-dir", split);
             Assert.True(r.ExitCode == 0 && File.Exists(Path.Combine(split, i.ExeName)), r.ToString());
             Assert.True(!r.Has("SetEnvironmentVariable") && r.Has($"{split} contains a semicolon, so it can't be added to PATH. Run {Path.Combine(split, "azops.exe")} directly, or install into another folder with -InstallDir."), r.ToString());
-            Assert.Equal(0, i.Run(c, "--uninstall", "--install-dir", split).ExitCode);
+            Assert.Equal(0, Run("--uninstall", "--install-dir", split).ExitCode);
             Directory.Delete(Path.Combine(odd, "a;b"));
         }
-        r = i.Run(c, "--uninstall", "--install-dir", dir);
+        r = Run("--uninstall", "--install-dir", dir);
         Assert.True(r.ExitCode == 0 && !Directory.Exists(dir) && Directory.Exists(odd), r.ToString());
     }
 
@@ -590,9 +591,13 @@ public class ShSafetyTests
         var tools = Directory.CreateDirectory(Path.Combine(c.Dir, "tools")).FullName;
         foreach (var dir in new[] { "/usr/bin", "/bin" })
             foreach (var tool in Directory.EnumerateFiles(dir))
-                if (Path.GetFileName(tool) is var name && name != "curl" && !File.Exists(Path.Combine(tools, name)))
+                // wget is left out too: the fake below must be a file of its own. Written through a link it would
+                // overwrite the machine's wget, or fail where the test may not write there.
+                if (Path.GetFileName(tool) is var name && name is not ("curl" or "wget") && !File.Exists(Path.Combine(tools, name)))
                     File.CreateSymbolicLink(Path.Combine(tools, name), tool);
         File.WriteAllText(Path.Combine(tools, "wget"), "#!/bin/sh\nexit 0\n");
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(Path.Combine(tools, "wget"), (UnixFileMode)0b111_101_101);
         c.PathPrefix.Clear();
         c.Env["PATH"] = tools;
         Expect1(i.Run(c), "azops-install: error: curl is required to download azops");
