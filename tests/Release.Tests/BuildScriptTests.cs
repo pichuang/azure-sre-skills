@@ -148,10 +148,12 @@ public class BuildScriptTests
         // The same folder can be spelled in more than one way (a link on macOS, a short name on Windows), so compare
         // the folders themselves: a file written through one name is read through the other.
         var reported = publish[(at + 4)..].Trim().Trim('"');
-        Assert.True(Path.IsPathRooted(reported), publish);
+        Assert.True(Path.IsPathFullyQualified(reported), publish);
         Assert.False(Directory.Exists(Path.Combine(outer, "my out")), "the fake SDK writes nothing");
-        File.WriteAllText(Path.Combine(Directory.CreateDirectory(reported).FullName, "marker"), "here");
-        Assert.True(File.Exists(Path.Combine(outer, relativeOutput, "marker")), publish);
+        // The test writes only inside its own folder, and reads through the path the script reported.
+        var marker = Guid.NewGuid().ToString("N");
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(outer, relativeOutput)).FullName, marker), "here");
+        Assert.True(File.Exists(Path.Combine(reported, marker)), publish);
     }
 
     [NeedsFact("pwsh")]

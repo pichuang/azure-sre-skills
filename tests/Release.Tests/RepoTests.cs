@@ -53,6 +53,21 @@ public class RepoTests
             Assert.DoesNotMatch(@"-(o|fsSLo) install\.sh|sh install\.sh", text);
     }
 
+    // Windows PowerShell 5.1 defines these commands in script modules. Started from a tool that PowerShell 7 started, it
+    // inherits PSModulePath, finds PowerShell 7's modules first, and can't load them. The scripts use .NET instead.
+    // The Windows PowerShell 5.1 installer tests run in that environment; this check runs on every platform.
+    [Fact]
+    public void PowerShellScriptsUseNoCommandThatWindowsPowerShellLoadsFromAScriptModule()
+    {
+        string[] commands = ["Get-FileHash", "Expand-Archive", "Compress-Archive", "New-Guid", "New-TemporaryFile", "Format-Hex", "Import-PowerShellDataFile", "ConvertFrom-SddlString"];
+        foreach (var script in new[] { Repo.Path("scripts", "install.ps1"), Repo.Path(".github", "plugins", "azure-sre", "tools", "azops", "build.ps1") })
+        {
+            var code = string.Join('\n', File.ReadAllLines(script).Where(l => !l.TrimStart().StartsWith('#')));
+            foreach (var command in commands)
+                Assert.False(code.Contains(command, StringComparison.OrdinalIgnoreCase), $"{Path.GetFileName(script)} calls {command}");
+        }
+    }
+
     // The release workflow and the docs name the same RIDs as the packager and AzOps.csproj.
     [Fact]
     public void SupportedRidsAgreeEverywhere()

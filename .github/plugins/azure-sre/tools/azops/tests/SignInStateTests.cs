@@ -573,10 +573,14 @@ public class SignInStateTests
         Assert.Equal(3, run.Calls.Count(c => c.Contains("--output none --resource https://management.azure.com", StringComparison.Ordinal)));
         // AzureCliCredential (in Azure.Core 1.64.0, the version azops references) builds one command line for cmd and
         // writes the subscription as --subscription "<id>". cmd's %* hands the quotes to az.cmd as typed, where az itself
-        // takes them off. azops's own question passes the value as an argument of its own, without quotes. Only these
-        // two spellings of this one value are accepted; the call is shown when neither is there.
-        Assert.All(run.Calls, c => Assert.True(
-            c.Contains($"--subscription {Azops.Sub}", StringComparison.Ordinal) || c.Contains($"--subscription \"{Azops.Sub}\"", StringComparison.Ordinal), c));
+        // takes them off. azops's own question passes the value as an argument of its own, without quotes. Each call
+        // must name the subscription once, as this whole value in one of these two spellings; the call is shown otherwise.
+        var subscription = new System.Text.RegularExpressions.Regex("(?<= )--subscription (?:\"(?<id>[^\" ]*)\"|(?<id>[^\" ]+))(?= |$)");
+        Assert.All(run.Calls, c =>
+        {
+            var named = subscription.Matches(c.TrimEnd());
+            Assert.True(c.Split("--subscription").Length == 2 && named.Count == 1 && named[0].Groups["id"].Value == Azops.Sub, c);
+        });
     }
 }
 

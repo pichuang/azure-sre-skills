@@ -204,6 +204,15 @@ public sealed class PsInstaller(string name, string exe) : Installer
         // A case can replace PATH, for example to hide a real copilot on the test machine.
         var path = c.Env.TryGetValue("PATH", out var own) && own is not null ? own : System.Environment.GetEnvironmentVariable("PATH") ?? "";
         env["PATH"] = string.Join(Path.PathSeparator, c.PathPrefix.Append(path));
+        // A tool started from PowerShell 7 hands its PSModulePath down to the Windows PowerShell it starts. Windows
+        // PowerShell then finds PowerShell 7's modules before its own and can't load commands such as Get-FileHash.
+        // The installer must work there, so Windows PowerShell always runs with PowerShell 7's module folder first,
+        // whatever started the tests.
+        if (Name == "powershell" && Tools.Pwsh is not null && !c.Env.ContainsKey("PSModulePath"))
+            env["PSModulePath"] = string.Join(';',
+                Path.Combine(Path.GetDirectoryName(Tools.Pwsh)!, "Modules"),
+                Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.ProgramFiles), "WindowsPowerShell", "Modules"),
+                Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "Modules"));
         return env;
     }
 

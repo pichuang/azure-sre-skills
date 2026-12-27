@@ -274,7 +274,14 @@ function Install-AzOps {
         $line = @(Get-Content -LiteralPath "$zip.sha256" -TotalCount 1)
         if ($line.Count -gt 0) { $expected = ([string]$line[0]).Trim().Split(' ')[0].ToLowerInvariant() }
         if ($expected -notmatch '^[0-9a-f]{64}$') { Fail 5 "$asset.sha256 doesn't contain a SHA256 hash; not installing" }
-        $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        # .NET computes the hash and extracts the archive. Get-FileHash and Expand-Archive are loaded from modules,
+        # and Windows PowerShell can't load them when it inherits PSModulePath from PowerShell 7.
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $content = [System.IO.File]::OpenRead($zip)
+            try { $actual = ([System.BitConverter]::ToString($sha256.ComputeHash($content)) -replace '-', '').ToLowerInvariant() }
+            finally { $content.Dispose() }
+        } finally { $sha256.Dispose() }
         if ($expected -ne $actual) { Fail 5 "SHA256 mismatch for ${asset}: expected $expected, got $actual. Not installing." }
         Say "Verified SHA256 $actual"
 
@@ -291,7 +298,7 @@ function Install-AzOps {
             }
             if ($entry -eq $marker) { Fail 1 "$asset has an unexpected entry: $marker; not installing" }
         }
-        try { Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force }
+        try { [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $stage) }
         catch { Fail 1 "couldn't extract $asset" }
         if (@(Get-ChildItem -LiteralPath $stage -Recurse -Force | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint }).Count -gt 0) {
             Fail 1 "$asset has an entry that isn't a regular file or folder; not installing"
