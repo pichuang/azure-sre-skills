@@ -63,4 +63,107 @@ public class BuildScriptTests
         Assert.Equal(2, r.ExitCode);
         Assert.Contains("azops requires the .NET 10 SDK", r.Output);
     }
+
+    // A runner or a laptop can have a newer SDK next to .NET 10. dotnet then uses the newest one unless a global.json
+    // above the current directory says otherwise, and build.ps1 refuses any SDK that isn't 10.
+    [Fact]
+    public void TheRepositoryPinsTheNet10Sdk()
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Repo.Path("global.json")));
+        var sdk = doc.RootElement.GetProperty("sdk");
+        Assert.StartsWith("10.0.", sdk.GetProperty("version").GetString());
+        Assert.Equal("latestFeature", sdk.GetProperty("rollForward").GetString());
+    }
+
+    // A fake SDK in <outer>/sdk that answers --version and --list-runtimes as .NET 10 does and writes one line for
+    // each call, "<current directory>|<arguments>", to <outer>/calls.log. FAKE_EXIT is the exit code of publish.
+    private static (string Outer, string RelativeSdk, Dictionary<string, string?> Env) FakeSdk(string exit = "0")
+    {
+        var outer = Directory.CreateTempSubdirectory("azops-build-outer-").FullName;
+        var root = Directory.CreateDirectory(Path.Combine(outer, "sdk")).FullName;
+        Directory.CreateDirectory(Path.Combine(root, "shared", "Microsoft.NETCore.App"));
+        string relative;
+        if (OperatingSystem.IsWindows())
+        {
+            File.WriteAllText(Path.Combine(root, "dotnet.cmd"),
+                "@echo off\r\n>>\"%FAKE_LOG%\" echo %CD%^|%*\r\n" +
+                "if \"%~1\"==\"--version\" echo 10.0.100\r\n" +
+                "if \"%~1\"==\"--list-runtimes\" echo Microsoft.NETCore.App 10.0.0 [%FAKE_ROOT%\\shared\\Microsoft.NETCore.App]\r\n" +
+                "if \"%~1\"==\"publish\" exit /b %FAKE_EXIT%\r\nexit /b 0\r\n");
+            relative = @".\sdk\dotnet.cmd";
+        }
+        else
+        {
+            var script = Path.Combine(root, "dotnet");
+            File.WriteAllText(script, "#!/bin/sh\nprintf '%s|%s\\n' \"$(pwd -P)\" \"$*\" >> \"$FAKE_LOG\"\ncase \"$1\" in\n" +
+                "  --version) echo 10.0.100 ;;\n  --list-runtimes) echo \"Microsoft.NETCore.App 10.0.0 [$FAKE_ROOT/shared/Microsoft.NETCore.App]\" ;;\n" +
+                "  publish) exit \"$FAKE_EXIT\" ;;\nesac\nexit 0\n");
+            File.SetUnixFileMode(script, (UnixFileMode)0b111_101_101);
+            relative = "./sdk/dotnet";
+        }
+        return (outer, relative, new Dictionary<string, string?>
+        {
+            ["DOTNET"] = relative, ["FAKE_LOG"] = Path.Combine(outer, "calls.log"), ["FAKE_ROOT"] = root, ["FAKE_EXIT"] = exit
+        });
+    }
+
+    // The same folder under two names is one folder: macOS reaches its temporary folder through a link.
+    private static string Real(string path) =>
+        (Directory.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? Path.GetFullPath(path)).TrimEnd(Path.DirectorySeparatorChar);
+
+    private static string RealTree(string path)
+    {
+        // Resolve links in every existing part of the path; the output folder itself need not exist.
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full)!;
+        var current = root;
+        foreach (var part in full[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, part);
+            if (Directory.Exists(current) && new DirectoryInfo(current).LinkTarget is not null)
+                current = Real(current);
+        }
+        return current;
+    }
+
+    [NeedsFact("pwsh")]
+    public void BuildPs1CalledFromAnotherFolderRunsEveryStepInItsOwnFolder()
+    {
+        if (Tools.Pwsh is null)
+            throw new InvalidOperationException("AZOPS_TEST_REQUIRE lists pwsh, but it isn't on this machine");
+        // Called from a folder outside the repository, with DOTNET and -Output both relative to that folder, and a
+        // space in the output path.
+        var (outer, _, env) = FakeSdk();
+        var relativeOutput = Path.Combine("my out", "dist");
+        var r = Proc.Run(Tools.Pwsh, ["-NoProfile", "-File", Path.Combine(Dir, "build.ps1"), "-Output", relativeOutput], env, workDir: outer);
+        Assert.True(r.ExitCode == 0, r.ToString());
+        var calls = File.ReadAllLines(Path.Combine(outer, "calls.log")).Select(l => l.Split('|', 2)).ToArray();
+        Assert.Equal(["--version", "--list-runtimes", "test", "publish"], calls.Select(c => c[1].Split(' ')[0]));
+        // The repository's global.json is found from the script's folder, so that is where every call must run.
+        Assert.All(calls, c => Assert.Equal(RealTree(Dir), RealTree(c[0].Trim()), ignoreCase: OperatingSystem.IsWindows()));
+        // The output folder is the caller's, not the script's.
+        var publish = calls[3][1];
+        var at = publish.IndexOf(" -o ", StringComparison.Ordinal);
+        Assert.True(at > 0, publish);
+        Assert.Equal(RealTree(Path.Combine(outer, relativeOutput)), RealTree(publish[(at + 4)..].Trim().Trim('"')), ignoreCase: OperatingSystem.IsWindows());
+    }
+
+    [NeedsFact("pwsh")]
+    public void BuildPs1ReportsAFailedSdkStepAndADotnetPathThatDoesNotExist()
+    {
+        if (Tools.Pwsh is null)
+            throw new InvalidOperationException("AZOPS_TEST_REQUIRE lists pwsh, but it isn't on this machine");
+        var (outer, relative, env) = FakeSdk(exit: "17");
+        var failed = Proc.Run(Tools.Pwsh, ["-NoProfile", "-File", Path.Combine(Dir, "build.ps1"), "-SkipTests", "-Output", "out"], env, workDir: outer);
+        Assert.Equal(1, failed.ExitCode);
+        Assert.Contains("failed with exit code 17", failed.Output);
+        // A path that names no file is refused before anything runs; a bare name would be looked up on PATH instead.
+        env["DOTNET"] = relative.Replace("sdk", "no-such-folder");
+        File.Delete(env["FAKE_LOG"]!);
+        var missing = Proc.Run(Tools.Pwsh, ["-NoProfile", "-File", Path.Combine(Dir, "build.ps1"), "-SkipTests"], env, workDir: outer);
+        Assert.Equal(2, missing.ExitCode);
+        Assert.Contains("no such file exists", missing.Output);
+        Assert.Contains("no-such-folder", missing.Output);
+        Assert.False(File.Exists(env["FAKE_LOG"]));
+    }
 }

@@ -446,6 +446,7 @@ Keep tenant, subscription, and resource values in your private profile, not in s
 |       `-- release.yml
 |-- .gitignore
 |-- Agents.md
+|-- global.json
 |-- LICENSE
 |-- README.md
 |-- scripts/

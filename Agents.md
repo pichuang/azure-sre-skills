@@ -18,6 +18,7 @@
 |   |-- skills/                 (relative symlink index)
 |   `-- workflows/              (ci.yml, release.yml)
 |-- Agents.md
+|-- global.json                 (selects the .NET 10 SDK)
 |-- LICENSE
 |-- README.md
 |-- scripts/
