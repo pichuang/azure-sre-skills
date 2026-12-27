@@ -913,12 +913,13 @@ internal static class ResourceCheck
             if (!Open(o) || o.Unit != "operation")
                 return o;
             // Every final row of the same request counts as a candidate, also one that can't be used: it makes the match ambiguous.
-            var ends = pool.Where(p => p.Outcome is "Succeeded" or "Failed" && !ReferenceEquals(p, o) && !(p.OperationId == o.OperationId && p.Unit == o.Unit) &&
+            // Canceled is final too: left out, it would leave the end unknown, or leave a succeeded row as the only candidate.
+            var ends = pool.Where(p => (p.Outcome is "Succeeded" or "Failed" || ActivityChanges.Terminal(p.Status)) && !ReferenceEquals(p, o) && !(p.OperationId == o.OperationId && p.Unit == o.Unit) &&
                 Same(p, o) && p.Time >= o.Time).ToArray();
             if (ends.Length != 1 || ends[0].Unit != "operation" || CallersDisagree(o, ends[0]))
                 return o;
             var opens = pool.Count(p => Open(p) && Same(p, ends[0]) && p.Time <= ends[0].Time);
-            return opens == 1 ? o with { EndedAs = ends[0].Outcome } : o;
+            return opens == 1 ? o with { EndedAs = ends[0].Outcome == "Other" ? ends[0].Status : ends[0].Outcome } : o;
         }).ToArray();
     }
 

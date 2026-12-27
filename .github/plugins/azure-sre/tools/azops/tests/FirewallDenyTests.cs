@@ -118,8 +118,11 @@ public class FirewallDenyTests
     {
         var run = await RunAsync("--since 24h", NoHits);
         var next = Assert.Single(run.Lines, l => l.StartsWith("Next: ", StringComparison.Ordinal));
-        Assert.Equal($"Next: azops kql 'union AZFWNetworkRule, AZFWApplicationRule | where _ResourceId =~ \"{Azops.Firewall}\" " +
-            "| summarize Records=count(), LastSeen=max(TimeGenerated) by Type' " +
+        // No double quote in the query: Windows PowerShell 5.1 drops one when it starts a program. The quotes around the
+        // query are the ones of the shell the command is printed for.
+        var query = $"union AZFWNetworkRule, AZFWApplicationRule | where _ResourceId =~ '{Azops.Firewall}' " +
+            "| summarize Records=count(), LastSeen=max(TimeGenerated) by Type";
+        Assert.Equal("Next: azops kql " + (OperatingSystem.IsWindows() ? "'" + query.Replace("'", "''") + "'" : $"\"{query}\"") + " " +
             $"--subscription {Azops.NetworkSub} --workspace {Azops.Customer} --since 24h", next);
         Assert.Contains("Network rules (AZFWNetworkRule): read", run.Lines);
         Assert.Contains("Application rules (AZFWApplicationRule): read", run.Lines);

@@ -13,6 +13,8 @@ internal sealed class FakeReader : IAzureReader
     public Func<ArmRead, JsonElement[]> Arm { get; set; } = _ => [];
     public List<string> Calls { get; } = [];
     public List<KqlQuery> Queries { get; } = [];
+    /// <summary>The workspace customer ID of each log query, in the order the queries were made.</summary>
+    public List<string> LogWorkspaces { get; } = [];
     public List<ArmRead> ArmRequests { get; } = [];
     /// <summary>The subscriptions each Resource Graph query was sent to, by query name. An empty list means "every subscription".</summary>
     public List<(string Query, string[] Subscriptions)> Scopes { get; } = [];
@@ -103,6 +105,7 @@ internal sealed class FakeReader : IAzureReader
     public Task<LogRows> LogsAsync(string workspaceCustomerId, KqlQuery query, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
     {
         Calls.Add("logs:" + query.Name);
+        LogWorkspaces.Add(workspaceCustomerId);
         Queries.Add(query);
         return Task.FromResult(new LogRows(Logs.TryGetValue(query.Name, out var rows) ? rows() : [], false));
     }

@@ -155,20 +155,41 @@ internal static class Connectivity
             await context.CaptureAsync(async t => ReadDiagnostics(await context.Azure.ArmListAsync(
                 ArmRead.Get($"{f.Id}/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview"), t))))));
 
-        // Past: logs. Firewall workspaces first, then Traffic Analytics workspaces.
+        // Past: logs. Flow records are queried only when both addresses are private. Then the workspace of a flow log
+        // that covers either end comes first, so the limit never drops it for the flow log of another network. With a
+        // public address no flow record is queried, and the firewall workspaces come first as they always did.
+        var bothPrivate = IsPrivate(src) && IsPrivate(dst);
+        string[] Scopes(ConnEndpoint p) => new[] { p.NicId, p.SubnetId, ConnEvaluator.VnetOf(p.SubnetId) }.OfType<string>().ToArray();
+        string[] Covered(FlowLogInfo f) => new[] { source, destination }
+            .Where(p => Scopes(p).Contains(f.Target, StringComparer.OrdinalIgnoreCase)).Select(p => p.Ip).ToArray();
         var plans = firewallInfo.SelectMany(f => f.Diagnostics.Value ?? []).Where(s => s.WorkspaceId is not null)
-            .Select(s => (Id: s.WorkspaceId!, Firewall: true, s.ResourceSpecific, Legacy: !s.ResourceSpecific, Nta: false))
+            .Select(s => (Id: s.WorkspaceId!, Firewall: true, s.ResourceSpecific, Legacy: !s.ResourceSpecific, Nta: false, Ends: Array.Empty<string>()))
             .Concat(flowLogs.Where(f => f.Queryable)
-                .Select(f => (Id: f.TaWorkspaceId!, Firewall: false, ResourceSpecific: false, Legacy: false, Nta: true)))
+                .Select(f => (Id: f.TaWorkspaceId!, Firewall: false, ResourceSpecific: false, Legacy: false, Nta: true, Ends: Covered(f))))
             .GroupBy(p => p.Id, StringComparer.OrdinalIgnoreCase)
             .Select(g => (Id: g.First().Id, Firewall: g.Any(p => p.Firewall), ResourceSpecific: g.Any(p => p.ResourceSpecific),
-                Legacy: g.Any(p => p.Legacy), Nta: g.Any(p => p.Nta)))
-            .OrderByDescending(p => p.Firewall).ThenBy(p => p.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+                Legacy: g.Any(p => p.Legacy), Nta: g.Any(p => p.Nta), Ends: g.SelectMany(p => p.Ends).Distinct().ToArray()))
+            .OrderByDescending(p => bothPrivate && p.Ends.Length > 0).ThenByDescending(p => p.Firewall).ThenBy(p => p.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+        // What a workspace that was left out receives is said with it, every kind of it, so the gap can be judged. Which
+        // flow log covers an address is known only when the address is on a NIC that was read.
+        var noNic = new[] { source, destination }.Where(p => p.NicId is null).Select(p => p.Ip).ToArray();
         foreach (var extra in plans.Skip(MaxWorkspaces))
+        {
+            var flow = !extra.Nta ? null
+                : extra.Ends.Length > 0 ? $"a flow log that covers {string.Join(" and ", extra.Ends)}"
+                : noNic.Length > 0 ? "a flow log"
+                : "a flow log that targets neither the NIC, the subnet nor the virtual network of either address";
+            var mayHold = extra.Firewall || (bothPrivate && extra.Ends.Length > 0);
             skipped.Add(new($"Workspace {Triage.Last(extra.Id)}", SourceWords.NotEvaluated,
-                $"More than {MaxWorkspaces} log workspaces are in scope; this one was not queried."));
+                $"More than {MaxWorkspaces} log workspaces are in scope; this one was not queried. " +
+                $"It receives {string.Join(" and ", new[] { extra.Firewall ? "Azure Firewall logs" : null, flow }.OfType<string>())}" +
+                (mayHold ? ", so a record of this traffic may be in it." : ".") +
+                (extra.Nta && !bothPrivate ? " Flow records are not queried when an address is public."
+                    : extra.Nta && extra.Ends.Length == 0 && noNic.Length > 0
+                        ? $" Whether that flow log covers {string.Join(" or ", noNic)} is not known, because the address is not on a NIC that this sign-in can read."
+                    : "")));
+        }
 
-        var bothPrivate = IsPrivate(src) && IsPrivate(dst);
         using var gate = new SemaphoreSlim(5);
         (string, string)[] pair = [("src", Kql.Str(src)), ("dst", Kql.Str(dst))];
         (string, string)[] range = [("start", Kql.Time(from)), ("end", Kql.Time(to))];

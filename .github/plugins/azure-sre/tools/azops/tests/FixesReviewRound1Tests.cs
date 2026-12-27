@@ -278,8 +278,8 @@ public class FixesReviewRound1Tests
             var changes = await Azops.RunAsync(["changes", Id, "--include-children", "--days", "2", "--profile", path], new Arm
                 { Activity = r => DaysBack(r) == 1 ? Events() : RecordingHandler.Error(HttpStatusCode.InternalServerError, "InternalServerError") }.Handler(),
                 clock: new TestClock(Now));
-            // Double quotes where the path allows them; a path with a backslash gets the single-quote form.
-            var quoted = path.Contains('\\') ? "'" + path.Replace("'", "'\\''") + "'" : $"\"{path}\"";
+            // For the shell of this OS: PowerShell writes the single quote twice, a POSIX shell takes double quotes around it.
+            var quoted = OperatingSystem.IsWindows() ? "'" + path.Replace("'", "''") + "'" : $"\"{path}\"";
             Assert.EndsWith($"--days 1 --include-children --profile {quoted}", Line(changes, "Suggested shorter window: "));
             Assert.StartsWith($"Suggested shorter window: azops changes '{Id}' ", Line(changes, "Suggested shorter window: "));
 
@@ -300,7 +300,40 @@ public class FixesReviewRound1Tests
     [InlineData("/home/user's/profile.json", "\"/home/user's/profile.json\"")]
     [InlineData("/home/user's $HOME/profile.json", "'/home/user'\\''s $HOME/profile.json'")]
     [InlineData("it's `x`", "'it'\\''s `x`'")]
-    public void ShellArgumentKeepsTheValueInOnePiece(string value, string quoted) => Assert.Equal(quoted, Output.ShellArg(value));
+    public void ShellArgumentKeepsTheValueInOnePiece(string value, string quoted) => Assert.Equal(quoted, Output.ShellArg(value, powerShell: false));
+
+    // PowerShell reads a backslash inside single quotes as itself and takes two single quotes as one, so the POSIX
+    // form '\'' would end the argument early there.
+    [Theory]
+    [InlineData(@"C:\Users\example\profile.json", @"'C:\Users\example\profile.json'")]
+    [InlineData(@"C:\Users\O'Brien\profile.json", @"'C:\Users\O''Brien\profile.json'")]
+    [InlineData("it's $HOME `x` \"y\"", "'it''s $HOME `x` \"y\"'")]
+    // PowerShell also reads the four curly single quotes U+2018 to U+201B as a single quote, so each is written twice.
+    [InlineData("C:\\O\u2018Brien", "'C:\\O\u2018\u2018Brien'")]
+    [InlineData("C:\\O\u2019Brien", "'C:\\O\u2019\u2019Brien'")]
+    [InlineData("a\u201Ab\u201Bc'd", "'a\u201A\u201Ab\u201B\u201Bc''d'")]
+    public void ShellArgumentForPowerShellDoublesASingleQuote(string value, string quoted) => Assert.Equal(quoted, Output.ShellArg(value, powerShell: true));
+
+    // A POSIX shell reads a curly quote as an ordinary character.
+    [Fact]
+    public void ShellArgumentForAPosixShellLeavesACurlyQuoteAlone() => Assert.Equal("'O\u2019Brien'", Output.ShellArg("O\u2019Brien", powerShell: false));
+
+    // The KQL string is single-quoted whatever it holds: a backslash is escaped first, then a single quote.
+    [Theory]
+    [InlineData("/subscriptions/x/fw", "'/subscriptions/x/fw'")]
+    [InlineData("it's", @"'it\'s'")]
+    [InlineData(@"a\b'c", @"'a\\b\'c'")]
+    [InlineData("say \"x\"", "'say \"x\"'")]
+    public void AKqlStringInAPrintedCommandIsSingleQuoted(string value, string literal)
+    {
+        Assert.Equal(literal, FirewallDiagnostics.KqlString(value));
+        // Around it go the quotes of each shell, and PowerShell's have no double quote for 5.1 to drop unless the value has one.
+        Assert.Equal("'" + literal.Replace("'", "''") + "'", Output.ShellArg(literal, powerShell: true));
+    }
+
+    [Fact]
+    public void ShellArgumentIsWrittenForTheShellOfThisOs() =>
+        Assert.Equal(Output.ShellArg(@"a'b\c", OperatingSystem.IsWindows()), Output.ShellArg(@"a'b\c"));
 
     // Must fix 11: a default profile that is there but cannot be read does not widen the search.
     [Fact]

@@ -31,6 +31,14 @@ internal sealed record FirewallHit(string Table, string Destination, string Sour
 
 internal static class FirewallDiagnostics
 {
+    /// <summary>
+    /// A KQL string for a command that is printed to be pasted. It is single-quoted whatever it holds, because Windows
+    /// PowerShell 5.1 drops a double quote inside an argument when it starts a program. The backslash is escaped before
+    /// the single quote, so the backslash that escapes a quote is not escaped again.
+    /// </summary>
+    internal static string KqlString(string value) =>
+        "'" + value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal) + "'";
+
     internal static string Classify(string? rule, string? reason) =>
         string.Equals(reason?.Trim(), "Default Action", StringComparison.OrdinalIgnoreCase) ? "Possible missing allow rule" :
         string.IsNullOrWhiteSpace(rule) ? "Unclassified" : "Denied by rule";
@@ -199,7 +207,7 @@ internal sealed partial class AzureOperations
         var auth = cli.Auth == AuthMode.Sp ? "--auth sp" : $"--subscription {cli.AuthSubscription}";
         if (cli.Since!.Value >= TimeSpan.FromHours(24))
             return "azops kql " + Output.ShellArg("union AZFWNetworkRule, AZFWApplicationRule " +
-                $"| where _ResourceId =~ {Kusto(context.Profile.FirewallResourceId)} " +
+                $"| where _ResourceId =~ {FirewallDiagnostics.KqlString(context.Profile.FirewallResourceId)} " +
                 "| summarize Records=count(), LastSeen=max(TimeGenerated) by Type") +
                 $" {auth} --workspace {context.Profile.SocWorkspace.CustomerId} --since 24h";
         string?[] options = [cli.SourceIp is { } s ? $"--src {s}" : null, cli.Fqdn is { } f ? $"--fqdn {f}" : null,

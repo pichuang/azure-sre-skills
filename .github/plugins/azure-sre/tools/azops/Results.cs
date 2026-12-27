@@ -103,8 +103,14 @@ internal static class Output
         _ => value.ToString() ?? ""
     });
 
-    // Quotes a value in a printed command so the command can be pasted into a shell as it is.
-    internal static string ShellArg(string value) =>
+    // Quotes a value in a printed command so the command can be pasted into a shell as it is: PowerShell on Windows,
+    // a POSIX shell elsewhere. PowerShell reads a backslash inside single quotes as itself, and ends the quotes at a
+    // single quote or at one of the curly ones U+2018 to U+201B, so each of those five is written twice. A POSIX shell
+    // closes the quotes at a single quote only, escapes it, and opens them again.
+    internal static string ShellArg(string value) => ShellArg(value, OperatingSystem.IsWindows());
+
+    internal static string ShellArg(string value, bool powerShell) =>
+        powerShell ? "'" + string.Concat(value.Select(c => c is '\'' or (>= '\u2018' and <= '\u201B') ? $"{c}{c}" : c.ToString())) + "'" :
         !value.Contains('\'') ? $"'{value}'" :
         value.IndexOfAny(['"', '$', '`', '\\', '!']) < 0 ? $"\"{value}\"" :
         "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
