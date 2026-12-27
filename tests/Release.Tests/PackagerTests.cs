@@ -338,4 +338,15 @@ public class PackagerTests : IDisposable
         try { Directory.Delete(work, true); }
         catch (IOException) { }
     }
+
+    // The release workflow gives the version to the packager, so the packager takes the versions the installers take.
+    [Fact]
+    public void TheCommandLineTakesTheVersionsTheInstallersTake()
+    {
+        Assert.All(VersionCases.Accepted, v => Assert.True(AzOpsPackager.IsReleaseVersion(v), v));
+        Assert.All(VersionCases.Refused, v => Assert.False(AzOpsPackager.IsReleaseVersion(v), v));
+        Assert.False(AzOpsPackager.IsReleaseVersion("latest"));
+        foreach (var args in new[] { new[] { "--check", "dist", "--version", "1.2.3\n" }, ["--rid", "linux-x64", "--input", "in", "--output", "out", "--version", "1.2"] })
+            Assert.Contains("isn't a version", Assert.ThrowsAny<Exception>(() => AzOpsPackager.Run(args, TextWriter.Null)).Message);
+    }
 }

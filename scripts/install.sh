@@ -72,6 +72,16 @@ valid_version() {
   case "$1" in ''|[!0-9A-Za-z]*|*[!0-9A-Za-z.+-]*) return 1 ;; esac
 }
 
+# A release to install: x.y.z, then a prerelease part, then build metadata. The whole value is checked
+# as bytes before its form is: grep reads one line at a time, so a line break, like any other character
+# outside the list, is refused first.
+release_version() (
+  LC_ALL=C
+  export LC_ALL
+  case "$1" in ''|*[!0-9A-Za-z.+-]*) exit 1 ;; esac
+  printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+)
+
 # This installer created the folder only if the marker in it is a regular file, not a link or a folder,
 # with the three lines the installer writes.
 is_owned() {
@@ -111,7 +121,7 @@ fi
 case "$version" in
   latest) tag=latest ;;
   *)
-    printf '%s\n' "${version#v}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' ||
+    release_version "${version#v}" ||
       die 2 "invalid --version $version; use x.y.z or latest"
     tag="v${version#v}"
     ;;

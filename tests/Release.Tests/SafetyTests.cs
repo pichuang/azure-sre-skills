@@ -200,6 +200,14 @@ public abstract class SafetyScenarios(string installer) : ScenarioBase(installer
             Expect(i.Run(c), i, c, 0, $"Upgraded azops v{version} -> 0.5.0");
             Expect(i.Run(c, "--uninstall"), i, c, 0, "Removed {dir}");
         }
+        // A release can be named with a prerelease part, build metadata, or both, as Semantic Versioning writes them.
+        foreach (var suffix in new[] { "-rc.1", "+build.5", "-rc.1+build.5", "-rc-2.x+b-1.c" })
+        {
+            var named = $"9.5.{Tag(i) * 10 + n++}{suffix}";
+            release.AddRelease(named, i.AssetFor(i.DefaultRid), Archive(i, ("VERSION", $"7.7.{n}\n")));
+            Expect(i.Run(c, "--version", named), i, c, 0, $"Downloading {i.AssetFor(i.DefaultRid)} (v{named})", $" 7.7.{n} (");
+        }
+        Expect(i.Run(c, "--uninstall"), i, c, 0, "Removed {dir}");
         // Surrounding spaces and a carriage return don't matter.
         var padded = $"9.5.{Tag(i) * 10 + n++}";
         release.AddRelease(padded, i.AssetFor(i.DefaultRid), Archive(i, ("VERSION", " 1.2.3-rc.1+build \r\n")));

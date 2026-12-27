@@ -140,11 +140,13 @@ function Install-AzOps {
         return
     }
 
-    if ($Version -eq 'latest') {
+    # A release to install: x.y.z, then a prerelease part, then build metadata. The whole value is checked, with
+    # upper and lower case told apart: \z, unlike $, doesn't match before a line break at the end.
+    if ($Version -ceq 'latest') {
         $tag = 'latest'
     } else {
-        $plain = $Version -replace '^v', ''
-        if ($plain -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$') { Fail 2 "invalid -Version $Version; use x.y.z or latest" }
+        $plain = $Version -creplace '\Av', ''
+        if ($plain -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?\z') { Fail 2 "invalid -Version $Version; use x.y.z or latest" }
         $tag = "v$plain"
     }
 

@@ -324,6 +324,20 @@ public sealed class ReleaseFixture : IDisposable
     }
 }
 
+// Versions a release can be asked for by, and values that are not one. install.sh, install.ps1, and
+// package-azops.cs each take the first list and refuse the second.
+public static class VersionCases
+{
+    public static readonly string[] Accepted =
+        ["0.4.0", "v0.4.0", "10.20.30", "1.2.3-rc.1", "1.2.3+build.5", "1.2.3-rc.1+build.5", "v1.2.3-rc-2.x+b-1.c", "1.2.3-RC.1+Build"];
+
+    public static readonly string[] Refused =
+    [
+        "1.2", "1.2.3.4", "1.2.3-", "1.2.3+", "1.2.3+a+b", "1.2.3+a-b+c", "1.2.3-rc.1+", "1.2.3rc1", "1.2.3-rc_1", "V1.2.3", "vv1.2.3", "x1.2.3",
+        " 1.2.3", "1.2.3 ", "1.2.3\n", "\n1.2.3", "1.2.3-rc+build\n/x?y", "1.2.3\r", "1.2.3\t", "1.2.3-\u00e9", "\uff11.2.3", "1.2.3/x", "1.2.3?x", "1.2.3;x", "LATEST"
+    ];
+}
+
 // Hand-made archives for the tests.
 public static class TestArchives
 {

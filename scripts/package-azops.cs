@@ -56,6 +56,8 @@ internal static class AzOpsPackager
                 default: throw new UsageError($"Unknown option {args[i]}. {Usage}");
             }
         }
+        if (version is not null && !IsReleaseVersion(version))
+            throw new UsageError($"--version {version.ReplaceLineEndings(" ")} isn't a version such as 1.2.3, 1.2.3-rc.1 or 1.2.3+build.5. {Usage}");
         if (check is not null)
         {
             if (rid is not null || input is not null || dist is not null)
@@ -73,6 +75,13 @@ internal static class AzOpsPackager
         output.WriteLine(path);
         return 0;
     }
+
+    /// <summary>
+    /// The version of a release, as scripts/install.sh and scripts/install.ps1 take it: x.y.z, then a prerelease part,
+    /// then build metadata, with or without a leading v. The whole text is checked, and only ASCII counts.
+    /// </summary>
+    public static bool IsReleaseVersion(string version) =>
+        Regex.IsMatch(version, @"\Av?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?\z");
 
     public static string AssetName(string rid) => !Rids.Contains(rid)
         ? throw new UsageError($"Unsupported RID {rid}; use one of: {string.Join(' ', Rids)}")

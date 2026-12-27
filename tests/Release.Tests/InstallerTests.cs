@@ -238,6 +238,23 @@ public abstract class FailureScenarios(string installer) : ScenarioBase(installe
         var i = Need();
         var c = i.NewCase(release, "usage");
         Expect(i.Run(c, "--version", "1.2"), i, c, 2, "azops-install: error: invalid {opt:version} 1.2; use x.y.z or latest");
+        // The same list for every installer and for the packager. A wrong timeout stops an accepted version at the next
+        // check, before anything is downloaded.
+        c.Env["AZOPS_DOWNLOAD_TIMEOUT"] = "0";
+        foreach (var good in VersionCases.Accepted)
+        {
+            c.Env["AZOPS_VERSION"] = good;
+            Expect(i.Run(c), i, c, 2, "azops-install: error: AZOPS_DOWNLOAD_TIMEOUT must be a whole number of seconds, 1 or more");
+        }
+        foreach (var bad in VersionCases.Refused)
+        {
+            c.Env["AZOPS_VERSION"] = bad;
+            var run = i.Run(c);
+            Expect(run, i, c, 2, "azops-install: error: invalid {opt:version} ");
+            Assert.DoesNotContain("AZOPS_DOWNLOAD_TIMEOUT", run.Output);
+        }
+        c.Env.Remove("AZOPS_VERSION");
+        c.Env.Remove("AZOPS_DOWNLOAD_TIMEOUT");
         Expect(i.Run(c, "--frobnicate"), i, c, 2, "azops-install: error: unknown option: {opt:frobnicate}. Run with {opt:help} to list the options.");
         var help = i.Run(c, "--help");
         Expect(help, i, c, 0, "Installs the azops release for this OS and CPU, or upgrades it if it's already installed.");
