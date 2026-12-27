@@ -68,7 +68,7 @@ public class RepoTests
         // Before the assets are kept, the packager checks them and unzip, gzip, and tar test them, in that order.
         var assets = jobs["assets"];
         int At(string text) => assets.IndexOf(text, StringComparison.Ordinal) is var at and >= 0 ? at : throw new Xunit.Sdk.XunitException("the assets job lacks: " + text);
-        Assert.True(At("package-azops.cs -- --check dist --version $env:VERSION") < At("set -euo pipefail"));
+        Assert.True(At("package-azops.cs -- --check dist --version $env:ASSET_VERSION") < At("set -euo pipefail"));
         Assert.True(At("set -euo pipefail") < At("unzip -tq \"$asset\"") && At("unzip -tq \"$asset\"") < At("gzip -t \"$asset\"") && At("gzip -t \"$asset\"") < At("tar -tzf \"$asset\" > /dev/null"));
         Assert.True(At("tar -tzf \"$asset\" > /dev/null") < At("actions/upload-artifact@"));
         Assert.Contains("for asset in dist/azops-*.zip; do", assets);
@@ -115,6 +115,26 @@ public class RepoTests
     }
 
     // The release workflow and the docs name the same RIDs as the packager and AzOps.csproj.
+    // MSBuild reads every environment variable as a property. VERSION with a tag such as v0.3.0 becomes the project's
+    // Version, which isn't a version NuGet accepts, so restore fails without saying why.
+    [Fact]
+    public void NoWorkflowSetsAnEnvironmentVariableThatMSBuildReadsAsAProperty()
+    {
+        string[] properties = ["Version", "Configuration", "Platform", "RuntimeIdentifier", "TargetFramework", "OutputPath"];
+        foreach (var file in Directory.GetFiles(Repo.Path(".github", "workflows"), "*.yml"))
+        {
+            var env = -1; // the indentation of the env: block the line is in, or -1 outside one
+            foreach (var line in File.ReadAllLines(file))
+            {
+                var indent = line.Length - line.TrimStart().Length;
+                if (line.Trim().Length == 0 || line.TrimStart().StartsWith('#')) continue;
+                if (env >= 0 && indent <= env) env = -1;
+                if (env >= 0) Assert.DoesNotContain(line.Trim().Split(':')[0], properties, StringComparer.OrdinalIgnoreCase);
+                else if (line.Trim() == "env:") env = indent;
+            }
+        }
+    }
+
     [Fact]
     public void SupportedRidsAgreeEverywhere()
     {

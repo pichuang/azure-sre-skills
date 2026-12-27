@@ -94,9 +94,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    # Not VERSION: MSBuild reads an environment variable as a property, and v0.3.0 isn't a version NuGet accepts.
     env:
       RID: ${{ matrix.rid }}
-      VERSION: ${{ needs.test.outputs.version }}
+      ASSET_VERSION: ${{ needs.test.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -122,7 +123,7 @@ jobs:
       # The packager sets the Unix execute bits itself, so the archive is final on every runner.
       - name: Package the release asset
         run: |
-          dotnet run --file scripts/package-azops.cs -- --rid $env:RID --input (Join-Path $env:RUNNER_TEMP 'publish') --output (Join-Path $env:RUNNER_TEMP 'dist') --version $env:VERSION
+          dotnet run --file scripts/package-azops.cs -- --rid $env:RID --input (Join-Path $env:RUNNER_TEMP 'publish') --output (Join-Path $env:RUNNER_TEMP 'dist') --version $env:ASSET_VERSION
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -141,7 +142,7 @@ jobs:
     permissions:
       contents: read
     env:
-      VERSION: ${{ needs.test.outputs.version }}
+      ASSET_VERSION: ${{ needs.test.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -156,7 +157,7 @@ jobs:
           merge-multiple: true
       - name: Check every asset and write SHA256SUMS
         run: |
-          dotnet run --file scripts/package-azops.cs -- --check dist --version $env:VERSION
+          dotnet run --file scripts/package-azops.cs -- --check dist --version $env:ASSET_VERSION
           if ($LASTEXITCODE -ne 0) { exit 1 }
       # A second opinion from tools the packager doesn't share any code with. unzip leaves with 1 for a warning,
       # which also stops the step.
@@ -243,9 +244,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.test.outputs.version }}
+          ASSET_VERSION: ${{ needs.test.outputs.version }}
         run: |
-          if ($env:GITHUB_REF_NAME -ne $env:VERSION) { Write-Host "::error::the assets are $env:VERSION, not $env:GITHUB_REF_NAME"; exit 1 }
+          if ($env:GITHUB_REF_NAME -ne $env:ASSET_VERSION) { Write-Host "::error::the assets are $env:ASSET_VERSION, not $env:GITHUB_REF_NAME"; exit 1 }
           # Only a draft gets assets. A published release is never changed: publish a new version instead.
           $version = $env:GITHUB_REF_NAME -replace '^v', ''
           $draft = gh release view $env:GITHUB_REF_NAME --json isDraft --jq .isDraft 2>$null
