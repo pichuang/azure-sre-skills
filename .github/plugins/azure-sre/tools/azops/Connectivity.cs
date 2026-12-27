@@ -104,9 +104,9 @@ internal static class Connectivity
         var to = context.Now;
         var from = to - span;
         // With --sub the lookup itself is limited to that subscription, and the rows are checked again below.
-        var endpointsTask = context.Azure.GraphAllAsync(Kql.Load("conn-endpoints", ("src", Kql.Str(src)), ("dst", Kql.Str(dst))),
-            a.Sub is null ? [] : [a.Sub], ct);
-        var infraTask = context.Azure.GraphAllAsync(Kql.Load("conn-infra"), [], ct);
+        var endpointsTask = Triage.Observed(context.Azure.GraphAllAsync(Kql.Load("conn-endpoints", ("src", Kql.Str(src)), ("dst", Kql.Str(dst))),
+            a.Sub is null ? [] : [a.Sub], ct));
+        var infraTask = Triage.Observed(context.Azure.GraphAllAsync(Kql.Load("conn-infra"), [], ct));
         var subscriptions = await context.CaptureAsync(context.Azure.SubscriptionsAsync);
         // --sub limits which endpoints, firewalls and flow logs are used. Workspaces are not limited:
         // logs are often kept in another subscription.
@@ -329,6 +329,12 @@ internal static class ConnEvaluator
 
     public static TriageReport Evaluate(ConnEvidence e, bool deadlineHit)
     {
+        // A NIC that is not attached to a running VM has no effective settings to read. That is an answer, not a failed read.
+        e = e with
+        {
+            SrcRoutes = NotRunning(e.SrcRoutes, e.Source, "routes"), SrcNsg = NotRunning(e.SrcNsg, e.Source, "NSG rules"),
+            DstRoutes = NotRunning(e.DstRoutes, e.Destination, "routes"), DstNsg = NotRunning(e.DstNsg, e.Destination, "NSG rules")
+        };
         // The logs are searched for every protocol; only the NSG check is TCP.
         var pairText = $"{e.Src} -> {e.Dst}, " + (e.Port > 0 ? $"destination port {e.Port}" : "any destination port") +
             (e.Protocol is null ? ", any protocol" : $", protocol {e.Protocol}");
@@ -354,18 +360,23 @@ internal static class ConnEvaluator
         var destination = IPAddress.Parse(e.Dst);
         var firewallsByIp = e.Firewalls.SelectMany(f => f.PrivateIps.Select(ip => (ip, Id: f.Id.ToLowerInvariant())))
             .Distinct().ToLookup(f => f.ip, f => f.Id);
+        // Two NICs whose subnets are in one virtual network: both addresses are in that network's address space, which
+        // the VirtualNetwork service tag covers. Nothing else is taken to be in the tag.
+        var sharedVnet = e.Source.NicId is not null && e.Destination.NicId is not null && InVnet(e.Source.SubnetId) is { } vnetA &&
+            vnetA.Equals(InVnet(e.Destination.SubnetId), StringComparison.OrdinalIgnoreCase) ? vnetA : null;
+        IPAddress[]? inVirtualNetwork = sharedVnet is null ? null : [source, destination];
         var forwardRoute = Route(e.SrcRoutes, destination, firewallsByIp);
         var returnRoute = Route(e.DstRoutes, source, firewallsByIp);
         var nsgSkip = e.Protocol is not (null or "TCP") ? $"NSG rules are evaluated for TCP only, and the question is about {e.Protocol}."
             : e.Port <= 0 ? "No port was given, so NSG rules were not evaluated." : null;
         var sourceNsg = nsgSkip is not null ? new NsgView("NotEvaluated", [], nsgSkip)
-            : Nsg(e.SrcNsg, source, destination, e.Port, "Outbound");
+            : Nsg(e.SrcNsg, source, destination, e.Port, "Outbound", inVirtualNetwork);
         // The destination's inbound rules are judged only when the packet is known to arrive with its original address.
         var destinationNsg = nsgSkip is not null ? new NsgView("NotEvaluated", [], nsgSkip)
             : e.Destination.NicId is null ? new NsgView("Unknown", [], e.DstNsg.Error)
             : forwardRoute.Result != "Read" ? new NsgView("Unknown", [], "The forward route is not known, so the address and port that reach the destination are not known.")
             : forwardRoute.Hop != "direct" ? new NsgView("Unknown", [], "The forward route does not go straight to the destination's network. A hop on it may translate the source address, so the destination's inbound rules can't be evaluated for a known address.")
-            : Nsg(e.DstNsg, source, destination, e.Port, "Inbound");
+            : Nsg(e.DstNsg, source, destination, e.Port, "Inbound", inVirtualNetwork);
         string current;
         string currentReason;
         if (e.Source.NicId is null)
@@ -539,6 +550,13 @@ internal static class ConnEvaluator
         var denyAside = observations.Count(o => o.Action == "Deny" && !(o.Scope == InScope && o.Direction == "forward"));
         var denyAsideNote = denyAside == 0 ? "" : $" {denyAside} Deny row group(s) were also returned that do not match this question's direction, protocol, time range or scope. " +
             "They decide nothing, and this answer does not say that no Deny was recorded. See Basis or the full JSON output (--json).";
+        // k. Traffic Analytics writes flow records in processing intervals of up to an hour, so the last hour can be incomplete.
+        var flowLegs = e.Legs.Where(l => l.Query == "conn-nta-flows" && l.Result.Ok).ToArray();
+        var flowRows = flowLegs.Sum(l => l.Result.Value!.Rows.Count);
+        var includesLastHour = e.To > e.AsOf - TimeSpan.FromHours(1);
+        var lateNote = flowLegs.Length == 0 || !includesLastHour ? null : flowRows > 0
+            ? "The time range includes the last hour. Traffic Analytics writes flow records after the traffic, an hour later or more at its default processing interval, so the flow counts given here may be lower than what the last hour will show once it is written."
+            : "The time range includes the last hour, and Traffic Analytics writes flow records after the traffic, an hour later or more at its default processing interval. No flow record was returned, which can also mean that records of the last hour are not written yet.";
         var matching = "this question's direction" + (e.Protocol is null ? "" : $", protocol ({e.Protocol})") + ", time range and scope";
         var answer = history switch
         {
@@ -546,7 +564,7 @@ internal static class ConnEvaluator
             "AllowObserved" => $"Evidence that matches {matching} shows Allow at one layer: in the last {windowText}, {Describe(allows[0], e)}{More(allows, "Allow")} Whether the traffic was blocked at another layer is not known.{denyAsideNote}{gapNote} {AllowNote}",
             "DenyAndAllowObserved" => $"Both blocked and allowed records exist in the last {windowText}. Deny: {Describe(denies[0], e)}{More(denies, "Deny")} Allow: {Describe(allows[0], e)}{More(allows, "Allow")}",
             _ when queried == 0 => $"Can't tell whether {pairText} was blocked: no firewall or flow log could be queried for the last {windowText}. That is not evidence that nothing was blocked.",
-            _ => $"Can't tell whether {pairText} was blocked: the {queried} log quer{(queried == 1 ? "y" : "ies")} that answered returned no Allow or Deny record that matches {matching} in the last {windowText}. That is not proof that nothing was blocked, because complete log coverage is not proven.{denyAsideNote}{gapNote}"
+            _ => $"Can't tell whether {pairText} was blocked: the {queried} log quer{(queried == 1 ? "y" : "ies")} that answered returned no Allow or Deny record that matches {matching} in the last {windowText}. That is not proof that nothing was blocked, because complete log coverage is not proven.{(flowRows == 0 && lateNote is not null ? " " + lateNote : "")}{denyAsideNote}{gapNote}"
         } + firewallNote + asideNote;
         // Replies dropped on the way back are stated on their own; they are not part of the forward-only "now" value.
         // It is a fact only when the reply is known to go back to the original address; otherwise it is a condition.
@@ -567,6 +585,38 @@ internal static class ConnEvaluator
             },
             $"Forward and return routes (current effective routes, assuming the source address is not translated): {routes}. {routesReason}"
         };
+        // Each read is said for itself: one can be refused while the other answered, and that is said too. Whether a read that answered takes part in the answer is for the evaluation to say.
+        foreach (var (side, endpoint, reads) in new[]
+            {
+                ("source", e.Source, new[] { ("routes", e.SrcRoutes), ("NSG rules", e.SrcNsg) }),
+                ("destination", e.Destination, new[] { ("routes", e.DstRoutes), ("NSG rules", e.DstNsg) })
+            })
+        {
+            var refusedReads = reads.Where(r => r.Item2.Status == SourceWords.NotApplicable && r.Item2.Code?.StartsWith(NotRunningCode, StringComparison.OrdinalIgnoreCase) == true).ToArray();
+            if (refusedReads.Length == 0)
+                continue;
+            var what = string.Join(" and ", refusedReads.Select(r => r.Item1));
+            var answered = reads.Where(r => r.Item2.Ok).Select(r => r.Item1).ToArray();
+            conclusion.Add($"The {side} {endpoint.Ip}: Azure answered {refusedReads[0].Item2.Code} to the read of its effective {what}, which Azure gives only for a NIC attached to a running VM. " +
+                Attached(endpoint) + $" Its current {what} can't be read, so {(refusedReads.Length == 1 ? "that is" : "they are")} not evaluated." +
+                (answered.Length == 0 ? "" : $" The read of its effective {string.Join(" and ", answered)} answered."));
+        }
+        // c. The two ends, right under the answer, whether they were given as an address or as a name: the NIC and its VM
+        // with what the answer's second line needs. An end that was not matched to a NIC says so.
+        conclusion.InsertRange(0, new[] { ("Source", e.Source), ("Destination", e.Destination) }.Select(p => p.Item2.NicId is null
+            ? $"{p.Item1} {p.Item2.Ip}: not matched to a NIC that this sign-in can read ({p.Item2.Kind}), so it has no resource ID, resource group or subscription to give."
+            : $"{p.Item1} {p.Item2.Ip}: NIC {Named(p.Item2.NicId)}; " + (p.Item2.VmId is null ? "Resource Graph lists no VM for this NIC." : $"VM {Named(p.Item2.VmId)}.")));
+        // h. Application rule Deny records for the same source. The log has an FQDN and no destination address.
+        var appDenies = observations.Where(o => o.Action == "PossiblyRelated" && o.Scope is InScope or "OtherProtocol" && o.Direction == "forward" &&
+            o.Detail?.StartsWith("logged action Deny", StringComparison.OrdinalIgnoreCase) == true).ToArray();
+        if (appDenies.Length > 0)
+            conclusion.Add($"Application rules: {appDenies.Sum(o => o.Count)} Deny record(s) in {appDenies.Length} row group(s) from the source {e.Src} were found on " +
+                $"{string.Join(", ", appDenies.Select(o => o.Resource).Distinct())} in the last {windowText}. An application rule log records an FQDN and not the destination IP address, " +
+                $"so it is not known whether any of them is the connection to {e.Dst}. They do not decide the answer, and the list is a sample of at most 50 row groups from each workspace query.");
+        // k. Flow records are written late.
+        // With no flow row the note is part of the Inconclusive answer; every other answer gets it as a line of its own.
+        if (lateNote is not null && (flowRows > 0 || history != "Inconclusive" || queried == 0))
+            conclusion.Add(lateNote);
         if (history == "DenyAndAllowObserved")
             conclusion.Add(AllowNote);
         if (neitherFound)
@@ -574,7 +624,8 @@ internal static class ConnEvaluator
         else
             conclusion.Add($"Searched: {inScope}.");
 
-        var basis = observations.Take(20).Select(o =>
+        // j. The list is cut at 20 rows, so the records that match the question come first and the ones for reference after.
+        var basis = observations.OrderBy(o => o.Scope == InScope && o.Direction == "forward" && o.Action is "Deny" or "Allow" ? 0 : 1).Take(20).Select(o =>
             (o.Scope switch { InScope => "", "CrossesWindow" => "[does not decide: the interval crosses the edge of the window] ",
                 "OtherProtocol" => "[does not decide: another protocol than the one asked, or none recorded] ",
                 _ => "[does not decide: not tied to a firewall or NIC in scope] " }) +
@@ -588,6 +639,9 @@ internal static class ConnEvaluator
             basis.Add("PossiblyRelated rows match the source address only (application rules record an FQDN, not the destination IP) and do not decide the answer.");
         if (observations.Any(o => o.Direction == "reverse"))
             basis.Add("reverse rows have the two addresses swapped. The log does not say which end opened the connection, and these rows do not decide the answer.");
+        if (sharedVnet is not null && (sourceNsg.Rules.Length > 0 || destinationNsg.Rules.Length > 0))
+            basis.Add($"Both NICs are in virtual network {Triage.Last(sharedVnet)}, so an NSG rule that names the VirtualNetwork service tag is read as matching both addresses. " +
+                "For an address outside the NIC's own virtual network the tag is not evaluated.");
         if (sourceNsg.Rules.Length > 0)
             basis.Add($"Source NIC outbound NSG (now): {sourceNsg.Result}. {RuleText(sourceNsg)}");
         if (destinationNsg.Rules.Length > 0)
@@ -656,6 +710,21 @@ internal static class ConnEvaluator
         };
     }
 
+    internal const string NotRunningCode = "NicMustBeAttachedToRunningVm";
+
+    private static bool IsNotRunning(Outcome<JsonElement[]> outcome) =>
+        !outcome.Ok && outcome.Code?.StartsWith(NotRunningCode, StringComparison.OrdinalIgnoreCase) == true;
+
+    // Azure's own error code is what is known, and only for the read that got it. Whether Resource Graph lists a VM for
+    // the NIC is said next to it; that list is not the VM's power state at this moment, so no power state is claimed.
+    private static Outcome<JsonElement[]> NotRunning(Outcome<JsonElement[]> outcome, ConnEndpoint endpoint, string what) => !IsNotRunning(outcome) ? outcome :
+        new(SourceWords.NotApplicable, null, $"Azure gives effective {what} only for a NIC attached to a running VM, and answered {outcome.Code} to this read for NIC {Triage.Last(endpoint.NicId ?? "")}. " +
+            Attached(endpoint)) { Code = outcome.Code, HttpStatus = outcome.HttpStatus };
+
+    private static string Attached(ConnEndpoint endpoint) => endpoint.VmId is not null
+        ? $"Resource Graph lists VM {Triage.Last(endpoint.VmId)} for this NIC; its power state was not read here, so a VM that is stopped or deallocated is one explanation and not a finding."
+        : "Resource Graph lists no VM for this NIC; the NIC of a private endpoint is one such case.";
+
     // The record's own protocol and port are always stated, so a UDP Deny is never read as an answer about TCP.
     private static string Describe(Observation o, ConnEvidence e) =>
         $"{o.Layer} on {o.Resource} recorded {o.Action} {o.Count} {o.Unit} for {e.Src} -> {e.Dst}, protocol {o.Protocol ?? "not recorded"}, " +
@@ -675,6 +744,10 @@ internal static class ConnEvaluator
             "ICMP" => "ICMP",
             _ => null
         };
+
+    // A resource ID with its type, resource group and subscription, as the answer's second line needs them.
+    private static string Named(string id) =>
+        $"{Triage.Last(id)} | type {NameResolver.TypeOf(id) ?? "not known"} | {id} | resource group {id.Split('/').ElementAtOrDefault(4) ?? "not known"} | subscription {id.Split('/').ElementAtOrDefault(2) ?? "not known"}";
 
     private static string More(Observation[] group, string action) =>
         group.Length > 1 ? $" {group.Length - 1} more {action} row group(s) are in Basis or the full JSON output (--json)." : "";
@@ -796,6 +869,10 @@ internal static class ConnEvaluator
         (subscription.Trim().Length > 0 && !subscription.Trim().Equals(found.Subscription, StringComparison.OrdinalIgnoreCase) ||
          NicColumn(nic) is { } named && named != (found.Group, found.Name));
 
+    // The virtual network of a subnet ID, or null when the ID is not a subnet's.
+    private static string? InVnet(string? subnetId) =>
+        subnetId is not null && Cli.IsResourceId(VnetOf(subnetId) ?? "", "Microsoft.Network", "virtualNetworks") && VnetOf(subnetId) != subnetId ? VnetOf(subnetId) : null;
+
     internal static string? VnetOf(string? subnetId) =>
         subnetId?.IndexOf("/subnets/", StringComparison.OrdinalIgnoreCase) is { } at and >= 0 ? subnetId[..at] : subnetId;
 
@@ -886,11 +963,11 @@ internal static class ConnEvaluator
     private static string RouteText(RouteView r) => $"{r.Prefix} via {r.NextHopType}" + (r.NextHopIp is null ? "" : $" {r.NextHopIp}") +
         (r.Hop.StartsWith("firewall:", StringComparison.Ordinal) ? $" (Azure Firewall {Triage.Last(r.Hop)})" : "") + $", route source {r.Source ?? "not reported"}";
 
-    private static NsgView Nsg(Outcome<JsonElement[]> groups, IPAddress source, IPAddress destination, int port, string direction)
+    private static NsgView Nsg(Outcome<JsonElement[]> groups, IPAddress source, IPAddress destination, int port, string direction, IPAddress[]? inVirtualNetwork)
     {
         if (!groups.Ok)
             return new("Unknown", [], groups.Error ?? "Effective NSG rules were not read.");
-        var (access, rules) = NetworkRules.Nsg(groups.Value, source, destination, port, direction);
+        var (access, rules) = NetworkRules.Nsg(groups.Value, source, destination, port, direction, inVirtualNetwork);
         return access switch
         {
             "NoNsg" => new("Allow", [], "No NSG is associated with the NIC or its subnet."),

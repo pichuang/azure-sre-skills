@@ -123,7 +123,9 @@ internal static class RunPreview
     private static (RunScript Info, string Level, string[] Findings) Describe(string script, string kind)
     {
         var normalized = script.Replace("\r\n", "\n", StringComparison.Ordinal);
-        var info = new RunScript(kind, normalized.Split('\n').Length, Encoding.UTF8.GetByteCount(normalized),
+        // A newline at the end closes the last line; it does not start another one.
+        var lines = normalized.Length == 0 ? 0 : normalized.Split('\n').Length - (normalized.EndsWith('\n') ? 1 : 0);
+        var info = new RunScript(kind, lines, Encoding.UTF8.GetByteCount(normalized),
             Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))));
         var findings = Patterns.Where(p => p.Pattern.IsMatch(normalized)).Select(p => p.Finding).ToArray();
         return (info, findings.Length > 0 ? "ChangesState" : "NoChangePatternFound", findings);

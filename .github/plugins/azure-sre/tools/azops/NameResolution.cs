@@ -157,7 +157,7 @@ internal static class NameResolver
             return SubscriptionConflict(input, filter.Subscription) is { } conflict ? (null, conflict) : (FromId(input), null);
         var ct = context.Deadline;
         var scope = filter.Subscription is { } sub ? new[] { sub } : Array.Empty<string>();
-        var pageTask = context.Azure.GraphFirstPageAsync(Query(input, filter), scope, ct);
+        var pageTask = Triage.Observed(context.Azure.GraphFirstPageAsync(Query(input, filter), scope, ct));
         var subscriptions = await context.CaptureAsync(context.Azure.SubscriptionsAsync);
         var page = await pageTask;
         var readable = subscriptions.Value;
@@ -205,11 +205,20 @@ internal static class NameResolver
             var total = (int)Math.Min(int.MaxValue, Math.Max(page.TotalRecords, partial.Length));
             return (null, new(Ambiguous, scope.Complete ? "PartialOnly" : "ScopeIncomplete", $"{gap}No resource is named exactly '{input}' in {searched}. " +
                 $"{total} resource name{(total == 1 ? " contains" : "s contain")} it (partial match). A partial match is never used on its own. Choose one.",
-                partial.Take(MaxCandidates).ToArray(), total, scope));
+                partial.OrderBy(c => PartialRank(input, c)).Take(MaxCandidates).ToArray(), total, scope));
         }
         return (null, new(NotFound, scope.Complete ? null : "ScopeIncomplete", $"{gap}'{input}' was not found in {searched}. The name may be misspelled, you may lack read access, " +
             "the resource may have been deleted, or it may be too new to appear in Resource Graph. This does not show that the resource does not exist.",
             [], 0, scope));
+    }
+
+    // The order of partial matches, as in resolve-name.kql: a name that starts with the input before one that only
+    // contains it, and a resource of its own before a child resource. The sort is stable, so ties keep the query's order.
+    internal static int PartialRank(string input, Candidate c)
+    {
+        var starts = c.Name.StartsWith(input, StringComparison.OrdinalIgnoreCase);
+        var own = !c.Name.Contains('/');
+        return (starts, own) switch { (true, true) => 1, (true, false) => 2, (false, true) => 3, _ => 4 };
     }
 
     private static Resolution FromCandidate(string input, Candidate c, string match, ResolutionScope? scope) =>

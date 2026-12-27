@@ -509,6 +509,17 @@ internal static class Triage
         Incomplete(sources, deadlineHit) ? (int)ExitCode.Failure : (int)ExitCode.Success;
 
     /// <summary>The one test for "this run is incomplete". Status Partial and exit code 1 both come from it.</summary>
+    /// <summary>
+    /// For a task that is started before another await and awaited after it. If that other await throws, nobody awaits
+    /// this task; when it fails too, its exception would be reported later as unobserved. This marks it as seen.
+    /// </summary>
+    internal static Task<T> Observed<T>(Task<T> task)
+    {
+        _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return task;
+    }
+
     public static bool Incomplete(IEnumerable<SourceStatus> sources, bool deadlineHit, bool skipped = false) =>
         deadlineHit || skipped || sources.Any(s => s.Status is SourceWords.QueryFailed or SourceWords.PermissionDenied);
 

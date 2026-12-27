@@ -498,7 +498,7 @@ public partial class TriageTests
     {
         var report = await CheckWith(StoppedVmRow, CurrentStatus("Unavailable", reasonType, "2026-12-05T20:00:00Z"));
         Assert.Equal("Unhealthy", report.Verdict);
-        Assert.StartsWith("Yes, vm-app-01 has a problem now: Resource Health reported Unavailable since 2026-12-06 04:00:00 when it was read" + said, report.Answer);
+        Assert.StartsWith("vm-app-01 is stopped (power state PowerState/deallocated when read). Yes, vm-app-01 has a problem now: Resource Health reported Unavailable since 2026-12-06 04:00:00 when it was read" + said, report.Answer);
         Assert.DoesNotContain("reason type .", string.Join('\n', report.Conclusion));
     }
 

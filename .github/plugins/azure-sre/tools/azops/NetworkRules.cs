@@ -31,8 +31,12 @@ internal static class NetworkRules
         return ordered.TakeWhile(r => Length(r) == Length(ordered[0]) && Rank(r) == Rank(ordered[0])).ToArray();
     }
 
+    /// <param name="inVirtualNetwork">
+    /// Addresses known to be in the address space of the NIC's own virtual network. A rule that names the
+    /// VirtualNetwork service tag matches them. For any other address the tag stays unknown unless Azure expanded it.
+    /// </param>
     internal static (string Access, NsgMatch[] Rules) Nsg(JsonElement[]? groups, IPAddress source, IPAddress destination, int port,
-        string direction = "Outbound")
+        string direction = "Outbound", IPAddress[]? inVirtualNetwork = null)
     {
         if (groups is null)
             return ("Unknown", []);
@@ -47,8 +51,8 @@ internal static class NetworkRules
                 if (protocol is not ("TCP" or "ALL" or "*") ||
                     !Values(rule, "destinationPortRange", "destinationPortRanges").Any(p => PortMatches(p, port)))
                     continue;
-                var src = AddressMatches(rule, "Source", source);
-                var dest = AddressMatches(rule, "Destination", destination);
+                var src = AddressMatches(rule, "Source", source, inVirtualNetwork);
+                var dest = AddressMatches(rule, "Destination", destination, inVirtualNetwork);
                 if (src == false || dest == false)
                     continue;
                 var sourcePortUnrestricted = Values(rule, "sourcePortRange", "sourcePortRanges").Any(p => p is "*" or "0-65535");
@@ -71,14 +75,17 @@ internal static class NetworkRules
     private static int Priority(JsonElement r) => r.Field("priority") is { ValueKind: JsonValueKind.Number } n && n.TryGetInt32(out var priority)
         ? priority : int.MaxValue;
 
-    private static bool? AddressMatches(JsonElement rule, string side, IPAddress ip)
+    private static bool? AddressMatches(JsonElement rule, string side, IPAddress ip, IPAddress[]? inVirtualNetwork)
     {
         var property = char.ToLowerInvariant(side[0]) + side[1..] + "AddressPrefix";
         var expanded = Values(rule, "expanded" + side + "AddressPrefix", "expanded" + side + "AddressPrefixes");
         var prefixes = Values(rule, property, property + "es");
         if (prefixes.Length == 0)
             return null;
-        var matches = prefixes.Select(prefix => PrefixMatches(prefix, ip)).ToArray();
+        // The tag covers the virtual network's own address space, so an address known to be in it matches. The tag
+        // also covers more (peered networks, on-premises ranges), so for any other address it says nothing here.
+        var matches = prefixes.Select(prefix => prefix.Equals("VirtualNetwork", StringComparison.OrdinalIgnoreCase) &&
+            inVirtualNetwork?.Contains(ip) == true ? true : PrefixMatches(prefix, ip)).ToArray();
         if (matches.Contains(true) || expanded.Any(prefix => PrefixMatches(prefix, ip) == true))
             return true;
         // The expansion is not keyed by tag; a negative is safe only for a single expanded tag.

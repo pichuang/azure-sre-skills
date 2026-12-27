@@ -36,6 +36,12 @@ internal sealed record CheckOperation(string? OperationId, string? CorrelationId
     string Outcome, string At, string? Caller, string ResourceId, string? ErrorCode, int EventCount)
 {
     [JsonIgnore] public DateTimeOffset Time { get; init; }
+    /// <summary>
+    /// For a row whose own last status is Accepted or Started: the outcome of the one other row with the same correlation
+    /// ID, resource and operation name that has a final status. Azure can log the end under another operation ID.
+    /// Null when there is no such row or more than one, so the end is not known.
+    /// </summary>
+    [JsonIgnore] public string? EndedAs { get; init; }
     /// <summary>The object ID in the claims of the event that decided this row, or null. It is never taken from another event or from the caller text.</summary>
     [JsonIgnore] public string? ObjectId { get; init; }
     public string Unit { get; init; } = "operation";
@@ -61,8 +67,12 @@ internal sealed record CheckDetails(string Verdict, bool? Exists, string? Type, 
     /// <summary>ActivityOperations and FailedOperations count rows that have an operation ID. These two count single events without one.</summary>
     public int? ActivityEventsWithoutOperationId { get; init; }
     public int? FailedEventsWithoutOperationId { get; init; }
-    public string ActivityCountUnits { get; init; } = "activityOperations and failedOperations: operations (rows with an operation ID). " +
-        "activityEventsWithoutOperationId and failedEventsWithoutOperationId: single log events; several can belong to one operation.";
+    /// <summary>Rows of the Policy category with the status Failed. They are in neither failed count, and are not added to them.</summary>
+    public int? FailedPolicyRows { get; init; }
+    public string ActivityCountUnits { get; init; } = "activityOperations: every resource and operation ID counted once, whatever the category of its rows. " +
+        "failedOperations: operations whose rows outside the Policy category failed, worked out apart from activityOperations. " +
+        "activityEventsWithoutOperationId and failedEventsWithoutOperationId: single log events; several can belong to one operation. " +
+        "failedPolicyRows: rows of the Policy category with the status Failed; they are in neither failed count and are not added to them.";
 }
 
 internal sealed record CheckEvidence(string Id, TimeSpan HealthWindow, TimeSpan ChangeWindow, bool Children, DateTimeOffset Now,
@@ -341,7 +351,13 @@ internal static class ResourceCheck
 
         // 3. Changes: Activity Log operations and Resource Graph change records.
         CheckOperation[]? operations = null;
+        CheckOperation[] unpolicied = [];
+        CheckOperation[] policyOnly = [];
+        static string Key(CheckOperation o) => o.OperationId + "|" + o.ResourceId.ToLowerInvariant();
+        ActivityEvent[] policyFailed = [];
         CheckOperation[] writes = [];
+        CheckOperation[] actions = [];
+        CheckOperation[] roleChanges = [];
         ActivityEvent[] writeEvents = [];
         ActivityEvent[] logged = [];
         var unattributed = 0;
@@ -356,7 +372,18 @@ internal static class ResourceCheck
                 var events = named
                     .Where(r => ActivityChanges.InScope(r.Id, e.Id, e.Children))
                     .Select(r => (Event: ActivityChanges.ReadEvent(r.Row, r.Id!), Category: r.Row.Label("category"))).ToArray();
+                // f. Failed rows of the Policy category are taken from the events themselves, before any grouping, and counted as
+                // rows: grouping by operation ID keeps one deciding event for a group, which would drop the others.
+                policyFailed = events.Where(ev => Is(ev.Category, "Policy") && Is(ev.Event.Status, "Failed")).Select(ev => ev.Event).OrderByDescending(ev => ev.Time).ToArray();
+                // The number of operations is what it always was: every event, one row per resource and operation ID,
+                // whatever its category. This is also the list in the JSON output.
                 operations = Group(events.Select(ev => ev.Event));
+                // The breakdown is worked out on its own and not from that list: the events outside the Policy category,
+                // grouped by the same rule, so a Policy row that shares an operation ID never decides for them.
+                unpolicied = Pair(Group(events.Where(ev => !Is(ev.Category, "Policy")).Select(ev => ev.Event)));
+                // Groups that have Policy rows only: what is left of the total once the rows above are told apart.
+                var outsidePolicy = unpolicied.Where(o => o.Unit == "operation").Select(Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                policyOnly = Group(events.Where(ev => Is(ev.Category, "Policy")).Select(ev => ev.Event)).Where(o => o.Unit == "event" || !outsidePolicy.Contains(Key(o))).ToArray();
                 logged = events.Select(ev => ev.Event).ToArray();
                 foreach (var ev in logged)
                     if (ev.ClaimsObjectId is { } claimed)
@@ -381,7 +408,16 @@ internal static class ResourceCheck
                         (ev.Event.OperationName.EndsWith("/write", StringComparison.OrdinalIgnoreCase) ||
                          ev.Event.OperationName.EndsWith("/delete", StringComparison.OrdinalIgnoreCase)))
                     .Select(ev => ev.Event).ToArray();
-                writes = Group(writeEvents);
+                writes = Pair(Group(writeEvents), unpolicied);
+                // d. Actions (a restart, for example) change nothing that leaves a write, so the latest one is reported on its own.
+                actions = Pair(Group(events.Where(ev => (ev.Category is null || Is(ev.Category, "Administrative")) &&
+                    ev.Event.OperationName.EndsWith("/action", StringComparison.OrdinalIgnoreCase)).Select(ev => ev.Event)), unpolicied);
+                // e. Role assignments made on this resource itself. Their records name a child ID of the resource, and they
+                // are used only when the Activity Log read that was made already returned them.
+                roleChanges = Group(named.Where(r => r.Id?.StartsWith(e.Id + "/providers/Microsoft.Authorization/roleAssignments/", StringComparison.OrdinalIgnoreCase) == true)
+                    .Select(r => ActivityChanges.ReadEvent(r.Row, r.Id!))
+                    .Where(ev => ev.OperationName.Equals("Microsoft.Authorization/roleAssignments/write", StringComparison.OrdinalIgnoreCase) ||
+                        ev.OperationName.Equals("Microsoft.Authorization/roleAssignments/delete", StringComparison.OrdinalIgnoreCase)));
             }
             catch (OperationException)
             {
@@ -394,7 +430,9 @@ internal static class ResourceCheck
         if (operations is not null || !e.Activity.Ok)
             Source("Activity Log", e.Activity, $"{withId?.Length ?? 0} operation(s) with an operation ID and {loose?.Length ?? 0} event(s) without one between {Triage.Tw(from)} and {Triage.Tw(e.Now)}" +
                 (e.Children ? ", child resources included." : "; child resources not included."));
-        var failed = operations?.Where(o => o.Outcome == "Failed").ToArray();
+        // Failures come from the breakdown, never from the total above.
+        var failed = operations is null ? null : unpolicied.Where(o => o.Outcome == "Failed").ToArray();
+        var refusedByPolicy = failed?.Count(o => Is(o.ErrorCode, "RequestDisallowedByPolicy")) ?? 0;
         var failedOperations = failed?.Count(o => o.Unit == "operation") ?? 0;
         var failedEvents = failed?.Count(o => o.Unit == "event") ?? 0;
         var records = e.Changes.Ok ? e.Changes.Value!.Select(ReadChange).ToArray() : [];
@@ -505,7 +543,12 @@ internal static class ResourceCheck
         if (failed is { Length: > 0 })
             findings.Add(string.Join(" and ", new[] { failedOperations > 0 ? $"{failedOperations} operation(s) failed" : null,
                     failedEvents > 0 ? $"{failedEvents} event(s) without an operation ID have the status Failed" : null }.OfType<string>()) +
-                $" in the last {changeText}, the latest {failed[0].OperationName} at {failed[0].At}");
+                $" in the last {changeText}" + (refusedByPolicy == 0 ? "" : $" ({refusedByPolicy} of them with the error code RequestDisallowedByPolicy)") +
+                $", the latest {failed[0].OperationName} at {failed[0].At}");
+        // Said also when they are the only failures. The two numbers are not added and neither is taken off the other.
+        if (policyFailed.Length > 0)
+            findings.Add($"{policyFailed.Length} Activity Log row(s) of the Policy category have the status Failed in the last {changeText}, the latest {policyFailed[0].OperationName} at {Triage.Tw(policyFailed[0].Time)}; " +
+                "they are counted apart from failed operations, and some of them may be the policy evaluation records of the same write requests, which can't be confirmed row by row");
         if (fired.Length > 0)
         {
             // An alert without a start time can't be ordered, so "the latest" is said only among those that have one.
@@ -559,6 +602,10 @@ internal static class ResourceCheck
             "AvailableWithFindings" => $"{name} is Available when read, but: {string.Join("; ", findings)}.{resolvedNote}{excludedNote}",
             _ => $"Can't yet tell whether {name} is healthy: {string.Join("; ", gaps.Concat(findings))}. Nothing that was read shows a problem, but that is not a clean result."
         };
+
+        // i. A stopped VM is said first, whatever else was found. Who stopped it is said only when Resource Health names a user's action.
+        if (stopped && !byUser && verdict is not ("Unknown" or "NotFound"))
+            answer = $"{name} is stopped (power state {power} when read). " + answer;
 
         var conclusion = new List<string>();
         if (e.SubscriptionName is { Length: > 0 } subscriptionName)
@@ -616,7 +663,9 @@ internal static class ResourceCheck
                       $"{unattributed} record(s) have no resource ID, so this does not show that the resource has none."
                     : $"Latest write or delete with an Activity Log record: none in the last {changeText}."
                 : $"Latest write or delete with an Activity Log record: {latestWrite.OperationName} by {Actor(latestWrite.Caller, latestWrite.ObjectId)} at {latestWrite.At}, status {latestWrite.Status}" +
-                  (ActivityChanges.Terminal(latestWrite.Status) ? "" : " (whether it completed is not confirmed: this status is not a final one)") +
+                  (ActivityChanges.Terminal(latestWrite.Status) ? "" : latestWrite.EndedAs is { } ended
+                      ? $" (another record with the same correlation ID, for the same operation on this resource, has the status {ended})"
+                      : " (whether it completed is not confirmed: this status is not a final one)") +
                   (e.Children ? $", on {Triage.Last(latestWrite.ResourceId)}" : "") + ".");
             if (latestRecord is not null && latestWrite is not null && (latestRecord.At!.Value - latestWrite.Time).Duration() > MatchWindow)
                 conclusion.Add(latestRecord.At.Value > latestWrite.Time
@@ -650,22 +699,66 @@ internal static class ResourceCheck
                     fired.Length > 0 ? $" Whether the {fired.Length} alert(s) marked Fired still hold is not confirmed; check Alerts in the Azure portal." : "") + excludedNote +
                 (alertsCutShort ? $" Alerts are kept for {Triage.Span(AlertRetention)}; nothing is known about alerts before that." : ""));
 
+        if (actions.FirstOrDefault() is { } latestAction)
+            conclusion.Add($"Latest action with an Activity Log record (a restart is one, for example): {latestAction.OperationName} by {Actor(latestAction.Caller, latestAction.ObjectId)} at {latestAction.At}, status {latestAction.Status}" +
+                (ActivityChanges.Terminal(latestAction.Status) ? "" : latestAction.EndedAs is { } actionEnded
+                    ? $" (another record with the same correlation ID, for the same operation on this resource, has the status {actionEnded})"
+                    : " (whether it completed is not confirmed: this status is not a final one)") +
+                (e.Children ? $", on {Triage.Last(latestAction.ResourceId)}" : "") + $". {ActionCount(actions)} in the last {changeText}.");
+        if (roleChanges.Length > 0)
+        {
+            // Only what the records say: an operation that failed, was canceled or has no final status changed nothing
+            // that is on record, and a succeeded one is said as an operation, not as who has access now.
+            string Tally(string verb)
+            {
+                var rows = roleChanges.Where(o => o.OperationName.EndsWith("/" + verb, StringComparison.OrdinalIgnoreCase)).ToArray();
+                var ok = rows.Count(o => o.Outcome == "Succeeded");
+                var bad = rows.Count(o => o.Outcome == "Failed");
+                return $"roleAssignments/{verb}: {ok} succeeded, {bad} failed, {rows.Length - ok - bad} with no success or failure on record";
+            }
+            var anySucceeded = roleChanges.Any(o => o.Outcome == "Succeeded");
+            conclusion.Add($"Role assignment operations on this resource in the last {changeText}: {Tally("write")}; {Tally("delete")}. " +
+                string.Join("; ", roleChanges.Take(3).Select(o => $"{o.OperationName} by {Actor(o.Caller, o.ObjectId)} at {o.At}, status {o.Status}")) +
+                (roleChanges.Length > 3 ? $"; {roleChanges.Length - 3} more are in the Activity Log." : ".") +
+                (anySucceeded ? "" : " None of them has the status Succeeded on record.") +
+                " Which role and which principal is not in these records, and who has access now was not read.");
+        }
+
         if (operations is not null)
         {
-            static string Split(CheckOperation[] rows) => $"{rows.Count(o => o.Outcome == "Succeeded")} succeeded, " +
-                $"{rows.Count(o => o.Outcome == "Failed")} failed, {rows.Count(o => o.Outcome == "Other")} not finished or with another status";
-            basis.Add($"Changes in the last {changeText} ({Triage.Tw(from)} to {Triage.Tw(e.Now)}): {withId!.Length} Activity Log operation(s) with an operation ID ({Split(withId)})" +
-                (loose!.Length == 0 ? "" : $"; {loose.Length} Activity Log event(s) without an operation ID ({Split(loose)}), which are single log events and not a number of operations") +
+            // g. A row that ends in Accepted or Started is not called unfinished: Azure can log the end under another operation ID.
+            static string Split(CheckOperation[] rows)
+            {
+                var open = rows.Where(o => o.Outcome == "Other" && !ActivityChanges.Terminal(o.Status)).ToArray();
+                var ended = open.Count(o => o.EndedAs is not null);
+                var other = rows.Count(o => o.Outcome == "Other") - open.Length;
+                return $"{rows.Count(o => o.Outcome == "Succeeded")} succeeded, {rows.Count(o => o.Outcome == "Failed")} failed" +
+                    (ended == 0 ? "" : $", {ended} accepted or started, each with exactly one other record of the same operation, resource and correlation ID that has a final status (under another operation ID)") +
+                    (open.Length - ended == 0 ? "" : $", {open.Length - ended} accepted or started with no final status on record, so whether they finished can't be confirmed") +
+                    (other == 0 ? "" : $", {other} with another status");
+            }
+            string Only(string unit) => policyOnly.Count(o => o.Unit == unit) is > 0 and var n ? $", {n} with rows of the Policy category only" : "";
+            basis.Add($"Changes in the last {changeText} ({Triage.Tw(from)} to {Triage.Tw(e.Now)}): {withId!.Length} Activity Log operation(s) with an operation ID ({Split(unpolicied.Where(o => o.Unit == "operation").ToArray())}{Only("operation")})" +
+                (loose!.Length == 0 ? "" : $"; {loose.Length} Activity Log event(s) without an operation ID ({Split(unpolicied.Where(o => o.Unit == "event").ToArray())}{Only("event")}), which are single log events and not a number of operations") +
+                (policyFailed.Length == 0 ? "" : $"; {policyFailed.Length} Activity Log row(s) of the Policy category with the status Failed, which are log rows and not operations, and are not added to the failed operations or events; an operation is counted once for its resource and operation ID, and the outcomes given for operations and events are those of their rows outside the Policy category") +
                 (e.Changes.Ok ? $"; {records.Length} Resource Graph change record(s)" : "") + ".");
         }
         foreach (var h in recent.Take(10))
             basis.Add($"Resource Health: {h.State} at {h.OccurredAt ?? "time not reported"}" + (h.ReasonType is null ? "" : $", reason type {h.ReasonType}"));
-        foreach (var o in (failed ?? []).Concat(operations ?? []).Distinct().Take(10))
+        foreach (var ev in policyFailed.Take(5))
+            basis.Add($"Activity Log row of the Policy category: {ev.OperationName}, status {ev.Status}, by {Actor(ev.Caller ?? ev.ObjectId, ev.ClaimsObjectId)}, at {Triage.Tw(ev.Time)}" +
+                (ev.Error is null ? "" : $", error code {Errors.SafeCode(ev.Error.Code)}") +
+                (e.Children ? $", resource {Triage.Last(ev.ResourceId)}" : ""));
+        if (policyFailed.Length > 5)
+            basis.Add($"{policyFailed.Length - 5} more failed row(s) of the Policy category are in the Activity Log.");
+        // Failed Policy rows are listed above as rows, so a group of Policy rows that failed is not listed again here.
+        var listed = (failed ?? []).Concat(unpolicied).Concat(policyOnly.Where(o => o.Outcome != "Failed")).Distinct().OrderBy(o => failed?.Contains(o) == true ? 0 : 1).ThenByDescending(o => o.Time).ToArray();
+        foreach (var o in listed.Take(10))
             basis.Add($"Activity Log {(o.Unit == "event" ? "event without an operation ID" : "operation")}: {o.OperationName}, status {o.Status}, by {Actor(o.Caller, o.ObjectId)}, at {o.At}" +
                 (o.ErrorCode is null ? "" : $", error code {o.ErrorCode}") +
                 (e.Children ? $", resource {Triage.Last(o.ResourceId)}" : ""));
-        if (operations is { Length: > 10 })
-            basis.Add($"{operations.Length - 10} more Activity Log row(s) are in the JSON output (--json).");
+        if (listed.Length > 10)
+            basis.Add($"{listed.Length - 10} more Activity Log row(s) are in the JSON output (--json).");
         foreach (var c in records.Take(10))
             basis.Add($"Resource Graph change: {c.ChangeType} at {c.ChangedAt}" + (e.Children && c.Target.Length > 0 ? $", resource {Triage.Last(c.Target)}" : "") +
                 (c.ChangedBy is null ? "" : $", record filed under {Who(c.ChangedBy)}") +
@@ -705,11 +798,15 @@ internal static class ResourceCheck
                 "so two different IDs may be the same application. azops does not guess.");
         if (loose is { Length: > 0 })
             unknown.Add($"{loose.Length} Activity Log event(s) have no operation ID. They are listed one by one and counted as events: several of them can belong to one operation, so their number is not a number of operations.");
+        // e. Role assignments made above the resource apply to it too and are never read. That is said in a line that is
+        // already there, so the answer does not grow by a line every time.
+        const string RolesAbove = "Role assignments made on the resource group, the subscription or a management group also apply to this resource, and they were not checked";
         if (!e.Children && row is not null)
-            unknown.Add("Changes to child resources (for example VM extensions) were not checked.");
+            unknown.Add($"Changes to child resources (for example VM extensions) were not checked. {RolesAbove} either.");
         unknown.Add("Not checked in this preview: metrics, Service Health events, the guest OS, and anything the resource depends on. Advisor recommendations are not alerts and were not read.");
         if (e.Children)
-            unknown.Add($"With --children the change period is at most 1 day ({changeText} here), because reading a whole resource group for longer is slow. Alerts cover {alertText}.");
+            unknown.Add($"With --children the change period is at most 1 day ({changeText} here), because reading a whole resource group for longer is slow. Alerts cover {alertText}." +
+                (row is null ? "" : $" {RolesAbove}."));
 
         if (verdict == "NotFound")
         {
@@ -744,6 +841,7 @@ internal static class ResourceCheck
                 {
                     AlertsFiredWithoutState = e.Alerts.Ok ? stateless.Length : null, AlertsExcluded = excluded,
                     ActivityEventsWithoutOperationId = loose?.Length, FailedEventsWithoutOperationId = operations is null ? null : failedEvents,
+                    FailedPolicyRows = operations is null ? null : policyFailed.Length,
                     ActivityRecordsWithoutResourceId = unattributed > 0 ? unattributed : null,
                     ArcAgentStatus = arc, ArcAgentStatusAt = arcAt,
                     Principals = byObject.Count == 0 ? null : byObject.Values.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ThenBy(p => p.ObjectId, StringComparer.Ordinal).ToArray()
@@ -759,6 +857,21 @@ internal static class ResourceCheck
     /// correlation ID covers several operations, so it is never used to merge them. A failed event is never
     /// replaced by a later success, and the status, time and caller of a row come from one event.
     /// </summary>
+    /// <summary>
+    /// How many actions the rows stand for. A row paired with its end is one action with that end, not two. Rows that
+    /// share a correlation ID, resource and operation name and could not be paired may be one action or several, so
+    /// then only the number of records is given.
+    /// </summary>
+    internal static string ActionCount(CheckOperation[] actions)
+    {
+        var paired = actions.Count(o => o.EndedAs is not null);
+        var shared = actions.Where(o => o.CorrelationId is { Length: > 0 })
+            .GroupBy(o => $"{o.CorrelationId}|{o.ResourceId}|{o.OperationName}".ToLowerInvariant()).Any(g => g.Count() > (g.Any(o => o.EndedAs is not null) ? 2 : 1));
+        return shared
+            ? $"{actions.Length} action record(s) are on record; some share a correlation ID, so they may be fewer actions than records"
+            : $"{actions.Length - paired} action(s) are on record";
+    }
+
     internal static CheckOperation[] Group(IEnumerable<ActivityEvent> events) => events
         .Select((e, i) => (Event: e, Key: (e.OperationId is { Length: > 0 } op ? "op:" + op : $"event:{i}") + "|" + e.ResourceId.ToLowerInvariant()))
         .GroupBy(e => e.Key, StringComparer.OrdinalIgnoreCase)
@@ -772,9 +885,42 @@ internal static class ResourceCheck
             return new CheckOperation(decisive.OperationId, decisive.CorrelationId, decisive.OperationName, decisive.Status, outcome,
                 Triage.Tw(decisive.Time), decisive.Caller ?? decisive.ObjectId, decisive.ResourceId,
                 decisive.Error is null ? null : Errors.SafeCode(decisive.Error.Code), timeline.Length)
-                { Time = decisive.Time, ObjectId = decisive.ClaimsObjectId, Unit = decisive.OperationId is { Length: > 0 } ? "operation" : "event" };
+                {
+                    Time = decisive.Time, ObjectId = decisive.ClaimsObjectId, Unit = decisive.OperationId is { Length: > 0 } ? "operation" : "event"
+                };
         })
         .OrderByDescending(o => o.Time).ToArray();
+
+    /// <summary>
+    /// For each row that ends in Accepted or Started, finds the one row in <paramref name="all"/> with the same correlation
+    /// ID, resource and operation name that has a final status and is not earlier. EndedAs is set only when the match is
+    /// one to one: exactly one such final row for this open row, and this open row the only open one for that final row.
+    /// Both rows need an operation ID, and two callers that are both known must be the same. A correlation ID covers a
+    /// whole larger action, so anything less leaves EndedAs null and the end unknown.
+    /// </summary>
+    internal static CheckOperation[] Pair(CheckOperation[] rows, CheckOperation[]? all = null)
+    {
+        var pool = all ?? rows;
+        static bool Open(CheckOperation o) => o.Outcome == "Other" && !ActivityChanges.Terminal(o.Status) && o.CorrelationId is { Length: > 0 };
+        static bool Same(CheckOperation a, CheckOperation b) =>
+            string.Equals(a.CorrelationId, b.CorrelationId, StringComparison.OrdinalIgnoreCase) &&
+            a.ResourceId.Equals(b.ResourceId, StringComparison.OrdinalIgnoreCase) &&
+            a.OperationName.Equals(b.OperationName, StringComparison.OrdinalIgnoreCase);
+        static bool CallersDisagree(CheckOperation a, CheckOperation b) =>
+            a.ObjectId is { } x && b.ObjectId is { } y ? !x.Equals(y, StringComparison.OrdinalIgnoreCase) : a.Caller is { } c && b.Caller is { } d && !c.Equals(d, StringComparison.OrdinalIgnoreCase);
+        return rows.Select(o =>
+        {
+            if (!Open(o) || o.Unit != "operation")
+                return o;
+            // Every final row of the same request counts as a candidate, also one that can't be used: it makes the match ambiguous.
+            var ends = pool.Where(p => p.Outcome is "Succeeded" or "Failed" && !ReferenceEquals(p, o) && !(p.OperationId == o.OperationId && p.Unit == o.Unit) &&
+                Same(p, o) && p.Time >= o.Time).ToArray();
+            if (ends.Length != 1 || ends[0].Unit != "operation" || CallersDisagree(o, ends[0]))
+                return o;
+            var opens = pool.Count(p => Open(p) && Same(p, ends[0]) && p.Time <= ends[0].Time);
+            return opens == 1 ? o with { EndedAs = ends[0].Outcome } : o;
+        }).ToArray();
+    }
 
     /// <summary>
     /// How far apart two times are, in words. Under two hours it is exact to the second, rounded up, so a distance just

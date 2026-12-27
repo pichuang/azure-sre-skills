@@ -2,7 +2,7 @@
 // match = exact when the name, or parent/child for a child resource, equals the input;
 // partial when a name only contains the input. Only resources that Resource Graph lists
 // as their own rows are found; subnets are not, so they need a resource ID.
-// Exact rows sort first, so the first page holds every exact match it has room for.
+// Exact rows sort first (rank 0), so the first page holds every exact match it has room for.
 // params: name (lowercase string literal), typeClause and rgClause (boolean expressions built by azops)
 resources
 | project id, name, type, resourceGroup, subscriptionId, location
@@ -16,5 +16,8 @@ resources
 | where {{typeClause}}
 | where {{rgClause}}
 | extend match = iff(lfull == {{name}} or (n == 3 and lname == {{name}}), 'exact', 'partial')
-| project match, id, name = fullName, type = tolower(type), resourceGroup, subscriptionId, location
-| order by match asc, name asc, id asc
+// Among partial matches, a name that starts with the input comes before one that only contains it, and a
+// resource of its own (not a child resource) before a child, so the first page holds the likeliest ones.
+| extend rank = case(match == 'exact', 0, lfull startswith {{name}} and n == 3, 1, lfull startswith {{name}}, 2, n == 3, 3, 4)
+| project match, id, name = fullName, type = tolower(type), resourceGroup, subscriptionId, location, rank
+| order by rank asc, name asc, id asc

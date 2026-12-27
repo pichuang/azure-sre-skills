@@ -50,10 +50,19 @@ internal sealed class FakeReader : IAzureReader
     public Func<string[], JsonElement[]> Directory { get; set; } = _ => [];
     public List<string[]> DirectoryRequests { get; } = [];
 
+    /// <summary>When set, the subscription read throws it, and the two Resource Graph reads fail with it a little later.</summary>
+    public Exception? FailEverything { get; set; }
+
+    private async Task<T> Later<T>()
+    {
+        await Task.Delay(50);
+        throw FailEverything!;
+    }
+
     public Task<Subscription[]> SubscriptionsAsync(CancellationToken ct)
     {
         Calls.Add("subscriptions");
-        return Task.FromResult(Subscriptions);
+        return FailEverything is null ? Task.FromResult(Subscriptions) : Task.FromException<Subscription[]>(FailEverything);
     }
 
     public Task<JsonElement> ArmGetAsync(ArmRead request, CancellationToken ct)
@@ -76,6 +85,8 @@ internal sealed class FakeReader : IAzureReader
         Calls.Add("graph:" + query.Name);
         Queries.Add(query);
         Scopes.Add((query.Name, subscriptions));
+        if (FailEverything is not null)
+            return Later<GraphFirstPage>();
         return Task.FromResult(PageFor?.Invoke(query) ?? Page);
     }
 
@@ -84,6 +95,8 @@ internal sealed class FakeReader : IAzureReader
         Calls.Add("graph:" + query.Name);
         Queries.Add(query);
         Scopes.Add((query.Name, subscriptions));
+        if (FailEverything is not null)
+            return Later<IReadOnlyList<Dictionary<string, JsonElement>>>();
         return Task.FromResult(Rows(Graph.GetValueOrDefault(query.Name, "[]")));
     }
 
@@ -585,7 +598,7 @@ public partial class TriageTests
         var report = ResourceCheck.Evaluate(Check(), false);
         Assert.Equal("Healthy", report.Verdict);
         Assert.StartsWith("No problem found with vm-app-01: it exists, provisioningState is Succeeded, Resource Health reports Available when read", report.Answer);
-        Assert.Contains(report.Basis, c => c.Contains("Changes in the last 7d (2026-11-29 12:00:00 to 2026-12-06 12:00:00): 0 Activity Log operation(s) with an operation ID (0 succeeded, 0 failed, 0 not finished or with another status); 0 Resource Graph change record(s)."));
+        Assert.Contains(report.Basis, c => c.Contains("Changes in the last 7d (2026-11-29 12:00:00 to 2026-12-06 12:00:00): 0 Activity Log operation(s) with an operation ID (0 succeeded, 0 failed); 0 Resource Graph change record(s)."));
         Assert.Contains("no alert marked Fired can be read as the current state.", report.Answer);
         Assert.Contains(report.Conclusion, c => c.Contains("child resources were not checked"));
         Assert.Contains(report.Unknown, u => u.Contains("Advisor recommendations are not alerts"));
@@ -627,8 +640,8 @@ public partial class TriageTests
         Assert.Equal("Unhealthy", report.Verdict);
         Assert.Contains("its provisioningState is Failed; Resource Health reported Unavailable since 2026-12-06 09:00:00 when it was read", report.Answer);
         Assert.Contains(report.Basis, b => b == "Activity Log event without an operation ID: Microsoft.Compute/virtualMachines/write, status Failed, by 00000000-0000-0000-0000-0000000000bb, at 2026-12-05 11:00:00, error code Conflict");
-        Assert.Contains(report.Basis, c => c.Contains("0 Activity Log operation(s) with an operation ID (0 succeeded, 0 failed, 0 not finished or with another status); " +
-            "1 Activity Log event(s) without an operation ID (0 succeeded, 1 failed, 0 not finished or with another status), which are single log events and not a number of operations"));
+        Assert.Contains(report.Basis, c => c.Contains("0 Activity Log operation(s) with an operation ID (0 succeeded, 0 failed); " +
+            "1 Activity Log event(s) without an operation ID (0 succeeded, 1 failed), which are single log events and not a number of operations"));
         Assert.Contains("1 event(s) without an operation ID have the status Failed in the last 7d", report.Answer);
 
         var degraded = ResourceCheck.Evaluate(Check(health: Health("Degraded")), false);
