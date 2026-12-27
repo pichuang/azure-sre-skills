@@ -131,7 +131,7 @@ The exit code says how the run went. The report says what was found. Read both.
 - `NeedsInput` with one candidate: azops still didn't choose it, and neither do you. When its next step gives that candidate's resource ID, give the user the slash command with that resource ID filled in, ready to copy, such as `/az-check /subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.Compute/virtualMachines/vm-app-01`, and ask whether that is the one. Use the resource ID and not the name, so that the command reads that resource and no other with the same name. Run it only after the user says yes.
 - `NeedsInput` without candidates: quote the message. "Not found" means not found in the subscriptions this sign-in can read. Don't say the resource doesn't exist.
 - `Similar names (not matches; none was used)`: list at most the three names azops printed and say they are 只是相近 (only similar), not matches. Don't run anything with one of them until the user picks it. When azops prints no such list, don't suggest a name of your own.
-- A resolved name: state the full resource ID, type, resource group, and subscription before the conclusion.
+- A resolved name: name the resource and its type in the first sentence, and give its full resource ID, resource group, and subscription on the line right after it, before 依據. A name that matched more than one resource gets no conclusion: show the candidates and ask the user to choose, as above.
 - An error shows a status and an error code only. Don't guess the cause beyond the hint azops prints. `PermissionDenied` means the service answered 401 or 403; the cause can be a missing role or a network rule such as Private Link, so don't say the user lacks a role unless the error code says so.
 - azops never repeats an unknown option in its error. Don't repeat it either.
 
@@ -139,7 +139,7 @@ The exit code says how the run went. The report says what was found. Read both.
 
 Write the whole answer in the user's language, the next steps included. azops prints English; translate its sentences and keep their meaning. Leave commands, resource names, IDs, rule names, and times as they are. Use these five headings in this order; in Traditional Chinese they are 結論、依據、還不知道的事、下一步、總耗時.
 
-1. **結論 (Conclusion).** The first sentence answers the question in plain words, taken from the first line under `Conclusion`. Then the main points of the other lines. Name the subscription or subscriptions azops says it searched or read.
+1. **結論 (Conclusion).** The first sentence is the conclusion. It answers the question in plain words, taken from the first line under `Conclusion`, and names what was asked about: the resource and its type, the targets of `/az-run`, or the source and the destination of `/az-conn`. The lines right after it give the full resource ID, resource group, and subscription of each resource azops resolved; when it resolved none, leave them out. Then the main points of the other lines. Name the subscription or subscriptions azops says it searched or read.
 2. **依據 (Basis).** The records and settings under `Basis`, and the status of each source under `Sources`. Counts belong under 依據, not under 結論.
 3. **還不知道的事 (Still unknown).** Everything under `Still unknown`.
 4. **下一步 (Next steps).** What `Next steps` says, in the user's language, with nothing added and nothing left out. Don't write a shell command that contains the user's values. If the user should run something again, give the slash command form.
