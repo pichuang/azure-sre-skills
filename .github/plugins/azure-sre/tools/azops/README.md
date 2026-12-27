@@ -74,9 +74,12 @@ Before a command sends its first query, it asks for a token. The token is kept f
 
 | First line | Meaning | Exit code |
 | --- | --- | --- |
-| `FAILED: not signed in` | The Azure CLI has no account. Run `az login`. | 2 |
+| `FAILED: not signed in` | The Azure CLI says it has no account, or that the sign-in expired. Run `az login`. | 2 |
+| `FAILED: could not read the sign-in state` | The Azure CLI failed for a reason that doesn't show a missing account: a token cache that another command was updating or had locked, a cache or profile it couldn't read, or no answer in time. The second line ends with the category. This doesn't show that you are signed out: run the command again. | 1 |
 | `FAILED: cannot use the cli credential` or `... the sp credential` | The Azure CLI is missing, the sign-in must be repeated for MFA or Conditional Access, or the cause isn't recognized. The next lines give the reason and the fix. | 2 |
 | `FAILED: could not get a token` | The request timed out, the network failed, you pressed Ctrl-C, or the cause isn't recognized. Check the network and `--timeout`. | 1 |
+
+The Azure SDK reports some Azure CLI errors as "no account" although an account is there, and passes others on with no cause azops knows. In both cases azops asks the Azure CLI for the same token once more with `--output none`, keeps only the category of the error, and decides from that. A missing Azure CLI, a time-out, a network error, a sign-in that must be repeated for MFA or Conditional Access, and any error that comes with an AADSTS number are reported without this second question; a number that means the sign-in expired is `FAILED: not signed in`. When the category is one another try can get past (the account wasn't found in the token cache, the cache was locked, or it couldn't be read), azops waits 250 ms and then 500 ms and asks for the token again, at most twice; each question to the Azure CLI has its own limit of 15 seconds, and `--timeout` still ends the command. Requests for the same token take turns: one asks, and the ones that waited get its token or its failure without asking again. A request that was cancelled or timed out passes nothing on. When the command is stopped while the Azure CLI is being asked, azops ends that Azure CLI process and waits up to 3 seconds for it before it exits. A token request that works is never slowed down by this. An error with no category keeps the line `FAILED: cannot use the cli credential`.
 
 ## Preview commands: conn, check, run
 
@@ -149,8 +152,8 @@ The exit code says how the run went. The report says what was found.
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Every planned source finished. The verdict can still be inconclusive or unhealthy. |
-| 1 | The run is incomplete: a source failed, a result was cut short, a source was skipped, or the time limit passed. A report is printed when there is one. |
-| 2 | No result for what was asked: bad input, a resource ID and `--sub` that disagree, a name that needs a choice or wasn't found, a sign-in problem, the resource to check wasn't found or can't be read, or `run` found none of the VMs that were named. `run` on an empty resource group is a report with exit code 0. |
+| 1 | The run is incomplete: a source failed, a result was cut short, a source was skipped, or the time limit passed. A report is printed when there is one. Also when no token was to be had and the cause is unknown, as with `FAILED: could not read the sign-in state`; then only the error is printed. |
+| 2 | No result for what was asked: bad input, a resource ID and `--sub` that disagree, a name that needs a choice or wasn't found, a sign-in the Azure CLI says is missing or expired (`FAILED: not signed in`) or a credential that can't be used, the resource to check wasn't found or can't be read, or `run` found none of the VMs that were named. `run` on an empty resource group is a report with exit code 0. |
 
 ## Scope of VM Run Command
 

@@ -481,6 +481,28 @@ public class FixesReviewRound1Tests
         Assert.DoesNotContain(Marker, run.Out + run.Error);
     }
 
+    // The same for a later resource whose tries ran out: the result stays, and nobody is told to sign in.
+    [Fact]
+    public async Task ALaterResourceWhoseTriesRanOutKeepsTheResultToo()
+    {
+        var graph = 0;
+        var credential = new FakeCredential((context, _) => context.Scopes[0].StartsWith("https://graph.microsoft.com", StringComparison.Ordinal)
+            ? throw (++graph > 0 ? new CredentialUnavailableException(TokenCheck.NotSetUp) : null!)
+            : new AccessToken("local-test-token", DateTimeOffset.UtcNow.AddHours(1)));
+        var asked = 0;
+        var run = await Azops.RunAsync(["changes", Id], new Arm
+            { Activity = _ => Events(Event(Id, "Microsoft.Network/firewallPolicies/write", "Succeeded", "2026-12-19T10:00:00Z", caller: Oid, oid: Oid)) }.Handler(),
+            credential, clock: new TestClock(DateTimeOffset.Parse("2026-12-19T12:00:00Z")),
+            signIn: (_, _, _, _) => { asked++; return Task.FromResult(CliSignInState.AccountNotInCache); });
+        Assert.Equal(0, run.Exit);
+        Line(run, "Activity Log operations: 1;");
+        Assert.Contains(run.Lines, l => l.StartsWith("[Note] Caller directory name: A token request failed: could not read the sign-in state. " +
+            "The Azure CLI did not find the account in its token cache.", StringComparison.Ordinal));
+        Assert.Equal((3, 3), (graph, asked));
+        Assert.DoesNotContain("az login", run.Out + run.Error);
+        Assert.DoesNotContain("not signed in", run.Out + run.Error);
+    }
+
     // Must fix 8.
     private static async Task<string[]> FailureLinesAsync(Exception failure, bool sp = false)
     {

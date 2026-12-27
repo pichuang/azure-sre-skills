@@ -8,6 +8,8 @@ internal sealed class AppHost
     public TextWriter Out { get; init; } = Console.Out;
     public TextWriter Error { get; init; } = Console.Error;
     public Func<Cli, CancellationToken, Task<Authentication>> Authenticate { get; init; } = Authentication.CreateAsync;
+    // Asks the Azure CLI what a failed sign-in was. Main sets it; a host built for a test starts no process unless it sets one.
+    public CliSignInProbe? CliSignIn { get; init; }
     public HttpPipelineTransport? Transport { get; init; }
     public int MaxRetries { get; init; } = 3;
     // An empty AZOPS_PROFILE counts as not set.

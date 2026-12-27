@@ -540,7 +540,7 @@ internal static class Triage
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         host.StartDeadline(deadline, parsed.Timeout);
         using var auth = await host.Authenticate(Cli.ForSignIn(parsed.Subscription, parsed.Json, parsed.Timeout), deadline.Token);
-        var credential = new CommandCredential(auth.Credential, AuthMode.Cli, cancel);
+        var credential = new CommandCredential(auth.Credential, AuthMode.Cli, cancel, host.CliSignIn, parsed.Subscription, host.Delay);
         // The token is asked for at the first read, after the input was checked, and once for all sources.
         var azure = new SignedInReader(new AzureOperations(credential, host), async () =>
         {

@@ -10,7 +10,7 @@ internal static class Program
     public static async Task<int> Main(string[] args)
     {
         using var console = Platform.UseUtf8Console();
-        return await RunAsync(args, new AppHost());
+        return await RunAsync(args, new AppHost { CliSignIn = CliSignIn.ProbeAsync });
     }
 
     internal static async Task<int> RunAsync(string[] args, AppHost host)
@@ -45,7 +45,7 @@ internal static class Program
                 ActionRunCommand.ValidatePowerShellLength(script!);
             var profile = cli.IsScenario ? await OpsProfile.LoadForAsync(cli, host, ct) : null;
             using var auth = await host.Authenticate(cli, ct);
-            var credential = new CommandCredential(auth.Credential, cli.Auth, cancel.Token);
+            var credential = new CommandCredential(auth.Credential, cli.Auth, cancel.Token, host.CliSignIn, cli.AuthSubscription, host.Delay);
             if (await TokenCheck.RunAsync(credential, cli, ct) is { } failure)
                 return NoToken(failure, cli.Json, host);
             var azure = new AzureOperations(credential, host);
