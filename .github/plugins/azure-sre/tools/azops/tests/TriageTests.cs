@@ -36,6 +36,17 @@ internal sealed class FakeReader : IAzureReader
     /// <summary>Decides the first page per query. Null falls back to Page.</summary>
     public Func<KqlQuery, GraphFirstPage?>? PageFor { get; set; }
     public Func<ArmRead, JsonElement> ArmGet { get; set; } = _ => default;
+    private const string CurrentHealth = "/availabilityStatuses/current";
+    /// <summary>
+    /// The one current Resource Health status. By default it is the entry named "current" of the list Arm serves, so a
+    /// test that sets Arm describes both reads at once, and a list read that throws makes this read throw the same way.
+    /// </summary>
+    public Func<ArmRead, JsonElement> HealthCurrent { get; set; }
+
+    public FakeReader() => HealthCurrent = request =>
+        Arm(ArmRead.Get(request.Path.Replace(CurrentHealth, "/availabilityStatuses", StringComparison.Ordinal)))
+            .FirstOrDefault(h => h.ValueKind == JsonValueKind.Object && h.TryGetProperty("name", out var n) && n.GetString() == "current") is { ValueKind: JsonValueKind.Object } found
+            ? found : JsonDocument.Parse("{}").RootElement.Clone();
     public Func<string[], JsonElement[]> Directory { get; set; } = _ => [];
     public List<string[]> DirectoryRequests { get; } = [];
 
@@ -48,6 +59,8 @@ internal sealed class FakeReader : IAzureReader
     public Task<JsonElement> ArmGetAsync(ArmRead request, CancellationToken ct)
     {
         Calls.Add($"armget:{request.Path}");
+        if (request.Path.Contains(CurrentHealth, StringComparison.Ordinal))
+            return Task.FromResult(HealthCurrent(request));
         return Task.FromResult(ArmGet(request));
     }
 

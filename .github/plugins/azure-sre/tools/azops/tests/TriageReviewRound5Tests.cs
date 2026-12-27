@@ -66,9 +66,10 @@ public partial class TriageTests
         // the verdict. It is period data only for the count of status records, which stops at the cut-off time.
         Assert.Equal("Degraded", report.Verdict);
         Assert.Empty(details.HealthEvents);
-        Assert.StartsWith("vm-app-01 is degraded: Resource Health reported Degraded since 2026-12-06 12:00:01 when it was read", report.Answer);
-        Assert.Contains(report.Conclusion, c => c.StartsWith("Resource Health when read: Degraded since 2026-12-06 12:00:01", StringComparison.Ordinal) &&
-            c.Contains("That is after the cut-off time of this check (2026-12-06 12:00:00), so it is the state when Resource Health was read") &&
+        // Changed after the lab retest: a time at or after the read is the time of the read, so it is not given as "since".
+        Assert.StartsWith("vm-app-01 is degraded: Resource Health reported Degraded when it was read (read at 2026-12-06 12:00:01)", report.Answer);
+        Assert.Contains(report.Conclusion, c => c.StartsWith("Resource Health when read: Degraded, reason type Unplanned.", StringComparison.Ordinal) &&
+            c.Contains("The time Resource Health gives, 2026-12-06 12:00:01, is the time of the read (the cut-off time of this check is 2026-12-06 12:00:00), so it is not a start time") &&
             c.Contains("0 status record(s) started in the last 24h, up to 2026-12-06 12:00:00."));
         Assert.Equal("2026-12-06 12:00:01", details.HealthNow!.OccurredAt);
     }

@@ -14,7 +14,12 @@ namespace AzOps;
 internal sealed record ConnEndpoint(string Input, string Ip, string Kind, string? NicId, string? VmId, string? SubnetId);
 internal sealed record DiagSetting(string Name, string? WorkspaceId, bool ResourceSpecific, string[] Categories);
 internal sealed record FirewallInfo(string Id, string[] PrivateIps, Outcome<DiagSetting[]> Diagnostics);
-internal sealed record FlowLogInfo(string Id, bool Enabled, string Target, bool TaEnabled, string? TaWorkspaceId);
+// Enabled and TaEnabled are null when Resource Graph gave a value that is neither true nor false: not known, which is not "off".
+internal sealed record FlowLogInfo(string Id, bool? Enabled, string Target, bool? TaEnabled, string? TaWorkspaceId)
+{
+    /// <summary>Its Traffic Analytics workspace can be queried: it has one, and nothing says the flow log or Traffic Analytics is off.</summary>
+    public bool Queryable => TaWorkspaceId is not null && Enabled != false && TaEnabled != false;
+}
 internal sealed record LogLeg(string WorkspaceId, string Query, Outcome<LogRows> Result);
 internal sealed record ConnEvidence(string Src, string Dst, int Port, TimeSpan Window, DateTimeOffset From, DateTimeOffset To,
     DateTimeOffset AsOf, ConnEndpoint Source, ConnEndpoint Destination, FirewallInfo[] Firewalls, FlowLogInfo[] FlowLogs,
@@ -23,6 +28,11 @@ internal sealed record ConnEvidence(string Src, string Dst, int Port, TimeSpan W
 {
     /// <summary>The subscription given with --sub. Endpoints, firewalls and flow logs outside it are not used.</summary>
     public string? SelectedSubscription { get; init; }
+    /// <summary>
+    /// The ID of every flow log the sign-in can see, in any subscription. A short flow log ID in a log row must name one
+    /// of these only. --sub does not make such an ID unique: the row does not say which subscription it is from.
+    /// </summary>
+    public string[]? VisibleFlowLogIds { get; init; }
     /// <summary>Display names of the subscriptions searched, for the text report. IDs stay in the JSON output.</summary>
     public string[]? SubscriptionNames { get; init; }
     /// <summary>TCP, UDP or ICMP when the user named a protocol. Only records of that protocol then decide.</summary>
@@ -148,7 +158,7 @@ internal static class Connectivity
         // Past: logs. Firewall workspaces first, then Traffic Analytics workspaces.
         var plans = firewallInfo.SelectMany(f => f.Diagnostics.Value ?? []).Where(s => s.WorkspaceId is not null)
             .Select(s => (Id: s.WorkspaceId!, Firewall: true, s.ResourceSpecific, Legacy: !s.ResourceSpecific, Nta: false))
-            .Concat(flowLogs.Where(f => f is { Enabled: true, TaEnabled: true, TaWorkspaceId: not null })
+            .Concat(flowLogs.Where(f => f.Queryable)
                 .Select(f => (Id: f.TaWorkspaceId!, Firewall: false, ResourceSpecific: false, Legacy: false, Nta: true)))
             .GroupBy(p => p.Id, StringComparer.OrdinalIgnoreCase)
             .Select(g => (Id: g.First().Id, Firewall: g.Any(p => p.Firewall), ResourceSpecific: g.Any(p => p.ResourceSpecific),
@@ -199,7 +209,8 @@ internal static class Connectivity
         var evidence = new ConnEvidence(src, dst, port, span, from, to, asOf, source, destination, firewallInfo, flowLogs,
             await srcRoutes, await srcNsg, await dstRoutes, await dstNsg, legs, skipped.ToArray(), subscriptions.Value?.Length)
             {
-                SelectedSubscription = a.Sub, Protocol = a.Protocol, Notes = notes.ToArray(),
+                SelectedSubscription = a.Sub, VisibleFlowLogIds = allInfra.Where(r => Text(r, "entry") == "flowLog").Select(r => Text(r, "id")).ToArray(),
+                Protocol = a.Protocol, Notes = notes.ToArray(),
                 SubscriptionNames = a.Sub is null ? Triage.Names(subscriptions.Value)
                     : subscriptions.Value?.FirstOrDefault(s => s?.Id?.Equals(a.Sub, StringComparison.OrdinalIgnoreCase) == true)?.Name is { Length: > 0 } name ? [name] : null
             };
@@ -283,8 +294,16 @@ internal static class Connectivity
 
     internal static string Text(Dictionary<string, JsonElement> row, string key) =>
         row.TryGetValue(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
-    internal static bool Bool(Dictionary<string, JsonElement> row, string key) =>
-        row.TryGetValue(key, out var v) && v.ValueKind == JsonValueKind.True;
+    // Resource Graph returns a bool column as true or false, and as 1 or 0 after a union. Anything else is not known.
+    internal static bool? Bool(Dictionary<string, JsonElement> row, string key) =>
+        !row.TryGetValue(key, out var v) ? null : v.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Number when v.TryGetDecimal(out var n) => n == 1 ? true : n == 0 ? false : null,
+            JsonValueKind.String => v.GetString()!.Trim().ToLowerInvariant() switch { "true" or "1" => true, "false" or "0" => false, _ => null },
+            _ => null
+        };
     private static string? Empty(string value) => value.Length == 0 ? null : value;
 }
 
@@ -473,14 +492,30 @@ internal static class ConnEvaluator
         }
         foreach (var endpoint in new[] { e.Source, e.Destination }.Where(p => p.NicId is not null))
         {
-            var scopes = new[] { endpoint.NicId, endpoint.SubnetId, endpoint.SubnetId?.Split("/subnets/")[0] }.OfType<string>().ToArray();
+            var scopes = new[] { endpoint.NicId, endpoint.SubnetId, VnetOf(endpoint.SubnetId) }.OfType<string>().ToArray();
             var covering = e.FlowLogs.Where(f => scopes.Contains(f.Target, StringComparer.OrdinalIgnoreCase)).ToArray();
             if (covering.Length == 0)
                 sources.Add(new($"Flow log for {endpoint.Ip}", SourceWords.NotEvaluated,
                     "No virtual network flow log that this sign-in can read targets this NIC, its subnet or its virtual network. One may exist where this sign-in can't see it. NSG flow logs are not read in this preview."));
-            else if (!covering.Any(f => f is { Enabled: true, TaEnabled: true, TaWorkspaceId: not null }))
+            else if (!covering.Any(f => f.Queryable))
+            {
+                // What Resource Graph said, and no more: off, no workspace, or a state that could not be read.
+                var log = covering[0];
+                var why = log.Enabled == false ? "is disabled"
+                    : log.TaEnabled == false ? "has Traffic Analytics turned off"
+                    : "has no Traffic Analytics workspace";
                 sources.Add(new($"Flow log for {endpoint.Ip}", SourceWords.NotEvaluated,
-                    $"Flow log {Triage.Last(covering[0].Id)} is visible but is disabled or has no Traffic Analytics workspace. Its records, if any, are in storage, which this preview does not read."));
+                    $"Flow log {Triage.Last(log.Id)} is visible but {why}. Its records, if any, are in storage, which this preview does not read."));
+            }
+            else if (covering.Where(f => f.Queryable).All(f => f.Enabled is null || f.TaEnabled is null))
+            {
+                // Names which of the two states could not be read.
+                var log = covering.First(f => f.Queryable);
+                var what = log.Enabled is not null ? $"Traffic Analytics is enabled on flow log {Triage.Last(log.Id)}"
+                    : log.TaEnabled is not null ? $"flow log {Triage.Last(log.Id)} is enabled"
+                    : $"flow log {Triage.Last(log.Id)} and its Traffic Analytics are enabled";
+                unknown.Add($"Whether {what} (for {endpoint.Ip}): Resource Graph did not return a value that reads as true or false. Its Traffic Analytics workspace was queried anyway.");
+            }
         }
         foreach (var (label, outcome) in new[] { ("Source NIC effective routes", e.SrcRoutes), ("Source NIC effective NSG rules", e.SrcNsg),
             ("Destination NIC effective routes", e.DstRoutes), ("Destination NIC effective NSG rules", e.DstNsg) })
@@ -652,7 +687,7 @@ internal static class ConnEvaluator
         var workspace = Triage.Last(leg.WorkspaceId);
         var first = T(r, "firstSeen");
         var last = T(r, "lastSeen");
-        var resourceId = S(r, flows ? "CapturedAt" : "ResourceId");
+        var resourceId = flows ? CapturePoint(r, e) : S(r, "ResourceId");
         var resource = resourceId.Length == 0 ? "resource not recorded" : Triage.Last(resourceId);
         var rule = string.Join(" / ", new[] { "Policy", "RuleCollectionGroup", "RuleCollection", "Rule" }.Select(k => S(r, k)).Where(v => v.Length > 0));
         var direction = S(r, "Direction") is { Length: > 0 } d ? d : "forward";
@@ -665,7 +700,7 @@ internal static class ConnEvaluator
         // was given), by full resource ID, and whose target is this NIC, its subnet or its virtual network.
         var scope = !(flows ? nicIds : firewallIds).Contains(resourceId) ? "Unattributed"
             : flows && !FlowLogCovers(e, S(r, "FlowLogResourceId"), resourceId) ? "Unattributed"
-            : flows && (r.GetValueOrDefault("InWindow") is false || first is null || last is null || first < e.From || last > e.To) ? "CrossesWindow"
+            : flows && (IsFalse(r.GetValueOrDefault("InWindow")) || first is null || last is null || first < e.From || last > e.To) ? "CrossesWindow"
             : e.Protocol is not null && ProtocolName(recorded) != e.Protocol ? "OtherProtocol"
             : InScope;
         Observation Make(string action, long count, string unit, string? ruleText, string? detail, string? port = null) =>
@@ -708,11 +743,93 @@ internal static class ConnEvaluator
         }
     }
 
+    private static bool IsFalse(object? value) => value is false or 0L or 0 or 0d || value is string s && s.Equals("false", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The NIC a Traffic Analytics row was captured at, as a resource ID, or "" when the row does not say or says two things.
+    /// The row's source and destination are first matched to the two ends that were asked about (Direction). FlowDirection
+    /// then says which end captured it: Outbound (or O) is the NIC of the row's source address, Inbound (or I) the NIC of its
+    /// destination address. That end's subscription and NIC columns must name the NIC azops found, or, when
+    /// FlowCapturedAtResourceId is filled in, that ID must be the NIC. The other end's columns rule the row out only
+    /// when they have a value that names another NIC; an empty value is not known and rules nothing out. A row without
+    /// FlowDirection (the older form) is placed by FlowCapturedAtResourceId alone.
+    /// </summary>
+    internal static string CapturePoint(Dictionary<string, object?> r, ConnEvidence e)
+    {
+        var (rowSource, rowDestination) = S(r, "Direction") == "reverse" ? (e.Destination, e.Source) : (e.Source, e.Destination);
+        if (Conflicts(rowSource, S(r, "SrcSubscription"), S(r, "SrcNic")) || Conflicts(rowDestination, S(r, "DestSubscription"), S(r, "DestNic")))
+            return "";
+        var captured = S(r, "CapturedAt");
+        // The table writes Inbound and Outbound; I and O are the short forms of the flow log itself. Any other value places nothing.
+        var flowDirection = S(r, "FlowDirection").Trim().ToUpperInvariant() switch { "O" or "OUTBOUND" => "O", "I" or "INBOUND" => "I", var other => other };
+        if (flowDirection.Length == 0)
+            return captured;
+        if (flowDirection is not ("O" or "I"))
+            return "";
+        var (end, subscription, nic) = flowDirection == "O" ? (rowSource, S(r, "SrcSubscription"), S(r, "SrcNic")) : (rowDestination, S(r, "DestSubscription"), S(r, "DestNic"));
+        if (end.NicId is null)
+            return "";
+        if (captured.Length > 0)
+            return captured.Equals(end.NicId, StringComparison.OrdinalIgnoreCase) ? end.NicId : "";
+        return NicKey(end.NicId) is { } found && TriageArgs.IsGuid(subscription) && NicColumn(nic) is { } named &&
+            (subscription.ToLowerInvariant(), named.Group, named.Name) == found ? end.NicId : "";
+    }
+
+    // A NIC of a VM: subscription, resource group and name, in lower case. Any other shape is not compared.
+    private static (string Subscription, string Group, string Name)? NicKey(string? nicId)
+    {
+        var p = (nicId ?? "").ToLowerInvariant().Split('/');
+        return p.Length == 9 && p[0].Length == 0 && p[1] == "subscriptions" && p[3] == "resourcegroups" && p[5] == "providers" &&
+            p[6] == "microsoft.network" && p[7] == "networkinterfaces" && p.Skip(1).All(x => x.Trim().Length > 0) && TriageArgs.IsGuid(p[2]) ? (p[2], p[4], p[8]) : null;
+    }
+
+    // The SrcNic or DestNic column: "resource group/NIC name".
+    private static (string Group, string Name)? NicColumn(string value)
+    {
+        var p = value.Trim().ToLowerInvariant().Split('/');
+        return p.Length == 2 && p.All(x => x.Length > 0) ? (p[0], p[1]) : null;
+    }
+
+    // True only when a column has a value that names another NIC than the one azops found for this end.
+    private static bool Conflicts(ConnEndpoint end, string subscription, string nic) =>
+        NicKey(end.NicId) is { } found &&
+        (subscription.Trim().Length > 0 && !subscription.Trim().Equals(found.Subscription, StringComparison.OrdinalIgnoreCase) ||
+         NicColumn(nic) is { } named && named != (found.Group, found.Name));
+
+    internal static string? VnetOf(string? subnetId) =>
+        subnetId?.IndexOf("/subnets/", StringComparison.OrdinalIgnoreCase) is { } at and >= 0 ? subnetId[..at] : subnetId;
+
+    /// <summary>
+    /// A flow log ID as subscription, resource group, network watcher and name, in lower case. It reads the full resource
+    /// ID and the short forms Traffic Analytics writes: subscription/group/watcher/name, and group/watcher/name, which
+    /// has no subscription. Every part must be there: an ID with an empty part is not read.
+    /// </summary>
+    internal static (string? Subscription, string Group, string Watcher, string Name)? FlowLogKey(string id)
+    {
+        var p = id.Trim().ToLowerInvariant().Split('/');
+        // A full ID starts with "/", so its first part is empty and it has nothing in front of "subscriptions".
+        var full = p.Length == 11 && p[0].Length == 0;
+        if (p.Skip(full ? 1 : 0).Any(x => x.Trim().Length == 0))
+            return null;
+        if (full)
+            return p[1] == "subscriptions" && TriageArgs.IsGuid(p[2]) && p[3] == "resourcegroups" && p[5] == "providers" && p[6] == "microsoft.network" &&
+                p[7] == "networkwatchers" && p[9] == "flowlogs" ? (p[2], p[4], p[8], p[10]) : null;
+        return p.Length == 4 && TriageArgs.IsGuid(p[0]) ? (p[0], p[1], p[2], p[3]) : p.Length == 3 ? (null, p[0], p[1], p[2]) : null;
+    }
+
     private static bool FlowLogCovers(ConnEvidence e, string flowLogId, string nicId)
     {
         var endpoint = new[] { e.Source, e.Destination }.FirstOrDefault(p => string.Equals(p.NicId, nicId, StringComparison.OrdinalIgnoreCase));
-        var targets = new[] { endpoint?.NicId, endpoint?.SubnetId, endpoint?.SubnetId?.Split("/subnets/")[0] }.OfType<string>().ToArray();
-        return flowLogId.Length > 0 && e.FlowLogs.Any(f => f.Id.Equals(flowLogId, StringComparison.OrdinalIgnoreCase) &&
+        var targets = new[] { endpoint?.NicId, endpoint?.SubnetId, VnetOf(endpoint?.SubnetId) }.OfType<string>().ToArray();
+        if (FlowLogKey(flowLogId) is not { } row)
+            return false;
+        // The row's ID must name one flow log among all that the sign-in can see, not only those --sub left: a short ID
+        // has no subscription, and --sub does not say which subscription the row is from.
+        var named = (e.VisibleFlowLogIds ?? e.FlowLogs.Select(f => f.Id)).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(id => FlowLogKey(id) is { } found && (found.Group, found.Watcher, found.Name) == (row.Group, row.Watcher, row.Name) &&
+                (row.Subscription is null || row.Subscription == found.Subscription)).ToArray();
+        // Then it must be one that is used (in the selected subscription, when one was given) and that targets this NIC.
+        return named.Length == 1 && e.FlowLogs.Any(f => f.Id.Equals(named[0], StringComparison.OrdinalIgnoreCase) &&
             (e.SelectedSubscription is null || f.Id.Split('/').ElementAtOrDefault(2)?.Equals(e.SelectedSubscription, StringComparison.OrdinalIgnoreCase) == true) &&
             targets.Contains(f.Target, StringComparer.OrdinalIgnoreCase));
     }

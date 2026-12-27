@@ -190,7 +190,9 @@ public partial class TriageTests
 
         var working = new FakeReader { Graph = { ["resource-by-id"] = VmRow }, Arm = r => r.Path.Contains("ResourceHealth", StringComparison.Ordinal) ? FakeReader.Items(Health("Available")) : [] };
         await Run(working, "check", VmId);
-        Assert.DoesNotContain(working.Calls, c => c.StartsWith("armget:", StringComparison.Ordinal));
+        // The one armget is the current Resource Health status; the registration is not read.
+        Assert.Equal([$"armget:{VmId}/providers/Microsoft.ResourceHealth/availabilityStatuses/current?api-version=2024-02-01"],
+            working.Calls.Where(c => c.StartsWith("armget:", StringComparison.Ordinal)));
     }
 
     // ---- B3: a type without diagnostic settings is not a gap; the Arc agent status is shown ----

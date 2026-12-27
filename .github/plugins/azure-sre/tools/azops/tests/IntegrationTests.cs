@@ -25,6 +25,8 @@ public partial class IntegrationTests
                 ? """{"totalRecords":0,"data":[],"resultTruncated":"false"}"""
                 : $$"""{"totalRecords":1,"data":[{"id":"{{Vm}}","name":"vm-app-01","type":"microsoft.compute/virtualmachines","location":"japaneast","provisioningState":"Succeeded","powerState":"PowerState/running"}],"resultTruncated":"false"}""");
         }
+        if (r.Path.EndsWith("/availabilityStatuses/current", StringComparison.Ordinal))
+            return RecordingHandler.Ok("""{"name":"current","properties":{"availabilityState":"Available","occuredTime":"2026-12-06T01:00:00Z"}}""");
         if (r.Path.Contains("/Microsoft.ResourceHealth/", StringComparison.Ordinal))
             return RecordingHandler.Ok("""{"value":[{"name":"current","properties":{"availabilityState":"Available","occurredTime":"2026-12-06T01:00:00Z"}}]}""");
         if (r.Path.Equals(ActivityPath, StringComparison.OrdinalIgnoreCase))

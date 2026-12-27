@@ -74,6 +74,11 @@ internal sealed record CheckEvidence(string Id, TimeSpan HealthWindow, TimeSpan 
     public TimeSpan? AlertWindow { get; init; }
     /// <summary>Read only after Resource Health failed: the subscription's registration of Microsoft.ResourceHealth.</summary>
     public Outcome<JsonElement[]>? HealthProvider { get; init; }
+    /// <summary>
+    /// The list of status records, for the history only. When it is given, Health holds the one current status that was
+    /// read on its own, and no list entry is ever used as the current state.
+    /// </summary>
+    public Outcome<JsonElement[]>? HealthHistory { get; init; }
     /// <summary>Directory objects for the caller IDs, for names only. Null when no ID needed a name.</summary>
     public Outcome<JsonElement[]>? Directory { get; init; }
     public string? SubscriptionName { get; init; }
@@ -125,7 +130,10 @@ internal static class ResourceCheck
 
         var azure = context.Azure;
         var resource = context.CaptureAsync(t => azure.GraphAllAsync(Kql.Load("resource-by-id", ("id", lower)), scope, t));
-        var health = context.CaptureAsync(t => azure.ArmListAsync(ArmRead.Get(
+        // The current state is read on its own. The list is history: its entry named "current" can come without a state.
+        var health = context.CaptureAsync(async t => new[] { await azure.ArmGetAsync(ArmRead.Get(
+            $"{id}/providers/Microsoft.ResourceHealth/availabilityStatuses/current?api-version={HealthApiVersion}"), t) });
+        var healthHistory = context.CaptureAsync(t => azure.ArmListAsync(ArmRead.Get(
             $"{id}/providers/Microsoft.ResourceHealth/availabilityStatuses?api-version={HealthApiVersion}"), t));
         var activity = context.CaptureAsync(t => azure.ArmListAsync(ArmRead.Get(
             $"/subscriptions/{subscription}/providers/Microsoft.Insights/eventtypes/management/values?api-version=2015-04-01&$filter={Uri.EscapeDataString(filter)}"), t));
@@ -154,7 +162,7 @@ internal static class ResourceCheck
         var evidence = new CheckEvidence(id, healthWindow, changeWindow, a.Children, to, await resource, healthResult,
             activityResult, changeResult, await alerts, await diagnostics)
         {
-            AlertWindow = alertWindow, HealthProvider = provider, Directory = directory,
+            AlertWindow = alertWindow, HealthProvider = provider, Directory = directory, HealthHistory = await healthHistory,
             SubscriptionName = (await subscriptionName).Value?.Rows.Select(r => Connectivity.Text(r, "name")).FirstOrDefault(n => n.Length > 0)
         };
         return Evaluate(evidence, context.DeadlineHit) with { Resolved = [resolution] };
@@ -294,11 +302,15 @@ internal static class ResourceCheck
         HealthEvent? current = null;
         HealthEvent[] recent = [];
         if (e.Health.Ok)
-        {
             current = e.Health.Value!.Where(h => h.String("name") == "current").Select(ReadHealth).FirstOrDefault(h => h is not null);
-            recent = e.Health.Value!.Select(ReadHealth).OfType<HealthEvent>().Where(h => h.Occurred >= e.Now - e.HealthWindow && h.Occurred <= e.Now)
+        // History comes from the list. A caller that gives one read only (no separate list) gets its history from that read.
+        var history = e.HealthHistory ?? e.Health;
+        if (history.Ok)
+            // The list's entry named "current" is the same status as the one read on its own. When its time is not a
+            // start time (see StartMargin), it is not a record that started in the period, so it is not counted or listed.
+            recent = history.Value!.Where(h => h.String("name") != "current" || ReadHealth(h)?.Occurred < e.Now - StartMargin)
+                .Select(ReadHealth).OfType<HealthEvent>().Where(h => h.Occurred >= e.Now - e.HealthWindow && h.Occurred <= e.Now)
                 .OrderByDescending(h => h.Occurred).ToArray();
-        }
         // Read only after Resource Health failed. NotRegistered is the one state that names the cause.
         var registration = e.HealthProvider is { Ok: true } reg ? reg.Value!.FirstOrDefault().String("registrationState") : null;
         var unregistered = !e.Health.Ok && (Is(registration, "NotRegistered") || Is(registration, "Unregistered"));
@@ -310,11 +322,22 @@ internal static class ResourceCheck
             sources.Add(new("Resource provider registration (Microsoft.ResourceHealth)", e.HealthProvider.Ok ? SourceWords.Queried : SourceWords.NotEvaluated,
                 e.HealthProvider.Ok ? $"Registration state {registration ?? "not reported"}." : $"Could not be read, so the cause of the Resource Health failure is not known. {e.HealthProvider.Error}"));
         Source("Resource Health", e.Health, current is null ? "Resource Health returned no current status for this resource." :
-            $"State when read {current.State}; {recent.Length} status record(s) started in the last {healthText}, up to {Triage.Tw(e.Now)}.");
-        // Said wherever the current state is reported, so a start time after the cut-off is not read as a mistake.
-        var afterCutOff = current?.Occurred > e.Now
-            ? $" That is after the cut-off time of this check ({Triage.Tw(e.Now)}), so it is the state when Resource Health was read and is not among the status records counted for the period."
-            : "";
+            $"State when read {current.State}" + (history.Ok ? $"; {recent.Length} status record(s) started in the last {healthText}, up to {Triage.Tw(e.Now)}." : "."));
+        // The list is read for the history only. When it fails, the current state above still stands and no count is given.
+        if (e.HealthHistory is { Ok: false } failedHistory)
+            Source("Resource Health history", failedHistory, "");
+        // Resource Health can give the time of the read as the time of the status (a deallocated VM, for example), so the
+        // time is a start time only when it is clearly before this check began. Otherwise it is given as the read time.
+        var started = current?.Occurred is { } occurred && occurred < e.Now - StartMargin;
+        var since = started ? $" since {current!.OccurredAt}" : "";
+        var readAt = started || current?.OccurredAt is null ? "" : $" (read at {current.OccurredAt})";
+        var afterCutOff = current is null || started ? ""
+            : current.OccurredAt is null ? " Resource Health gave no time, so when this state began is not known."
+            : $" The time Resource Health gives, {current.OccurredAt}, is the time of the read (the cut-off time of this check is {Triage.Tw(e.Now)}), so it is not a start time: " +
+              "when this state began is not known, and it is not among the status records counted for the period.";
+        // Who caused an Unavailable state, as Resource Health names it. A user's action (stopping a VM) is not a platform fault.
+        var reasonKey = new string((current?.ReasonType ?? "").Where(char.IsLetter).ToArray()).ToLowerInvariant();
+        var byUser = Is(current?.State, "Unavailable") && reasonKey is "userinitiated" or "customerinitiated";
 
         // 3. Changes: Activity Log operations and Resource Graph change records.
         CheckOperation[]? operations = null;
@@ -438,6 +461,8 @@ internal static class ResourceCheck
         var transitional = state is not null && !Is(state, "Succeeded") && !Is(state, "Failed") && !Is(state, "Canceled");
         if (deadlineHit)
             gaps.Add("the time limit passed before every source returned");
+        if (e.Health.Ok && !history.Ok)
+            gaps.Add("the Resource Health status records for the period could not be read");
         if (notRegistered)
             gaps.Add("Resource Health could not be read, because the subscription has not registered the Microsoft.ResourceHealth resource provider");
         else if (!e.Health.Ok)
@@ -469,11 +494,12 @@ internal static class ResourceCheck
         var problems = new List<string>();
         if (Is(state, "Failed"))
             problems.Add("its provisioningState is Failed");
-        if (Is(healthState, "Unavailable"))
-            problems.Add($"Resource Health reported Unavailable{Since(current!)} when it was read");
+        if (Is(healthState, "Unavailable") && !byUser)
+            problems.Add($"Resource Health reported Unavailable{since} when it was read{readAt}" + (current!.ReasonType is { } reasonType
+                ? $", reason type {reasonType}" : ", reason type not reported, so it is not known whether the platform or a user's action caused it"));
         var warnings = new List<string>();
         if (Is(healthState, "Degraded"))
-            warnings.Add($"Resource Health reported Degraded{Since(current!)} when it was read");
+            warnings.Add($"Resource Health reported Degraded{since} when it was read{readAt}");
         // The order of the first sentence is fixed: failed operations, then alerts marked Fired, then stateless alerts.
         var findings = new List<string>();
         if (failed is { Length: > 0 })
@@ -501,10 +527,15 @@ internal static class ResourceCheck
 
         // Known failures come before gaps: with both, the answer names the failures first and never says "no problem found".
         var verdict = !e.Resource.Ok ? "Unknown" : row is null ? "NotFound" : problems.Count > 0 ? "Unhealthy" :
-            warnings.Count > 0 ? "Degraded" : gaps.Count > 0 && findings.Count > 0 ? "FindingsFound (partial coverage)" :
+            warnings.Count > 0 ? "Degraded" : byUser ? "UnavailableByUserAction" : gaps.Count > 0 && findings.Count > 0 ? "FindingsFound (partial coverage)" :
             gaps.Count > 0 ? "NoIssueFound (partial coverage)" :
             findings.Count > 0 ? "AvailableWithFindings" : "Healthy";
         var name = Triage.Last(e.Id);
+        // Only the two final states are "stopped". Stopping, deallocating and starting are still changing, and are said as they are.
+        var stopped = Is(power, "PowerState/stopped") || Is(power, "PowerState/deallocated");
+        var userAction = !byUser ? "" : (stopped ? $"its power state is {power}, and " : "") +
+            $"Resource Health reports Unavailable with reason type {current!.ReasonType} when read{since}{readAt}" +
+            (stopped || power is null ? "" : $"; its power state when read is {power}, which is not a stopped state");
         var resolvedNote = resolved.Length > 0 ? $" {resolved.Length} alert(s) started in the last {alertText} and are resolved." : "";
         var answer = verdict switch
         {
@@ -513,7 +544,12 @@ internal static class ResourceCheck
                 "The ID may be mistyped, you may lack read access, the resource may have been deleted, it may be too new to appear, or it may be " +
                 "a child resource that Resource Graph does not list as its own row (a subnet, for example). " +
                 "An empty change list below does not mean that nobody changed it.",
-            "Unhealthy" => $"Yes, {name} has a problem now: {string.Join("; ", problems.Concat(warnings).Concat(findings))}." + GapNote(gaps),
+            "Unhealthy" => $"Yes, {name} has a problem now: {string.Join("; ", problems.Concat(warnings).Concat(findings))}." +
+                (byUser ? $" Separately, {userAction}." : "") + GapNote(gaps),
+            // A user's action is not a platform fault, and a stopped resource is not healthy: the answer says neither.
+            "UnavailableByUserAction" => $"{name} is {(stopped ? "stopped" : "unavailable")}, and a user's action caused it: {userAction}. " +
+                "Resource Health does not report this as a platform fault. It is not a healthy state either: the resource is not available." +
+                (findings.Count == 0 ? "" : $" Also recorded: {string.Join("; ", findings)}.") + GapNote(gaps),
             "Degraded" => $"{name} is degraded: {string.Join("; ", warnings.Concat(findings))}." + GapNote(gaps),
             // With a gap, the first words are always that the state is not known yet. Findings still come before what was not read.
             "FindingsFound (partial coverage)" => $"Can't yet tell whether {name} is healthy: findings were recorded, and not everything was read. " +
@@ -537,8 +573,9 @@ internal static class ResourceCheck
             conclusion.Add($"Resource provider registration, read separately: Microsoft.ResourceHealth is {registration} in this subscription. " +
                 "The failed Resource Health read does not say that this is the cause (its status and code are under Sources), so the two are reported as separate facts.");
         if (current is not null)
-            conclusion.Add($"Resource Health when read: {current.State}{Since(current)}" + (current.ReasonType is null ? "" : $", reason type {current.ReasonType}") +
-                $".{afterCutOff} {recent.Length} status record(s) started in the last {healthText}, up to {Triage.Tw(e.Now)}.");
+            conclusion.Add($"Resource Health when read: {current.State}{since}" + (current.ReasonType is null ? "" : $", reason type {current.ReasonType}") +
+                $".{afterCutOff} " + (history.Ok ? $"{recent.Length} status record(s) started in the last {healthText}, up to {Triage.Tw(e.Now)}."
+                    : $"The status records of the last {healthText} could not be read, so earlier states are not known."));
         // Who changed it, in two separate sentences: the newest change record, and the newest write the Activity Log holds.
         // A change record is filed under an account; only an Activity Log operation shows who sent a request. A write
         // close to the record in time is said as that and no more: closeness does not show which request made the change.
@@ -755,7 +792,8 @@ internal static class ResourceCheck
 
     private static string GapNote(List<string> gaps) => gaps.Count == 0 ? "" : $" Not everything was read: {string.Join("; ", gaps)}.";
 
-    private static string Since(HealthEvent h) => h.OccurredAt is null ? "" : $" since {h.OccurredAt}";
+    // How long before the cut-off time a status time must be to count as a start time and not as the time of the read.
+    private static readonly TimeSpan StartMargin = TimeSpan.FromMinutes(1);
     private static string? Empty(string value) => value.Length == 0 ? null : value;
 
     private static DateTimeOffset? Time(string? text) => DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture,
@@ -768,7 +806,7 @@ internal static class ResourceCheck
         if (p.String("availabilityState") is not { Length: > 0 } state)
             return null;
         var occurred = Time(p.String("occurredTime") ?? p.String("occuredTime"));
-        return new(state, p.String("reasonType"), occurred is null ? null : Triage.Tw(occurred.Value)) { Occurred = occurred };
+        return new(state, p.String("reasonType") is { } reason && reason.Trim().Length > 0 ? reason.Trim() : null, occurred is null ? null : Triage.Tw(occurred.Value)) { Occurred = occurred };
     }
 
     private static ChangeRecord ReadChange(Dictionary<string, JsonElement> row)
