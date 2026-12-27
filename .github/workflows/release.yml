@@ -1,17 +1,36 @@
 name: Release
 
-# Build azops for every supported RID when a v* tag is pushed, and attach the archives,
-# their .sha256 files, SHA256SUMS, and the offline package to the GitHub release for that tag.
-# scripts/install.sh and scripts/install.ps1 download these assets.
+# Build azops for every supported RID, package and check the assets, and install them from a local server.
+# A v* tag also attaches the archives, their .sha256 files, SHA256SUMS, and the offline package to a draft
+# GitHub release for that tag. scripts/install.sh and scripts/install.ps1 download these assets.
+#
+# Every other run is a rehearsal: the same jobs up to and including the install, with the assets kept as the
+# workflow artifact release-assets and nothing written to a tag or a release. A rehearsal runs for a pull
+# request that changes the files below, and when the workflow is started by hand.
+# Only the publish job can write to the repository, and it runs only for a v* tag.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/**
+      - global.json
+      - .github/plugin/marketplace.json
+      - .github/plugins/azure-sre/plugin.json
+      - .github/plugins/azure-sre/tools/azops/AzOps.csproj
+      - .github/plugins/azure-sre/tools/azops/build.ps1
+      - .github/plugins/azure-sre/tools/azops/build.sh
 
 permissions: {}
 
+# The event is part of the group, so a rehearsal and the release of a tag never wait for each other: GitHub keeps
+# only one waiting run in a group, and a rehearsal started for the same ref would replace a waiting release.
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  # A newer push to a pull request replaces its rehearsal. A release run is never cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
@@ -27,18 +46,28 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check that the tag matches the plugin version
+      # The assets are built as the plugin version. A tag must be that version; a rehearsal has no tag to compare.
+      - name: Read the version and check that the tag matches it
+        id: version
         run: |
           $plugin = (Get-Content -Raw .github/plugins/azure-sre/plugin.json | ConvertFrom-Json).version
           $market = ((Get-Content -Raw .github/plugin/marketplace.json | ConvertFrom-Json).plugins | Where-Object name -eq 'azure-sre').version
-          if ("v$plugin" -ne $env:GITHUB_REF_NAME -or $plugin -ne $market) {
+          if ($plugin -ne $market) {
+            Write-Host "::error::plugin.json $plugin and marketplace.json $market must match"
+            exit 1
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$plugin" -ne $env:GITHUB_REF_NAME) {
             Write-Host "::error::tag $env:GITHUB_REF_NAME, plugin.json $plugin, and marketplace.json $market must match"
             exit 1
           }
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { Write-Host "::notice::Rehearsal of v$plugin. Nothing is written to a tag or a release." }
+          "version=v$plugin" >> $env:GITHUB_OUTPUT
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
@@ -67,6 +96,7 @@ jobs:
       contents: read
     env:
       RID: ${{ matrix.rid }}
+      VERSION: ${{ needs.test.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,7 +122,7 @@ jobs:
       # The packager sets the Unix execute bits itself, so the archive is final on every runner.
       - name: Package the release asset
         run: |
-          dotnet run --file scripts/package-azops.cs -- --rid $env:RID --input (Join-Path $env:RUNNER_TEMP 'publish') --output (Join-Path $env:RUNNER_TEMP 'dist') --version $env:GITHUB_REF_NAME
+          dotnet run --file scripts/package-azops.cs -- --rid $env:RID --input (Join-Path $env:RUNNER_TEMP 'publish') --output (Join-Path $env:RUNNER_TEMP 'dist') --version $env:VERSION
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -102,12 +132,16 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  publish:
-    needs: build
+  # Collect the assets of every RID, check them, and keep them as one artifact. The install and publish jobs use
+  # these files as they are, so what is installed below is what a release gets.
+  assets:
+    needs: [test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
+    env:
+      VERSION: ${{ needs.test.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -122,18 +156,96 @@ jobs:
           merge-multiple: true
       - name: Check every asset and write SHA256SUMS
         run: |
-          dotnet run --file scripts/package-azops.cs -- --check dist
+          dotnet run --file scripts/package-azops.cs -- --check dist --version $env:VERSION
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      # A second opinion from tools the packager doesn't share any code with. unzip leaves with 1 for a warning,
+      # which also stops the step.
+      - name: Test every archive with unzip, gzip, and tar
+        shell: bash
+        run: |
+          set -euo pipefail
+          for asset in dist/azops-*.zip; do
+            unzip -tq "$asset"
+          done
+          for asset in dist/azops-*.tar.gz; do
+            gzip -t "$asset"
+            tar -tzf "$asset" > /dev/null
+          done
       - name: Add the offline package
         run: |
           bash scripts/package-offline.sh
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-ChildItem dist | Format-Table Name, Length
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Install the finished asset for the runner's own OS and CPU from a local server, with each installer that OS
+  # has, and start the installed azops.
+  install:
+    needs: [test, assets]
+    name: install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, shells: 'sh', installs: 1 }
+          - { os: ubuntu-latest, shells: 'sh', installs: 1 }
+          - { os: windows-latest, shells: 'pwsh,powershell', installs: 2 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: Install the asset and run azops
+        env:
+          AZOPS_TEST_REQUIRE: ${{ matrix.shells }}
+          AZOPS_TEST_RELEASE_DIR: ${{ github.workspace }}/dist
+          AZOPS_TEST_RELEASE_VERSION: ${{ needs.test.outputs.version }}
+          INSTALLS: ${{ matrix.installs }}
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'install-results'
+          dotnet test tests/Release.Tests -c Release --filter 'FullyQualifiedName~InstallsAndRunsARealBuild' --logger 'trx;LogFileName=install.trx' --results-directory $results
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # A skipped test passes the run, so count the installs that really ran. The numbers come from the result
+          # file, not from the text dotnet prints, which is translated.
+          $counters = ([xml](Get-Content -Raw (Join-Path $results 'install.trx'))).TestRun.ResultSummary.Counters
+          Write-Host "passed $($counters.passed), failed $($counters.failed), executed $($counters.executed) of $($counters.total)"
+          if ([int]$counters.passed -ne [int]$env:INSTALLS -or [int]$counters.failed -ne 0) { Write-Host "::error::expected $env:INSTALLS installs to run and pass"; exit 1 }
+
+  publish:
+    needs: [test, assets, install]
+    # Only a v* tag publishes. A rehearsal stops before this job.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
       - name: Attach assets to the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.test.outputs.version }}
         run: |
+          if ($env:GITHUB_REF_NAME -ne $env:VERSION) { Write-Host "::error::the assets are $env:VERSION, not $env:GITHUB_REF_NAME"; exit 1 }
           # Only a draft gets assets. A published release is never changed: publish a new version instead.
           $version = $env:GITHUB_REF_NAME -replace '^v', ''
           $draft = gh release view $env:GITHUB_REF_NAME --json isDraft --jq .isDraft 2>$null

@@ -75,6 +75,38 @@ public class BuildScriptTests
         Assert.Equal("latestFeature", sdk.GetProperty("rollForward").GetString());
     }
 
+    // A Release build maps the project folder away, also when the folder's name has the two characters that PathMap
+    // itself uses. The copy is built from a folder with a comma, an equals sign, and a space.
+    [Fact]
+    public void AReleaseBuildNamesNoBuildFolderEvenFromAFolderWithACommaAndAnEqualsSign()
+    {
+        var dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host ? host : Tools.Find("dotnet")
+            ?? throw new InvalidOperationException("dotnet isn't on PATH");
+        var outer = Directory.CreateTempSubdirectory("azops-pathmap-").FullName;
+        try
+        {
+            var copy = Directory.CreateDirectory(Path.Combine(outer, "a,b=c d", "azops")).FullName;
+            File.Copy(Repo.Path("global.json"), Path.Combine(outer, "global.json"));
+            foreach (var file in Directory.GetFiles(Dir).Where(f => Path.GetExtension(f) is ".cs" or ".csproj" or ".ps1"))
+                File.Copy(file, Path.Combine(copy, Path.GetFileName(file)));
+            Directory.CreateDirectory(Path.Combine(copy, "Kql"));
+            foreach (var file in Directory.GetFiles(Path.Combine(Dir, "Kql")))
+                File.Copy(file, Path.Combine(copy, "Kql", Path.GetFileName(file)));
+
+            var r = Proc.Run(dotnet, ["build", "AzOps.csproj", "-c", "Release", "--nologo"], workDir: copy, timeoutSeconds: 300);
+            Assert.True(r.ExitCode == 0, r.ToString());
+            var built = File.ReadAllBytes(Path.Combine(copy, "bin", "Release", "net10.0", "azops.dll"));
+            Assert.True(built.AsSpan().IndexOf("/_/azops/"u8) >= 0, "the build records its symbols under /_/azops");
+            foreach (var encoding in new[] { System.Text.Encoding.UTF8, System.Text.Encoding.Unicode })
+                Assert.True(built.AsSpan().IndexOf(encoding.GetBytes("a,b=c d")) < 0, "the build names its own folder");
+        }
+        finally
+        {
+            try { Directory.Delete(outer, recursive: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
     // A fake SDK in <outer>/sdk that answers --version and --list-runtimes as .NET 10 does and writes one line for
     // each call, "<current directory>|<arguments>", to <outer>/calls.log. FAKE_EXIT is the exit code of publish.
     private static (string Outer, string RelativeSdk, Dictionary<string, string?> Env) FakeSdk(string exit = "0")

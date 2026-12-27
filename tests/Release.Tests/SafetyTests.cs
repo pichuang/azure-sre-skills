@@ -71,6 +71,35 @@ public abstract class SafetyScenarios(string installer) : ScenarioBase(installer
         Assert.Empty(Directory.GetFileSystemEntries(Path.GetDirectoryName(Path.GetDirectoryName(c.InstallDir)!)!, ".azops-*", SearchOption.AllDirectories));
     }
 
+    // The archive's content changed after the archive recorded its checksum, and the .sha256 file matches the damaged
+    // archive: the SHA256 check passes, and only the archive's own checksum shows the damage.
+    [ScenarioFact]
+    public void ADamagedArchiveWithAMatchingSha256IsNotInstalled()
+    {
+        var i = Need();
+        var c = i.NewCase(release, "damaged");
+        Expect(i.Run(c, "--version", "0.4.0"), i, c, 0, "Installed azops 0.4.0");
+        byte[] content = "test-content"u8.ToArray(), version = "9.9.9\n"u8.ToArray();
+        var sound = i is PsInstaller
+            ? TestArchives.Zip(("azops.exe", "fake"u8.ToArray()), ("empty.txt", []), ("notes.txt", content), ("VERSION", version))
+            : TestArchives.TarGz(("azops", "#!/bin/sh\n"u8.ToArray()), ("empty.txt", []), ("notes.txt", content), ("VERSION", version));
+
+        release.AddRelease($"9.6.{Tag(i)}", i.AssetFor(i.DefaultRid), TestArchives.Damaged(sound));
+        var r = i.Run(c, "--version", $"9.6.{Tag(i)}");
+        Expect(r, i, c, 1, "Verified SHA256 ", "azops-install: error: couldn't extract {asset}");
+        Assert.Equal("0.4.0", MarkerVersion(c));
+        Assert.True(File.Exists(Path.Combine(c.InstallDir, "only-0.4.0.txt")));
+        Assert.False(File.Exists(Path.Combine(c.InstallDir, "notes.txt")));
+        Assert.Empty(Directory.GetFileSystemEntries(Path.GetDirectoryName(c.InstallDir)!, ".azops-*"));
+        Assert.Empty(Directory.GetFileSystemEntries(c.Env["TMPDIR"]!));
+
+        // The same archive without the damage installs, with its empty file.
+        release.AddRelease($"9.7.{Tag(i)}", i.AssetFor(i.DefaultRid), sound);
+        Expect(i.Run(c, "--version", $"9.7.{Tag(i)}"), i, c, 0, "Upgraded azops 0.4.0 -> 9.9.9");
+        Assert.Equal("test-content", File.ReadAllText(Path.Combine(c.InstallDir, "notes.txt")));
+        Assert.Equal(0, new FileInfo(Path.Combine(c.InstallDir, "empty.txt")).Length);
+    }
+
     // Each installer class gets its own fake versions, because the classes run in parallel.
     private static int Tag(Installer i) => i.Name switch { "sh" => 1, "pwsh" => 2, _ => 3 };
 
@@ -601,6 +630,58 @@ public class ShSafetyTests
         c.PathPrefix.Clear();
         c.Env["PATH"] = tools;
         Expect1(i.Run(c), "azops-install: error: curl is required to download azops");
+    }
+
+    // tar alone installs an archive whose content doesn't match the checksum the gzip file records. Without a gzip
+    // that can test a file the installer stops before it downloads, and a gzip that can't test isn't trusted.
+    [NeedsFact("sh")]
+    public void WithoutAGzipThatCanTestNothingIsInstalled()
+    {
+        var i = Sh;
+        var c = i.NewCase(release, "gzip");
+        Assert.Equal(0, i.Run(c, "--version", "0.4.0").ExitCode);
+        string MarkerVersion(Case installed) => File.ReadAllLines(Path.Combine(installed.InstallDir, ".azops-install")).Single(l => l.StartsWith("version=", StringComparison.Ordinal))[8..];
+        var sound = TestArchives.TarGz(("azops", "#!/bin/sh\n"u8.ToArray()), ("notes.txt", "test-content"u8.ToArray()), ("VERSION", "9.9.9\n"u8.ToArray()));
+        release.AddRelease("9.8.1", i.AssetFor(i.DefaultRid), TestArchives.Damaged(sound));
+        release.AddRelease("9.8.2", i.AssetFor(i.DefaultRid), sound);
+
+        var tools = Directory.CreateDirectory(Path.Combine(c.Dir, "tools")).FullName;
+        foreach (var dir in new[] { "/usr/bin", "/bin" })
+            foreach (var tool in Directory.EnumerateFiles(dir))
+                if (Path.GetFileName(tool) is var name && name is not ("gzip" or "gunzip") && !File.Exists(Path.Combine(tools, name)))
+                    File.CreateSymbolicLink(Path.Combine(tools, name), tool);
+        c.Env["PATH"] = tools;
+        void Tool(string name, string script)
+        {
+            File.Delete(Path.Combine(tools, name));
+            File.WriteAllText(Path.Combine(tools, name), "#!/bin/sh\n" + script + "\n");
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(Path.Combine(tools, name), (UnixFileMode)0b111_101_101);
+        }
+        void NothingChanged(RunResult r)
+        {
+            Assert.True(r.ExitCode == 1 && r.Has("azops-install: error: gzip is required to check the download") && !r.Has("Downloading"), r.ToString());
+            Assert.Equal("0.4.0", MarkerVersion(c));
+            Assert.Empty(Directory.GetFileSystemEntries(Path.GetDirectoryName(c.InstallDir)!, ".azops-*"));
+            Assert.Empty(Directory.GetFileSystemEntries(c.Env["TMPDIR"]!));
+        }
+
+        // No gzip and no gunzip: the damaged archive, which tar would unpack, is not even downloaded.
+        NothingChanged(i.Run(c, "--version", "9.8.1"));
+        // A gzip that can't test (it fails), and one that says every file is sound.
+        var gzip = Tools.Find("gzip")!;
+        Tool("gzip", $"case \"$1\" in -t) exit 1 ;; esac\nexec '{gzip}' \"$@\"");
+        NothingChanged(i.Run(c, "--version", "9.8.1"));
+        Tool("gzip", $"case \"$1\" in -t) exit 0 ;; esac\nexec '{gzip}' \"$@\"");
+        NothingChanged(i.Run(c, "--version", "9.8.1"));
+
+        // gzip still can't test, but gunzip can: the damaged archive is refused and the sound one installs.
+        Tool("gunzip", $"exec '{gzip}' -d \"$@\"");
+        var r = i.Run(c, "--version", "9.8.1");
+        Assert.True(r.ExitCode == 1 && r.Has("azops-install: error: couldn't extract azops-osx-arm64.tar.gz"), r.ToString());
+        Assert.Equal("0.4.0", MarkerVersion(c));
+        r = i.Run(c, "--version", "9.8.2");
+        Assert.True(r.ExitCode == 0 && r.Has("Upgraded azops 0.4.0 -> 9.9.9"), r.ToString());
     }
 
     private static void Expect1(RunResult r, string message) => Assert.True(r.ExitCode == 1 && r.Has(message), r.ToString());

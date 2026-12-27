@@ -231,6 +231,19 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Find a gzip that can test a file. Having the command isn't enough: some builds of gzip can't test. So each
+# candidate must accept an empty gzip file and refuse the same file with one bit of its checksum changed.
+printf '\037\213\010\000\000\000\000\000\000\003\003\000\000\000\000\000\000\000\000\000' > "$tmp/sound.gz"
+printf '\037\213\010\000\000\000\000\000\000\003\003\000\001\000\000\000\000\000\000\000' > "$tmp/damaged.gz"
+gzip_test=''
+for tool in gzip gunzip; do
+  if "$tool" -t "$tmp/sound.gz" >/dev/null 2>&1 && ! "$tool" -t "$tmp/damaged.gz" >/dev/null 2>&1; then
+    gzip_test="$tool"
+    break
+  fi
+done
+[ -n "$gzip_test" ] || die 1 "gzip is required to check the download, and no gzip or gunzip here can test a file. Install gzip and run the installer again."
+
 say "Downloading $asset ($tag)"
 download "$url" "$tmp/$asset" "$asset"
 download "$url.sha256" "$tmp/$asset.sha256" "$asset.sha256"
@@ -242,6 +255,9 @@ say "Verified SHA256 $actual"
 
 # The archive may hold only regular files and folders. A link, or a marker of its own, could make the
 # installer write outside the install folder, so check the listing before extracting and the result after.
+# Some tar programs don't compare what they unpack with the checksum at the end of the gzip file, so a damaged
+# archive would install. gzip -t compares them.
+"$gzip_test" -t "$tmp/$asset" 2>/dev/null || die 1 "couldn't extract $asset"
 listing="$(tar -tvzf "$tmp/$asset" 2>/dev/null)" || die 1 "couldn't extract $asset"
 if printf '%s\n' "$listing" | grep -Eqv '^[-d]'; then
   die 1 "$asset has an entry that isn't a regular file or folder; not installing"

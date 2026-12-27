@@ -253,6 +253,54 @@ function Install-AzOps {
         Fail 1 "couldn't download $Url. Check the network, proxy, and AZOPS_RELEASE_BASE_URL."
     }
 
+    # The CRC-32 and the length of a stream. gzip ends with both, and .NET has no public CRC-32 in Windows
+    # PowerShell, so compress the stream and read the last eight bytes.
+    function Get-Crc32([System.IO.Stream]$Content) {
+        $packed = New-Object System.IO.MemoryStream
+        try {
+            $gzip = New-Object System.IO.Compression.GZipStream($packed, [System.IO.Compression.CompressionLevel]::Fastest, $true)
+            try { $Content.CopyTo($gzip) } finally { $gzip.Dispose() }
+            # Windows PowerShell writes nothing at all for an empty stream.
+            if ($packed.Length -lt 8) { [uint32]0; [uint32]0; return }
+            $packed.Position = $packed.Length - 8
+            $reader = New-Object System.IO.BinaryReader($packed)
+            $reader.ReadUInt32()
+            $reader.ReadUInt32()
+        } finally { $packed.Dispose() }
+    }
+    # The CRC-32 and the length that a ZIP file's directory records for each entry, in the order of the entries.
+    # .NET shows the recorded CRC-32 only in PowerShell 7, so read the directory at the end of the file.
+    function Get-ZipRecords([string]$Path) {
+        $file = [System.IO.File]::OpenRead($Path)
+        try {
+            $reader = New-Object System.IO.BinaryReader($file)
+            # The directory's end record is the last thing in the file, before a comment of at most 65535 bytes.
+            $end = -1
+            for ($at = $file.Length - 22; $at -ge 0 -and $at -ge $file.Length - 65557 -and $end -lt 0; $at--) {
+                $file.Position = $at
+                if ($reader.ReadUInt32() -eq 0x06054b50) { $end = $at }
+            }
+            if ($end -lt 0) { throw 'not a ZIP file' }
+            $file.Position = $end + 10
+            $count = $reader.ReadUInt16()
+            $file.Position = $end + 16
+            $start = $reader.ReadUInt32()
+            # These values mean a ZIP64 archive, which a release asset never is.
+            if ($count -eq [uint16]::MaxValue -or $start -eq [uint32]::MaxValue) { throw 'a ZIP64 archive' }
+            $file.Position = $start
+            for ($n = 0; $n -lt $count; $n++) {
+                if ($reader.ReadUInt32() -ne 0x02014b50) { throw 'not a ZIP directory entry' }
+                $file.Position += 12
+                $reader.ReadUInt32()
+                $file.Position += 4
+                $reader.ReadUInt32()
+                # The lengths of the name, the extra field, and the comment, which follow 12 more bytes.
+                $rest = [int]$reader.ReadUInt16() + [int]$reader.ReadUInt16() + [int]$reader.ReadUInt16()
+                $file.Position += 12 + $rest
+            }
+        } finally { $file.Dispose() }
+    }
+
     if ($PSVersionTable.PSVersion.Major -lt 6) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -287,10 +335,22 @@ function Install-AzOps {
 
         # The archive may hold only files and folders inside the install folder. An entry that climbs out
         # of it, or a marker of its own, could make the installer write somewhere else.
+        # Every entry is also read to its end first: .NET extracts an entry without comparing it with the CRC-32
+        # and the length the archive records, so a damaged archive would install.
         $names = @()
         try {
+            $recorded = @(Get-ZipRecords $zip)
             $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
-            try { $names = @($archive.Entries | ForEach-Object { $_.FullName }) } finally { $archive.Dispose() }
+            try {
+                $entries = @($archive.Entries)
+                if ($entries.Count * 2 -ne $recorded.Count) { throw 'the archive lists a different number of entries' }
+                for ($n = 0; $n -lt $entries.Count; $n++) {
+                    $content = $entries[$n].Open()
+                    try { $read = @(Get-Crc32 $content) } finally { $content.Dispose() }
+                    if ($read[0] -ne $recorded[2 * $n] -or $read[1] -ne $recorded[2 * $n + 1]) { throw "$($entries[$n].FullName) is damaged" }
+                    $names += $entries[$n].FullName
+                }
+            } finally { $archive.Dispose() }
         } catch { Fail 1 "couldn't extract $asset" }
         foreach ($entry in $names) {
             if ($entry -match '(^|[\\/])\.\.([\\/]|$)' -or $entry -match '^[\\/]' -or $entry -match ':') {

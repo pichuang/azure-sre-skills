@@ -16,8 +16,8 @@ public static class Requirements
     {
         "sh" or "pwsh" or "powershell" => Installer.Create(need) is not null || Required(need) ? null : $"{need} isn't on this machine",
         "wget" => Tools.Find("wget") is not null ? null : "wget isn't on this machine",
-        RealBuild => string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AZOPS_TEST_PUBLISH_DIR"))
-            ? "AZOPS_TEST_PUBLISH_DIR isn't set, so there's no published azops to install" : null,
+        RealBuild => string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AZOPS_TEST_PUBLISH_DIR")) && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AZOPS_TEST_RELEASE_DIR"))
+            ? "AZOPS_TEST_PUBLISH_DIR and AZOPS_TEST_RELEASE_DIR aren't set, so there's no published azops to install" : null,
         _ => throw new ArgumentException($"Unknown requirement {need}")
     };
 

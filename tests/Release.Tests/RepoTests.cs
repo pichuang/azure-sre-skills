@@ -32,7 +32,53 @@ public class RepoTests
         Assert.True(check > 0 && check < upload, "release.yml must read isDraft before it uploads");
         Assert.Contains("is already published", workflow);
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(workflow, "gh release create .*--draft"));
-        Assert.DoesNotContain("workflow_dispatch", workflow);
+    }
+
+    // The release workflow also runs as a rehearsal, for a pull request and by hand. Only its publish job may write
+    // to the repository or touch a release, and that job runs only for a v* tag.
+    [Fact]
+    public void OnlyThePublishJobOfTheReleaseWorkflowCanWrite()
+    {
+        var workflow = File.ReadAllText(Repo.Path(".github", "workflows", "release.yml"));
+        Assert.Contains("\npermissions: {}\n", workflow);
+        Assert.DoesNotContain("pull_request_target", workflow);
+        // A v* tag releases; a pull request that changes the release files, and a run started by hand, rehearse.
+        var triggers = workflow[workflow.IndexOf("\non:\n", StringComparison.Ordinal)..workflow.IndexOf("\npermissions:", StringComparison.Ordinal)];
+        Assert.Equal(["push", "workflow_dispatch", "pull_request"], System.Text.RegularExpressions.Regex.Matches(triggers, @"\n  ([a-z_]+):").Select(m => m.Groups[1].Value));
+        Assert.Contains("\n  push:\n    tags: ['v*']\n  workflow_dispatch:\n  pull_request:\n    paths:\n", triggers);
+        foreach (var path in new[] { ".github/workflows/release.yml", "scripts/**", "global.json", ".github/plugin/marketplace.json", ".github/plugins/azure-sre/plugin.json",
+            ".github/plugins/azure-sre/tools/azops/AzOps.csproj", ".github/plugins/azure-sre/tools/azops/build.ps1", ".github/plugins/azure-sre/tools/azops/build.sh" })
+            Assert.Contains($"\n      - {path}\n", triggers);
+        // The event is in the group: a rehearsal for the same ref must not replace a release that is waiting.
+        Assert.Contains("\nconcurrency:\n  group: release-${{ github.event_name }}-${{ github.ref }}\n", workflow);
+        Assert.Contains("\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", workflow);
+        var jobs = System.Text.RegularExpressions.Regex.Split(workflow[workflow.IndexOf("\njobs:\n", StringComparison.Ordinal)..], @"\n(?=  [a-z-]+:\n)")
+            .Skip(1).ToDictionary(j => j[..j.IndexOf(':')].Trim(), j => j);
+        Assert.Equal(["assets", "build", "install", "publish", "test"], jobs.Keys.Order());
+        foreach (var (name, job) in jobs)
+        {
+            var permissions = System.Text.RegularExpressions.Regex.Match(job, @"\n    permissions:\n((?:      .+\n)+)").Groups[1].Value;
+            Assert.True(permissions == (name == "publish" ? "      contents: write\n" : "      contents: read\n"), $"{name}: {permissions}");
+            Assert.True(name == "publish" || (!job.Contains("gh release") && !job.Contains("GH_TOKEN") && !job.Contains("github.token") && !job.Contains("secrets.")), name + " must not reach a release");
+        }
+        Assert.Contains("\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')\n", jobs["publish"]);
+        // The publish job attaches the files the install job installed, and waits for it.
+        Assert.Contains("\n    needs: [test, assets, install]\n", jobs["publish"]);
+        Assert.DoesNotContain("actions/checkout", jobs["publish"]);
+        // Before the assets are kept, the packager checks them and unzip, gzip, and tar test them, in that order.
+        var assets = jobs["assets"];
+        int At(string text) => assets.IndexOf(text, StringComparison.Ordinal) is var at and >= 0 ? at : throw new Xunit.Sdk.XunitException("the assets job lacks: " + text);
+        Assert.True(At("package-azops.cs -- --check dist --version $env:VERSION") < At("set -euo pipefail"));
+        Assert.True(At("set -euo pipefail") < At("unzip -tq \"$asset\"") && At("unzip -tq \"$asset\"") < At("gzip -t \"$asset\"") && At("gzip -t \"$asset\"") < At("tar -tzf \"$asset\" > /dev/null"));
+        Assert.True(At("tar -tzf \"$asset\" > /dev/null") < At("actions/upload-artifact@"));
+        Assert.Contains("for asset in dist/azops-*.zip; do", assets);
+        Assert.Contains("for asset in dist/azops-*.tar.gz; do", assets);
+        // The install job counts the installs that ran from the result file; a skipped test doesn't count as one.
+        Assert.Contains("--logger 'trx;LogFileName=install.trx'", jobs["install"]);
+        Assert.Contains("[int]$counters.passed -ne [int]$env:INSTALLS -or [int]$counters.failed -ne 0", jobs["install"]);
+        Assert.Matches(@"os: macos-latest, shells: 'sh', installs: 1 \}\n\s+- \{ os: ubuntu-latest, shells: 'sh', installs: 1 \}\n\s+- \{ os: windows-latest, shells: 'pwsh,powershell', installs: 2 \}", jobs["install"]);
+        foreach (var name in new[] { "install", "publish" })
+            Assert.Matches(@"actions/download-artifact@[0-9a-f]{40}[^\n]*\n        with:\n          name: release-assets\n", jobs[name]);
     }
 
     // The quick start says that there's nothing to download yet before it shows the commands, and

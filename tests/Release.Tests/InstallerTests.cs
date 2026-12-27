@@ -156,13 +156,16 @@ public abstract class InstallScenarios(string installer) : ScenarioBase(installe
     public void InstallsAndRunsARealBuild()
     {
         var i = Need();
-        // CI passes the build for its own RID; ScenarioFact skips this unless the installer matches the OS.
+        // CI passes the build for its own RID, and the release workflow the finished assets; ScenarioFact skips this
+        // unless the installer matches the OS.
         var rid = release.RealRid!;
         var c = i.NewCase(release, "real");
         c.Env["AZOPS_RELEASE_BASE_URL"] = release.RealReleases;
         c.Env["AZOPS_INSTALL_ARCH"] = rid.EndsWith("arm64", StringComparison.Ordinal) ? (i is PsInstaller ? "ARM64" : "arm64") : (i is PsInstaller ? "AMD64" : "x86_64");
         c.Env["AZOPS_INSTALL_OS"] = rid.StartsWith("linux-", StringComparison.Ordinal) ? "Linux" : i.DefaultOs;
-        Expect(i.Run(c), i, c, 0, $"Installed azops 0.0.0-test ({rid}) in {{dir}}");
+        Expect(i.Run(c), i, c, 0, $"Installed azops {release.RealVersion} ({rid}) in {{dir}}");
+        Assert.Equal(release.RealVersion, MarkerVersion(c));
+        Assert.Equal(release.RealVersion + "\n", File.ReadAllText(Path.Combine(c.InstallDir, "VERSION")));
         var help = Proc.Run(Path.Combine(c.CommandDir, i.ExeName), ["--help"]);
         Assert.True(help.ExitCode == 0 && help.Lines[0] == "Usage: azops <command> [options]", help.ToString());
     }

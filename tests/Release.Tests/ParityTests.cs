@@ -72,7 +72,7 @@ public class ParityTests
             .Select(m => m.Groups[1].Value + " " + Placeholders(m.Groups[2].Value)).Distinct().Order();
         var shErrors = Errors(sh, "die ([0-9]) \"((?:[^\"\\\\]|\\\\.)*)\"")
             // sh-only: musl, and the tools a Unix machine might lack.
-            .Where(e => !e.Contains("musl") && !e.Contains("SHA256 tool") && !e.Contains("curl is required"));
+            .Where(e => !e.Contains("musl") && !e.Contains("SHA256 tool") && !e.Contains("curl is required") && !e.Contains("gzip is required"));
         var psErrors = Errors(ps, "Fail ([0-9]) \"((?:[^\"`]|`.)*)\"").Concat(Errors(ps, "Fail ([0-9]) '([^']*)'"))
             // Windows-only: LOCALAPPDATA can be unset.
             .Where(e => !e.Contains("LOCALAPPDATA")).Distinct().Order();

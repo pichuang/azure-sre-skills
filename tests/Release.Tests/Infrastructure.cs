@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Net;
 using System.Text;
 
@@ -229,8 +231,11 @@ public sealed class ReleaseFixture : IDisposable
     public string RealReleases => Server.BaseUrl + "/real";
     // One home folder for every PowerShell under test, so that none of them reads or writes the real one.
     public string PowerShellHome => Directory.CreateDirectory(System.IO.Path.Combine(Work, "pshome")).FullName;
-    // Set when AZOPS_TEST_PUBLISH_DIR names a real publish directory. AZOPS_TEST_RID defaults to this host's RID.
+    // Set when AZOPS_TEST_PUBLISH_DIR names a real publish directory, or AZOPS_TEST_RELEASE_DIR a folder of finished
+    // release assets, which are then served as they are. AZOPS_TEST_RID defaults to this host's RID.
     public string? RealRid { get; }
+    // The version the real build installs as: AZOPS_TEST_RELEASE_VERSION for finished assets.
+    public string RealVersion { get; } = "0.0.0-test";
 
     private ReleaseFixture()
     {
@@ -257,9 +262,24 @@ public sealed class ReleaseFixture : IDisposable
         if (string.IsNullOrEmpty(rid))
             rid = (OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" : "linux") + "-" +
                 System.Runtime.InteropServices.RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant();
-        if (!string.IsNullOrEmpty(publish))
+        var finished = Environment.GetEnvironmentVariable("AZOPS_TEST_RELEASE_DIR");
+        if (!string.IsNullOrEmpty(finished))
         {
-            AzOpsPackager.Package(rid, publish, System.IO.Path.Combine(Work, "real", "latest", "download"), "0.0.0-test");
+            // dotnet test runs the tests from their build folder, so a relative path would name a folder there.
+            if (!System.IO.Path.IsPathFullyQualified(finished) || !Directory.Exists(finished))
+                throw new InvalidOperationException($"AZOPS_TEST_RELEASE_DIR must be the full path of a folder that exists; it is '{finished}'. In sh use \"$PWD/<folder>\", in PowerShell (Resolve-Path <folder>).Path.");
+            var version = Environment.GetEnvironmentVariable("AZOPS_TEST_RELEASE_VERSION");
+            if (string.IsNullOrEmpty(version))
+                throw new InvalidOperationException("AZOPS_TEST_RELEASE_DIR needs AZOPS_TEST_RELEASE_VERSION, the version the assets must install as");
+            var real = Directory.CreateDirectory(System.IO.Path.Combine(Work, "real", "latest", "download")).FullName;
+            foreach (var name in new[] { AzOpsPackager.AssetName(rid), AzOpsPackager.AssetName(rid) + ".sha256" })
+                File.Copy(System.IO.Path.Combine(finished, name), System.IO.Path.Combine(real, name));
+            RealRid = rid;
+            RealVersion = version.TrimStart('v');
+        }
+        else if (!string.IsNullOrEmpty(publish))
+        {
+            AzOpsPackager.Package(rid, publish, System.IO.Path.Combine(Work, "real", "latest", "download"), RealVersion);
             RealRid = rid;
         }
         Server = new FileServer(Work);
@@ -301,5 +321,75 @@ public sealed class ReleaseFixture : IDisposable
         Server.Dispose();
         try { Directory.Delete(Work, recursive: true); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+}
+
+// Hand-made archives for the tests.
+public static class TestArchives
+{
+    public static byte[] Zip(params (string Name, byte[] Content)[] entries)
+    {
+        var buffer = new MemoryStream();
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+            foreach (var (name, content) in entries)
+            {
+                // Stored, not compressed, so that Damaged can find the content.
+                using var stream = zip.CreateEntry(name, CompressionLevel.NoCompression).Open();
+                stream.Write(content);
+            }
+        return buffer.ToArray();
+    }
+
+    public static byte[] TarGz(params (string Name, byte[] Content)[] entries) =>
+        TarGz(0, [.. entries.Select(e => (e.Name, (byte[]?)e.Content, (string?)null))]);
+
+    // An entry with LinkTo is a symbolic link.
+    public static byte[] TarGz(int _, (string Name, byte[]? Content, string? LinkTo)[] entries, UnixFileMode mode = (UnixFileMode)0b111_101_101) =>
+        Gzip(Tar(entries, mode));
+
+    // A tar file without extended headers, so that each entry is one header block and its content.
+    public static byte[] Tar((string Name, byte[] Content)[] entries) =>
+        Tar([.. entries.Select(e => (e.Name, (byte[]?)e.Content, (string?)null))], (UnixFileMode)0b111_101_101, TarEntryFormat.Ustar);
+
+    private static byte[] Tar((string Name, byte[]? Content, string? LinkTo)[] entries, UnixFileMode mode, TarEntryFormat format = TarEntryFormat.Pax)
+    {
+        var buffer = new MemoryStream();
+        using (var tar = new TarWriter(buffer, format, leaveOpen: true))
+            foreach (var (name, content, linkTo) in entries)
+            {
+                TarEntry entry = format == TarEntryFormat.Pax
+                    ? new PaxTarEntry(linkTo is null ? TarEntryType.RegularFile : TarEntryType.SymbolicLink, name)
+                    : new UstarTarEntry(linkTo is null ? TarEntryType.RegularFile : TarEntryType.SymbolicLink, name);
+                if (linkTo is null)
+                {
+                    entry.DataStream = new MemoryStream(content!);
+                    entry.Mode = mode;
+                }
+                else
+                    entry.LinkName = linkTo;
+                tar.WriteEntry(entry);
+            }
+        return buffer.ToArray();
+    }
+
+    // Stored, not compressed, so that Damaged can find the content.
+    public static byte[] Gzip(byte[] content)
+    {
+        var buffer = new MemoryStream();
+        using (var gzip = new GZipStream(buffer, CompressionLevel.NoCompression, leaveOpen: true))
+            gzip.Write(content);
+        return buffer.ToArray();
+    }
+
+    // The same archive with "test-content" changed to "bad!-content" in the one file that holds it. Nothing else
+    // changes, so the checksum the archive recorded for that content no longer matches.
+    public static byte[] Damaged(byte[] archive)
+    {
+        var at = archive.AsSpan().IndexOf("test-content"u8);
+        if (at < 0 || archive.AsSpan(at + 1).IndexOf("test-content"u8) >= 0)
+            throw new InvalidOperationException("The archive must hold test-content exactly once, stored without compression");
+        var damaged = (byte[])archive.Clone();
+        "bad!"u8.CopyTo(damaged.AsSpan(at));
+        return damaged;
     }
 }

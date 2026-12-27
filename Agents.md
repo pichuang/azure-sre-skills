@@ -63,7 +63,50 @@ dotnet test tests/Release.Tests -c Release
 
 Version numbers follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). While the version is `0.y.z`, bump MINOR for new skills or changes that break how people install or call the plugin, and PATCH for fixes and documentation.
 
+The release workflow (`.github/workflows/release.yml`) builds `azops` for every supported runtime identifier, packages and checks the assets, installs them from a local server on macOS, Linux, and Windows, and starts the installed `azops`. A `v*` tag also attaches the assets to a draft release. Every other run is a rehearsal: it does the same work and keeps the assets as the workflow artifact `release-assets`, and it can't write to a tag or a release.
+
+### Prepare
+
 1. Set the same version in `.github/plugins/azure-sre/plugin.json` and in the `azure-sre` entry of `.github/plugin/marketplace.json`.
 2. Rename the `Unreleased` heading in `.github/plugins/azure-sre/CHANGELOG.md` to the version.
-3. After the change is on `main`, tag it `v<version>` and push the tag. The release workflow checks that the tag matches both version fields, builds `azops` for every supported runtime identifier, and attaches the archives, their `.sha256` files, `SHA256SUMS`, and the offline package to a draft release.
-4. Replace the draft's notes with the changelog entry and publish the release. `scripts/install.sh` and `scripts/install.ps1` install the latest published release. The workflow stops if the tag's release is already published, so to replace assets, publish a new version.
+3. Open a pull request with these changes. Changing `plugin.json` starts a rehearsal on the pull request.
+
+### Rehearse
+
+A rehearsal runs for a pull request that changes the release workflow, `scripts/`, `global.json`, the two version files, `AzOps.csproj`, `build.ps1`, or `build.sh`. To rehearse a commit that is already on `main`, start the workflow by hand:
+
+```text
+gh workflow run release.yml --ref main
+```
+
+A rehearsal passes when every job except `publish` is green; `publish` is skipped. To install the rehearsed assets on your own machine, download them and run the install test against them. The test serves the files from `127.0.0.1`, runs the installer for your OS, and starts the installed `azops`:
+
+```bash
+gh run download <run-id> -n release-assets -D dist
+AZOPS_TEST_RELEASE_DIR="$PWD/dist" AZOPS_TEST_RELEASE_VERSION=v<version> dotnet test tests/Release.Tests -c Release --filter FullyQualifiedName~InstallsAndRunsARealBuild
+```
+
+```powershell
+gh run download <run-id> -n release-assets -D dist
+$env:AZOPS_TEST_RELEASE_DIR = (Resolve-Path ./dist).Path
+$env:AZOPS_TEST_RELEASE_VERSION = 'v<version>'
+dotnet test tests/Release.Tests -c Release --filter FullyQualifiedName~InstallsAndRunsARealBuild
+```
+
+`AZOPS_TEST_RELEASE_DIR` must be a full path: the tests run from their build folder, so they stop when the path is relative. One test passes for each installer your OS has; the others are reported as skipped.
+
+### Release
+
+1. Merge the pull request. Check that the rehearsal for the merged commit passed, or start one by hand and wait for it.
+2. Tag that commit on `main` as `v<version>` and push the tag. The workflow checks that the tag matches both version fields, then runs the same jobs as the rehearsal and attaches the archives, their `.sha256` files, `SHA256SUMS`, and the offline package to a draft release.
+3. Check the draft: it has an archive and a `.sha256` file for each of the six runtime identifiers, `SHA256SUMS`, and the offline package with its `.sha256` file, and the workflow run is green.
+4. Replace the draft's notes with the changelog entry and publish the release. `scripts/install.sh` and `scripts/install.ps1` install the latest published release.
+5. Install from the published release on one machine with the command in `README.md`, and run `azops --help`.
+
+### When a release fails
+
+- **A job fails before `publish`.** Nothing was written. If the cause is the runner or the network, run the failed jobs again. If the cause is in the repository, fix it on `main` and release the next PATCH version. Don't move the tag to another commit.
+- **The draft is wrong.** Delete the draft, fix the cause on `main`, and release the next PATCH version. A second run for the same tag replaces the assets of a draft, so running the workflow again is enough when only an upload failed.
+- **A published release is wrong.** Publish a new version. The workflow never changes a published release: it stops when the tag's release is already published.
+- **`package-azops.cs --check` reports a problem.** It names the asset and what is wrong with it, such as an entry whose checksum doesn't match, a missing `VERSION`, or an executable built for another platform. Fix the build or the packager; don't edit an archive or its `.sha256` file by hand.
+- **Packaging stops because a file names a folder of the build machine.** A Release build maps the project folder away with `PathMap` in `AzOps.csproj`. Find what recorded the path and map it there.
