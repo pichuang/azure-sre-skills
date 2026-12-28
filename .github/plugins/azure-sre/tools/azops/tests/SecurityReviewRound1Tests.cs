@@ -680,15 +680,15 @@ public class SecurityReviewRound1Tests
     {
         static string NoRole(int n, string? role) => JsonSerializer.Serialize(new
         {
-            id = $"{Sec.Vm}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-{n:000000000000}",
+            id = $"{Sec.Vm}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-{n:000000000000}", type = "Microsoft.Authorization/roleAssignments",
             properties = new Dictionary<string, object?> { ["scope"] = Sec.Vm, ["principalType"] = "User", ["roleDefinitionId"] = role }
         });
         var azure = new SecAzure
         {
             On = (source, _, _) => source != "roles" ? null : Sec.List([Sec.Role(1, Sec.Vm, role: Sec.Owner), Sec.Role(2, Sec.Vm), NoRole(3, null), NoRole(4, ""),
                 NoRole(5, "/providers/Microsoft.Authorization/roleDefinitions/"), NoRole(6, "not an id"),
-                $$"""{"id":"{{Sec.Vm}}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-000000000007","properties":{"scope":"{{Sec.Vm}}","principalType":"User"} }""",
-                $$"""{"id":"{{Sec.Vm}}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-000000000008","properties":{"scope":"{{Sec.Vm}}","principalType":"User","roleDefinitionId":42} }"""])
+                $$"""{"id":"{{Sec.Vm}}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-000000000007","type":"Microsoft.Authorization/roleAssignments","properties":{"scope":"{{Sec.Vm}}","principalType":"User"} }""",
+                $$"""{"id":"{{Sec.Vm}}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-000000000008","type":"Microsoft.Authorization/roleAssignments","properties":{"scope":"{{Sec.Vm}}","principalType":"User","roleDefinitionId":42} }"""])
         };
         var run = await azure.RunAsync(json: true);
         var roles = run.Json().GetProperty("security").GetProperty("roleAssignments");

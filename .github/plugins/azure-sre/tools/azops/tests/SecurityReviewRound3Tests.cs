@@ -112,11 +112,14 @@ public class SecurityReviewRound3Tests
                 return source is "definition" ? null : source == "roles" ? Sec.List(rows) : Sec.Graph(rows);
             }
         };
-        // A row that is not an object is not a row of the list at all: the reader then takes the whole reply of that
-        // source as failed, as it does for any reply of the wrong shape, and the source is listed under Not checked.
-        // A row that is an object with fields of the wrong kind stays a row, and the good row next to it is used.
-        var failed = !row.StartsWith('{');
-        bool Kept(string source) => source != bad || !failed;
+        // A row that is not an object is not a row of the list: it is counted, and the good row next to it is used.
+        // A row of the three sources that are asked about one resource is used only when it names that resource, so a
+        // row that does not is counted too. Either way the source is then not Complete, and what was read stays.
+        // Defender plans and role assignments have no resource to name: an object with fields of the wrong kind stays a row.
+        // A role assignment whose scope is a text is used only when its ID and type are those of an assignment at that scope.
+        var unused = !row.StartsWith('{') || bad is "assessments" or "alerts" or "policy" || (bad == "roles" && row.Contains("\"scope\":\"///\""));
+        // The numbers of a role list that was read to the end are given, of the rows that were used; the others are counted apart.
+        bool Kept(string source) => true;
         foreach (var json in new[] { true, false })
         {
             var run = await azure.RunAsync(json);
@@ -131,13 +134,16 @@ public class SecurityReviewRound3Tests
                 continue;
             }
             var security = run.Json().GetProperty("security");
-            Assert.Equal(failed ? "Partial" : "Complete", security.GetProperty("status").GetString());
+            Assert.Equal(unused ? "Partial" : "Complete", security.GetProperty("status").GetString());
             if (Kept("assessments"))
                 Assert.Contains(security.GetProperty("findings").EnumerateArray(), f => f.GetProperty("name").GetString() == Risk && f.GetProperty("class").GetString() == "ConfirmedRisk");
             if (Kept("roles"))
                 Assert.Equal((1, 1), (security.GetProperty("roleAssignments").GetProperty("resource").GetInt32(), security.GetProperty("roleAssignments").GetProperty("owner").GetInt32()));
             foreach (var (source, kind) in new[] { ("plans", "DefenderPlans"), ("assessments", "DefenderAssessments"), ("alerts", "DefenderAlerts"), ("policy", "PolicyStates"), ("roles", "RoleAssignments") })
-                Assert.Equal(Kept(source) ? "Complete" : "Failed", SecAzure.SourceOf(run, kind).GetProperty("state").GetString());
+            {
+                Assert.Equal(source == bad && unused ? "RowsNotUsed" : "Complete", SecAzure.SourceOf(run, kind).GetProperty("state").GetString());
+                Assert.Equal(source == bad && unused ? 1 : 0, SecAzure.SourceOf(run, kind).GetProperty("notUsed").GetInt32());
+            }
         }
     }
 

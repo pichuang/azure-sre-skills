@@ -316,7 +316,7 @@ public partial class TriageTests
     public void EveryEmbeddedQueryLoadsAndRefusesUnboundParameters()
     {
         var names = Kql.Names.ToArray();
-        Assert.Equal(21, names.Length);
+        Assert.Equal(26, names.Length);
         foreach (var name in names)
         {
             var template = Kql.Template(name);

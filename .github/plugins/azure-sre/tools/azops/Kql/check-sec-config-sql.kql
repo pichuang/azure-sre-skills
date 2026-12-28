@@ -1,0 +1,14 @@
+// Resource Graph. The row of an Azure SQL logical server, with the fields the setting checks read and nothing
+// else. Of the Microsoft Entra administrator only the type and whether an object ID is present are returned:
+// the login name and the object ID are not. Resource Graph returns that computed value as 1 or 0.
+// params: id (lowercase string literal)
+resources
+| where type =~ 'microsoft.sql/servers'
+| where tolower(id) == {{id}}
+| project id, type = tolower(type), resourceKind = tostring(kind),
+          publicNetworkAccess = properties.publicNetworkAccess,
+          minimalTlsVersion = properties.minimalTlsVersion,
+          administratorType = properties.administrators.administratorType,
+          hasAdministratorSid = isnotempty(tostring(properties.administrators.sid)),
+          azureADOnlyAuthentication = properties.administrators.azureADOnlyAuthentication
+| order by id asc

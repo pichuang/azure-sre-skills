@@ -43,7 +43,7 @@ Security
   Not listed: 6 items (Defender Low 4, policy state NonCompliant 2). The JSON output has every item; in the portal, filter Defender for Cloud recommendations and Policy compliance to this resource.
   Confirmed means the record or the setting is as stated and its severity is High or Critical. It does not mean an attack is possible.
   Not checked
-  - Settings of this resource type (this version has no setting checks): NotSupported. azops has no check for this.
+  - Settings of this resource type (azops has no setting checks for this type): NotSupported. azops has no check for this.
   - Group members, eligible (PIM) assignments and deny assignments: NotRead. azops does not read this.
   - A Defender plan set on the resource itself: NotRead. azops does not read this.
   Role assignments at or above this scope
@@ -84,7 +84,7 @@ The 資安檢查 part of the answer:
 > 「確認」是指紀錄如上所述，而且嚴重度是 High 或 Critical；不代表可以被攻擊。
 >
 > 未檢查
-> - 這類資源的設定：這一版沒有設定檢查（NotSupported）。
+> - 這類資源的設定：azops 對這個資源類型沒有設定檢查（NotSupported）。
 > - 群組成員、PIM 的合格指派、deny assignment：azops 不讀（NotRead）。
 > - 資源本身的 Defender 方案設定：azops 不讀（NotRead）。
 >
@@ -92,12 +92,12 @@ The 資安檢查 part of the answer:
 
 ## Example 2: a sign-in that can read almost nothing (synthetic data)
 
-Synthetic data: a storage account. The four Resource Graph queries (plan settings, assessments, alerts, policy states) return no rows, and the read of role assignments is denied. The exit code is 0 and the first line of the report is `Complete`, because the health reads finished; the security part has its own first line.
+Synthetic data: a storage account. The four general Resource Graph queries (plan settings, assessments, alerts, policy states) return no rows, and the read of role assignments is denied. The fifth query returns the account's own row: `allowSharedKeyAccess` is `true`, and the fields of S1 to S4 hold known values that meet no rule. The exit code is 0 and the first line of the report is `Complete`, because the health reads finished; the security part has its own first line.
 
 ```text
 Conclusion (the two lines azops adds)
   This conclusion covers availability and operations only.
-  Security: confirmed risk items 0; items that need confirmation 0; entries under Not checked 7. See Security.
+  Security: confirmed risk items 0; items that need confirmation 1; entries under Not checked 6. See Security.
 
 Security
   Security: Partial (1 source denied; 4 sources returned no data)
@@ -108,27 +108,35 @@ Security
   - Defender alerts: ZeroRows, 0 rows in 1 page. No data was returned; the cause can be a missing permission, data that does not exist yet or data that was removed, and azops can't tell which.
   - Policy states: ZeroRows, 0 rows in 1 page. No data was returned; the cause can be a missing permission, data that does not exist yet or data that was removed, and azops can't tell which.
   - Role assignments at or above this scope: Denied (HTTP 403, AuthorizationFailed), 0 rows in 0 pages. The service refused the read.
+  - Settings of the resource (Resource Graph): Complete, 1 row in 1 page.
   - Defender and Policy data is not real time. Each item gives the time its status last changed; everything here was read at 2026-01-15 10:00:00.
   Defender alerts
   - No alert record was returned that matches this resource by Azure resource ID (period 7d). That does not mean there is no alert related to this resource.
   Confirmed risk: no item to list. That is not a finding of no risk; see Coverage and Not checked.
-  Needs confirmation: no item to list. That is not a finding of no risk; see Coverage and Not checked.
+  Needs confirmation (1 item, all listed)
+  1. Setting check S5 "Storage accounts should prevent shared key access" [Medium]
+     Setting read this time (2026-01-15 10:00:00): allowSharedKeyAccess = true. It meets the condition of the rule.
+  Checked, none found
+  - The setting read this time does not meet the condition of S1 "Secure transfer to storage accounts should be enabled" (supportsHttpsTrafficOnly = true). That is not Defender's verdict.
+  - The setting read this time does not meet the condition of S2 "Storage account public access should be disallowed" (allowBlobPublicAccess = false). That is not Defender's verdict.
+  - The setting read this time does not meet the condition of S3 "Storage accounts should restrict network access using virtual network rules" (publicNetworkAccess = Enabled; networkAcls.defaultAction = Deny; networkAcls.ipRules (count) = 2; networkAcls.virtualNetworkRules (count) = 1; networkAcls.bypass = AzureServices). That is not Defender's verdict.
+  - The setting read this time does not meet the condition of S4 "Storage accounts should have the specified minimum TLS version" (minimumTlsVersion = TLS1_2). That is not Defender's verdict.
   Not checked
   - Defender plan settings: ZeroRows. No data was returned; the cause can be a missing permission, data that does not exist yet or data that was removed, and azops can't tell which.
   - Defender assessments: ZeroRows. No data was returned; the cause can be a missing permission, data that does not exist yet or data that was removed, and azops can't tell which.
   - Policy states: ZeroRows. No data was returned; the cause can be a missing permission, data that does not exist yet or data that was removed, and azops can't tell which.
   - Role assignments at or above this scope: Denied (HTTP 403, AuthorizationFailed). The service refused the read.
-  - Settings of this resource type (this version has no setting checks): NotSupported. azops has no check for this.
   - Group members, eligible (PIM) assignments and deny assignments: NotRead. azops does not read this.
   - A Defender plan set on the resource itself: NotRead. azops does not read this.
   Role assignments at or above this scope
   - Not read; see Not checked. No number is given, because none is known.
 
 Next steps (the lines azops adds)
+  - Security: review the items under Security in Microsoft Defender for Cloud (Recommendations) and in Azure Policy (Compliance), filtered to this resource.
   - Security: some sources were denied or returned no data. A subscription administrator can say whether this sign-in has Reader or Security Reader on the subscription; then run the check again.
 ```
 
-How the numbers add up: 5 sources = 1 denied + 4 with no data. 7 entries under `Not checked` = 3 sources with no data + 1 denied + 3 that this version never reads. Alerts with no rows get their own sentence and aren't an entry there.
+How the numbers add up: 6 sources = 1 denied + 4 with no data + 1 complete (the account's own row). 6 entries under `Not checked` = 3 sources with no data + 1 denied + 2 that `azops` never reads. Alerts with no rows get their own sentence and aren't an entry there. 5 setting checks = 1 hit (S5, Medium, so it needs confirmation) + 4 under `Checked, none found`. A storage account has setting checks, so there is no entry that says the type has none.
 
 The 資安檢查 part of the answer:
 
@@ -136,28 +144,32 @@ The 資安檢查 part of the answer:
 >
 > 資安檢查不完整（Partial）：1 個來源被拒絕，4 個來源沒有回傳資料。
 >
-> 涵蓋範圍：Defender 方案設定、Defender 評估、Defender 告警、原則狀態都沒有回傳資料（ZeroRows）；可能是沒有權限、資料尚未產生或已被移除，azops 無法區分。角色指派被拒絕（HTTP 403，AuthorizationFailed）。
+> 涵蓋範圍：Defender 方案設定、Defender 評估、Defender 告警、原則狀態都沒有回傳資料（ZeroRows）；可能是沒有權限、資料尚未產生或已被移除，azops 無法區分。角色指派被拒絕（HTTP 403，AuthorizationFailed）。資源本身的設定讀到了（Resource Graph，1 列）。
 >
 > Defender 告警：沒有回傳以 Azure 資源 ID 比對得到此資源的告警紀錄（期間 7 天）。這不代表沒有與此資源有關的告警。
 >
-> 確認的風險：沒有可列的項目。需要確認：沒有可列的項目。多數來源沒有讀到，這不代表沒有風險。
+> 確認的風險：沒有可列的項目。多數來源沒有讀到，這不代表沒有風險。
+>
+> 需要確認（1 項，全部列出）
+> 1. 設定檢查 S5「Storage accounts should prevent shared key access」［Medium］ 這次讀到的設定：`allowSharedKeyAccess` 是 `true`，符合規則的條件。
+>
+> 已檢查、沒有命中：這次讀到的設定不符合 S1（`supportsHttpsTrafficOnly` 是 `true`）、S2（`allowBlobPublicAccess` 是 `false`）、S3（`publicNetworkAccess` 是 `Enabled`、`networkAcls.defaultAction` 是 `Deny`；IP 規則 2 筆、虛擬網路規則 1 筆、bypass 是 `AzureServices`）、S4（`minimumTlsVersion` 是 `TLS1_2`）的條件。這是 azops 讀設定的結果，不是 Defender 的判定。
 >
 > 未檢查
 > - Defender 方案設定、Defender 評估、原則狀態：沒有回傳資料（ZeroRows）。
 > - 在此範圍以上的角色指派：被拒絕（HTTP 403，AuthorizationFailed）；沒有筆數可以報告。
-> - 這類資源的設定：這一版沒有設定檢查（NotSupported）。
 > - 群組成員、PIM 的合格指派、deny assignment，以及資源本身的 Defender 方案設定：azops 不讀（NotRead）。
 
 Under 下一步, after the health steps: 請訂用帳戶管理員確認這個登入身分在訂用帳戶層是否有 Reader 或 Security Reader，再執行一次 `/az-check`。
 
 ## Example 3: a key vault where the plan is Free (synthetic data)
 
-Synthetic data: the subscription's plan setting for key vaults is Free. Defender returned 6 assessments (1 unhealthy, Medium; 4 healthy; 1 not applicable). 8 policy states: 7 compliant and 1 not compliant, for the same policy definition as the unhealthy assessment. No alert matched the resource. 7 role assignments.
+Synthetic data: the subscription's plan setting for key vaults is Free. Defender returned 6 assessments (1 unhealthy, Medium; 4 healthy; 1 not applicable). 8 policy states: 7 compliant and 1 not compliant, for the same policy definition as the unhealthy assessment. No alert matched the resource. 7 role assignments. The unhealthy assessment has the assessment key of rule K1 and is the only row with it. The vault's own row came back without `enablePurgeProtection`; the fields of K2, K3, and K4 hold known values that meet no rule, and the list of diagnostic settings was read to the end and has an enabled `AuditEvent` log.
 
 ```text
 Conclusion (the two lines azops adds)
   This conclusion covers availability and operations only.
-  Security: confirmed risk items 0; items that need confirmation 2; entries under Not checked 3. See Security.
+  Security: confirmed risk items 0; items that need confirmation 2; entries under Not checked 2. See Security.
 
 Security
   Security: Complete (reads finished; 1 source returned no data)
@@ -168,6 +180,8 @@ Security
   - Defender alerts: ZeroRows, 0 rows in 1 page. No data was returned; the cause can be a missing permission, data that does not exist yet or data that was removed, and azops can't tell which.
   - Policy states: Complete, 8 rows in 1 page.
   - Role assignments at or above this scope: Complete, 7 rows in 1 page.
+  - Settings of the resource (Resource Graph): Complete, 1 row in 1 page.
+  - Diagnostic settings of the key vault: Complete, 1 row in 1 page.
   - Assessment rows by status: Unhealthy 1, Healthy 4, NotApplicable 1, Unrecognized 0.
   - Policy state rows by value: NonCompliant 1, Compliant 7, Conflict 0, Exempt 0, Unknown 0, Error 0, Protected 0, Unrecognized 0. Only Compliant counts as compliant.
   - Subscription-level Defender plan settings that were read: 1 Standard, 1 Free, 0 not recognized. The plan for this resource type (KeyVaults) is Free. A plan setting is not evidence that assessments or alerts exist or can be read, and a setting on the resource itself can differ.
@@ -176,14 +190,18 @@ Security
   - No alert record was returned that matches this resource by Azure resource ID (period 7d). That does not mean there is no alert related to this resource.
   Confirmed risk: no item to list. That is not a finding of no risk; see Coverage and Not checked.
   Needs confirmation (2 items, all listed)
-  1. "Key vaults should have purge protection enabled" [Medium]
-     Defender verdict: Unhealthy; status last changed 2026-01-02 08:00:00; read 2026-01-15 10:00:00.
-     A Defender assessment and a policy state name the same policy definition. They are listed as two items.
+  1. Setting check K1 "Key vaults should have deletion protection enabled" [Medium]
+     Setting read this time (2026-01-15 10:00:00): enablePurgeProtection = NotReturned; enableSoftDelete = true. azops read no value for purge protection, so this is not a confirmed setting. The field can't be set to false and purge protection is off by default (Key Vault documentation); a vault with it off came back without the field when azops was tested. So it is probably off. To confirm: in the portal, open the key vault > Properties > Purge protection, or run: az keyvault show --name <vault-name> --query properties.enablePurgeProtection
+     Defender verdict for "Key vaults should have deletion protection enabled": Unhealthy; status last changed 2026-01-02 08:00:00; read 2026-01-15 10:00:00.
   2. Policy state NonCompliant, definition "Key vaults should have deletion protection enabled" [no severity]
      Policy state: NonCompliant; assignment "example-assignment"; evaluated 2026-01-14 08:00:00; read 2026-01-15 10:00:00.
      A Defender assessment and a policy state name the same policy definition. They are listed as two items.
+  Checked, none found
+  - The setting read this time does not meet the condition of K2 "Key vaults should have soft delete enabled" (enableSoftDelete = true). That is not Defender's verdict.
+  - The setting read this time does not meet the condition of K3 "Firewall should be enabled on Key Vault" (publicNetworkAccess = Enabled; networkAcls.defaultAction = Deny; networkAcls.ipRules (count) = 1; networkAcls.virtualNetworkRules (count) = 0). That is not Defender's verdict.
+  - The setting read this time does not meet the condition of K4 "Role-Based Access Control should be used on Azure Keyvault Services (AKV)" (enableRbacAuthorization = true; accessPolicies (count) = 0). That is not Defender's verdict.
+  - The setting read this time does not meet the condition of K5 "Diagnostic logs in Key Vault should be enabled" (enabled audit log = found). That is not Defender's verdict.
   Not checked
-  - Settings of this resource type (this version has no setting checks): NotSupported. azops has no check for this.
   - Group members, eligible (PIM) assignments and deny assignments: NotRead. azops does not read this.
   - A Defender plan set on the resource itself: NotRead. azops does not read this.
   Role assignments at or above this scope
@@ -197,7 +215,10 @@ How the numbers add up:
 
 - 6 assessments = 1 unhealthy + 4 healthy + 1 not applicable. One is unhealthy, so there is no sentence that says none is.
 - 8 policy states = 7 compliant + 1 not compliant.
-- 2 items need confirmation = 1 Defender + 1 policy state. They name the same policy definition and stay two items.
+- 2 items need confirmation = 1 setting check merged with Defender's assessment + 1 policy state. The two name the same policy definition and stay two items.
+- K1: the vault's row was read and holds `enableSoftDelete`, but no `enablePurgeProtection`. `azops` read no value, so it doesn't call the setting a hit. It says the field is probably off and how to confirm. The unhealthy assessment has K1's key and is the only row with it, so the two are one item, with Defender's verdict as the second line. Without that assessment, K1 would still be one item under `Needs confirmation`; with a healthy one, the item would show Defender's status as a note.
+- 5 setting checks = K1 (needs confirmation) + 4 under `Checked, none found` (K2, K3, K4, K5).
+- 7 sources = 6 complete + 1 with no data (alerts).
 - The policy definition is built in, so its own name is a GUID and is masked. Item 2 shows the display name `azops` read for it. Had that read failed, the item would read `Policy state NonCompliant; the name of the definition is masked or can't be shown, and its display name was not read. It is item 2 of this report.`
 - 7 role assignments = 3 + 3 + 1 + 0 by scope = 2 + 2 + 3 by principal type.
 
@@ -214,13 +235,18 @@ The 資安檢查 part of the answer:
 > 確認的風險：沒有可列的項目。這不代表沒有風險。
 >
 > 需要確認（2 項，全部列出）
-> 1. 「Key vaults should have purge protection enabled」［Medium］ Defender 的判定：不健康，狀態上次改變於 2026-01-02 08:00:00。
+> 1. 設定檢查 K1「Key vaults should have deletion protection enabled」［Medium］ 這次讀設定時 `enablePurgeProtection` 沒有回傳（`enableSoftDelete` 是 `true`），azops 沒有讀到值，所以不是確認的設定。這個欄位不能設成 false，清除保護預設關閉，所以很可能沒開。確認方式：入口網站的金鑰保存庫 > Properties > Purge protection，或執行 `az keyvault show --name <vault-name> --query properties.enablePurgeProtection`。Defender 的判定：不健康，狀態上次改變於 2026-01-02 08:00:00。
 > 2. 原則狀態不合規：定義「Key vaults should have deletion protection enabled」，指派「example-assignment」，2026-01-14 08:00:00 評估。與第 1 項是同一個原則定義，兩者各自列出。
 >
+> 已檢查、沒有命中：這次讀到的設定不符合 K2（`enableSoftDelete` 是 `true`）、K3（`publicNetworkAccess` 是 `Enabled`、`networkAcls.defaultAction` 是 `Deny`；IP 規則 1 筆、虛擬網路規則 0 筆）、K4（`enableRbacAuthorization` 是 `true`；存取原則 0 筆）、K5（有啟用的稽核記錄）的條件。這是 azops 讀設定的結果，不是 Defender 的判定。
+>
 > 未檢查
-> - 這類資源的設定：這一版沒有設定檢查（NotSupported）。
 > - 群組成員、PIM 的合格指派、deny assignment，以及資源本身的 Defender 方案設定：azops 不讀（NotRead）。
 >
 > 在此範圍以上的角色指派：7 筆（根 0、管理群組 3、訂用帳戶 3、資源群組 1、資源 0）；主體型別為使用者 2、群組 2、服務主體 3。內建高權限角色：Owner 2、Contributor 1；角色未識別 0。這不是「誰能存取」的完整清單。
 
 The answer doesn't suggest turning on a paid plan, and it doesn't conclude from Free that alerts were or weren't produced.
+
+**The first line when a setting check was not made (synthetic data).** For a SQL server whose reads all finished, the first line under `Security` can be `Security: Complete (reads finished; 1 source returned no data; 1 setting check not checked)`. The reads are complete and one check, SQL auditing, was still not made, because azops never reads it. The answer starts with both facts:
+
+> 資安檢查：讀取完成（Complete），1 個來源沒有回傳資料；另有 1 項設定檢查沒有執行（SQL 稽核 Q5，azops 不讀取這項設定）。確認方式：入口網站的 SQL 伺服器 > Security > Auditing。讀取完成不代表每一項都檢查過。

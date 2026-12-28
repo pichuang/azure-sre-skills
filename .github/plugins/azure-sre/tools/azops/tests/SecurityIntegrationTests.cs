@@ -91,7 +91,8 @@ public class SecurityIntegrationTests
     {
         var names = typeof(Kql).Assembly.GetManifestResourceNames().Select(n => Regex.Match(n, @"(check-sec-[a-z-]+)\.kql$")).Where(m => m.Success)
             .Select(m => m.Groups[1].Value).Order().ToArray();
-        Assert.Equal(["check-sec-alerts", "check-sec-assessments", "check-sec-policy", "check-sec-pricings"], names);
+        Assert.Equal(["check-sec-alerts", "check-sec-assessments", "check-sec-config-keyvault", "check-sec-config-sql", "check-sec-config-storage", "check-sec-config-web", "check-sec-config-webconfig",
+            "check-sec-policy", "check-sec-pricings"], names);
         foreach (var name in names)
         {
             var text = name switch
@@ -103,6 +104,8 @@ public class SecurityIntegrationTests
             // "properties" is always followed by a field name; the whole bag is never projected.
             Assert.DoesNotMatch(@"\bproperties\b(?!\.[A-Za-z])", text);
             Assert.DoesNotMatch(@"(?i)customData|userData|adminPassword|protectedSettings|appSettings|connectionString|ExtendedProperties|Entities|additionalData|description|remediation", text);
+            // Nothing that is a secret, an address or the name of a person: keys, the site configuration, the rules themselves, the administrator's login.
+            Assert.DoesNotMatch(@"(?i)keys?|secret|password|siteConfig|administrators\.login|administratorLogin|ipRules(?!\))|virtualNetworkRules(?!\))|accessPolicies(?!\))|tenantId|principalId|vaultUri|primaryEndpoints", text);
             Assert.DoesNotMatch(@"(?i)\b(top|take|limit|summarize|sample|distinct)\b", text);
             Assert.Matches(@"\| order by id asc(,| *$)", text.Split('\n')[^1]);
             Assert.Equal(1, Regex.Count(text, @"\| project "));
@@ -348,7 +351,8 @@ public class SecurityIntegrationTests
         {
             var bad = new SecAzure { On = (source, _, _) => source == "alerts" ? RecordingHandler.Ok(body) : null };
             var result = await bad.RunAsync(json: true);
-            Assert.Equal("Failed", State(result, "DefenderAlerts"));
+            // A row that is not an object is counted and not used; the reply then can't prove that it is whole.
+            Assert.Equal(body.Contains("\"data\":[\"text\"]") || body.Contains("[[1,2]]") ? "PagingIncomplete" : "Failed", State(result, "DefenderAlerts"));
             Assert.Equal("Partial", Status(result));
             Assert.Equal(0, result.Exit);
         }

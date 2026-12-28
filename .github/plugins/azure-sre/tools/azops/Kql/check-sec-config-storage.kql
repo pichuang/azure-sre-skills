@@ -1,0 +1,18 @@
+// Resource Graph. The storage account's own row, with the fields the setting checks read and nothing else.
+// A field is projected as it is stored, so a missing field stays missing and is never given a default.
+// Network rules are counted here: no address and no subnet ID is returned. No key is read.
+// params: id (lowercase string literal)
+resources
+| where type =~ 'microsoft.storage/storageaccounts'
+| where tolower(id) == {{id}}
+| project id, type = tolower(type), resourceKind = tostring(kind),
+          supportsHttpsTrafficOnly = properties.supportsHttpsTrafficOnly,
+          allowBlobPublicAccess = properties.allowBlobPublicAccess,
+          publicNetworkAccess = properties.publicNetworkAccess,
+          defaultAction = properties.networkAcls.defaultAction,
+          ipRuleCount = array_length(properties.networkAcls.ipRules),
+          virtualNetworkRuleCount = array_length(properties.networkAcls.virtualNetworkRules),
+          bypass = properties.networkAcls.bypass,
+          minimumTlsVersion = properties.minimumTlsVersion,
+          allowSharedKeyAccess = properties.allowSharedKeyAccess
+| order by id asc

@@ -215,6 +215,75 @@ internal ref struct SafeLine
     public string Build() => text.ToString();
 }
 
+/// <summary>
+/// Copies an object and keeps only the named fields. A path is the names from the top, joined by dots; "name[]"
+/// goes into each object of an array. A field is kept only when it is a text, a number, a boolean or null: an
+/// object or an array at the end of a path is dropped. So a reply can't bring anything that was not asked for.
+/// </summary>
+internal static class FieldAllowList
+{
+    private sealed class Node
+    {
+        public Dictionary<string, Node> Children { get; } = new(StringComparer.Ordinal);
+        public bool Array { get; set; }
+    }
+
+    public static JsonElement Keep(JsonElement value, IReadOnlyList<string> paths)
+    {
+        var root = new Node();
+        foreach (var path in paths)
+        {
+            var node = root;
+            foreach (var part in path.Split('.'))
+            {
+                var array = part.EndsWith("[]", StringComparison.Ordinal);
+                var name = array ? part[..^2] : part;
+                if (!node.Children.TryGetValue(name, out var next))
+                    node.Children[name] = next = new Node();
+                next.Array |= array;
+                node = next;
+            }
+        }
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+            Write(writer, value, root);
+        using var document = JsonDocument.Parse(stream.ToArray());
+        return document.RootElement.Clone();
+    }
+
+    private static void Write(Utf8JsonWriter writer, JsonElement value, Node node)
+    {
+        writer.WriteStartObject();
+        if (value.ValueKind == JsonValueKind.Object)
+            foreach (var (name, child) in node.Children)
+            {
+                if (!value.TryGetProperty(name, out var field))
+                    continue;
+                if (child.Children.Count == 0)
+                {
+                    if (field.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null)
+                    {
+                        writer.WritePropertyName(name);
+                        field.WriteTo(writer);
+                    }
+                }
+                else if (child.Array && field.ValueKind == JsonValueKind.Array)
+                {
+                    writer.WriteStartArray(name);
+                    foreach (var item in field.EnumerateArray())
+                        Write(writer, item, child);
+                    writer.WriteEndArray();
+                }
+                else if (!child.Array && field.ValueKind == JsonValueKind.Object)
+                {
+                    writer.WritePropertyName(name);
+                    Write(writer, field, child);
+                }
+            }
+        writer.WriteEndObject();
+    }
+}
+
 internal static class Safe
 {
     public static string L(SafeLine line) => line.Build();

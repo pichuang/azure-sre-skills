@@ -1,0 +1,14 @@
+// Resource Graph. The web configuration of an App Service site or of a deployment slot, as Resource Graph holds
+// it: the four fields the setting checks read and nothing else. The row also holds app settings, connection
+// strings and publishing credentials; they are never projected, so they never leave the service. Never project
+// properties as a whole here. Resource Graph can be behind the live configuration.
+// params: id (lowercase string literal: the ID of the site or slot, followed by /config/web)
+appserviceresources
+| where type in~ ('microsoft.web/sites/config', 'microsoft.web/sites/slots/config')
+| where tolower(id) == {{id}}
+| project id, type = tolower(type),
+          minTlsVersion = properties.MinTlsVersion,
+          scmMinTlsVersion = properties.ScmMinTlsVersion,
+          ftpsState = properties.FtpsState,
+          remoteDebuggingEnabled = properties.RemoteDebuggingEnabled
+| order by id asc

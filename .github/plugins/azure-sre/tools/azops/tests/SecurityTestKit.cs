@@ -18,23 +18,24 @@ internal static class Sec
     private static string J(object value) => JsonSerializer.Serialize(value);
 
     public static string Assessment(string key, string name, string code = "Unhealthy", string severity = "High", string risk = "",
-        string cause = "", string changed = "2026-01-10T00:00:00Z", string definition = "") => J(new
+        string cause = "", string changed = "2026-01-10T00:00:00Z", string definition = "", string? resource = null) => J(new
         {
-            id = $"{Vm}/providers/Microsoft.Security/assessments/{key}", key, displayName = name, statusCode = code, statusCause = cause,
+            id = $"{resource ?? Vm}/providers/Microsoft.Security/assessments/{key}", resourceId = (resource ?? Vm).ToLowerInvariant(), key, displayName = name, statusCode = code, statusCause = cause,
             severity, riskLevel = risk, firstEvaluated = "2026-01-01T00:00:00Z", statusChanged = changed, policyDefinitionId = definition
         });
 
-    public static string Alert(string id, string name, string severity = "High", string status = "Active", string? start = "2026-01-14T00:00:00Z") =>
-        J(new { id, displayName = name, severity, status, startTime = start });
+    public static string Alert(string id, string name, string severity = "High", string status = "Active", string? start = "2026-01-14T00:00:00Z",
+        string? resource = null) => J(new { id, resourceId = (resource ?? Vm).ToLowerInvariant(), displayName = name, severity, status, startTime = start });
 
     public static string Policy(string state = "NonCompliant", string assignment = "/assignments/a1", string definition = "/definitions/d1",
-        string reference = "ref1", string at = "2026-01-14T00:00:00Z", string assignmentName = "example-assignment", string definitionName = "example-definition") =>
-        J(new { id = "/policystates/latest", assignmentId = assignment, definitionId = definition, referenceId = reference, complianceState = state,
+        string reference = "ref1", string at = "2026-01-14T00:00:00Z", string assignmentName = "example-assignment", string definitionName = "example-definition",
+        string? resource = null) =>
+        J(new { id = "/policystates/latest", resourceId = (resource ?? Vm).ToLowerInvariant(), assignmentId = assignment, definitionId = definition, referenceId = reference, complianceState = state,
             evaluatedAt = at, assignmentName, definitionName });
 
     public static string Role(int n, string scope, string type = "User", string role = "00000000-0000-0000-0000-0000000000aa") => J(new
     {
-        id = $"{scope}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-{n:000000000000}",
+        id = $"{scope.TrimEnd('/')}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-{n:000000000000}", type = "Microsoft.Authorization/roleAssignments",
         properties = new { scope, principalType = type, principalId = "00000000-0000-0000-0000-00000000beef",
             roleDefinitionId = $"/subscriptions/{Azops.Sub}/providers/Microsoft.Authorization/roleDefinitions/{role}" }
     });
@@ -84,26 +85,33 @@ internal static class Sec
             Role(10, $"{Subscription}/resourceGroups/rg-example", "Group"), Role(11, $"{Subscription}/resourceGroups/rg-example", "ServicePrincipal"),
             Role(12, Vm, "ServicePrincipal")]));
 
-    /// <summary>A storage account read by a sign-in that sees almost nothing: four queries return no rows, role assignments are denied.</summary>
-    public static SecurityEvidence Example2() => Ev(
-        roles: Rows(ReadProblem.Denied) with { HttpStatus = 403, Code = ErrorCode.AuthorizationFailed }, type: "microsoft.storage/storageaccounts");
+    /// <summary>
+    /// A storage account read by a sign-in that sees almost nothing: four queries return no rows and role assignments
+    /// are denied. Its own row was read: shared key access is allowed, and the other settings meet no rule.
+    /// </summary>
+    public static SecurityEvidence Example2() => Cfg.Apply(Ev(roles: Rows(ReadProblem.Denied) with { HttpStatus = 403, Code = ErrorCode.AuthorizationFailed }),
+        Cfg.Storage, Rows(Cfg.Row(Cfg.Storage, Cfg.StorageType, ("allowSharedKeyAccess", true))));
 
     // A built-in policy definition is named by a GUID, which is masked. The example shows the display name that was read for it.
     private const string PurgeDefinition = "/providers/microsoft.authorization/policydefinitions/00000000-0000-0000-0000-0000000000d1";
 
-    /// <summary>A key vault in a subscription whose plan for key vaults is Free: 6 assessments (1 unhealthy), 8 policy states (1 not compliant, same definition), 7 role assignments.</summary>
-    public static SecurityEvidence Example3() => Ev(
+    /// <summary>
+    /// A key vault in a subscription whose plan for key vaults is Free: 6 assessments (1 unhealthy, with the key of
+    /// rule K1), 8 policy states (1 not compliant, same definition), 7 role assignments. The vault's row came without
+    /// enablePurgeProtection; the other settings meet no rule, and an audit log is enabled.
+    /// </summary>
+    public static SecurityEvidence Example3() => Cfg.Apply(Ev(
         Rows(Plan("KeyVaults", "Free"), Plan("VirtualMachines", "Standard")),
-        Rows([Assessment("p1", "Key vaults should have purge protection enabled", severity: "Medium", changed: "2026-01-02T00:00:00Z", definition: PurgeDefinition),
-            .. Enumerable.Range(1, 4).Select(i => Assessment($"g{i}", $"Example healthy recommendation {i}", "Healthy")),
-            Assessment("n1", "Example not applicable recommendation", "NotApplicable")]),
+        Rows([Assessment(SecurityRules.For(Cfg.VaultType)[0].AssessmentKey!, "Key vaults should have deletion protection enabled", severity: "Medium", changed: "2026-01-02T00:00:00Z", definition: PurgeDefinition, resource: Cfg.Vault),
+            .. Enumerable.Range(1, 4).Select(i => Assessment($"g{i}", $"Example healthy recommendation {i}", "Healthy", resource: Cfg.Vault)),
+            Assessment("n1", "Example not applicable recommendation", "NotApplicable", resource: Cfg.Vault)]),
         null,
-        Rows([.. Enumerable.Range(1, 7).Select(i => Policy("Compliant", $"/assignments/c{i}")),
-            Policy("NonCompliant", "/assignments/n1", PurgeDefinition, assignmentName: "example-assignment", definitionName: PurgeDefinition.Split('/')[^1])]),
+        Rows([.. Enumerable.Range(1, 7).Select(i => Policy("Compliant", $"/assignments/c{i}", resource: Cfg.Vault)),
+            Policy("NonCompliant", "/assignments/n1", PurgeDefinition, assignmentName: "example-assignment", definitionName: PurgeDefinition.Split('/')[^1], resource: Cfg.Vault)]),
         Rows([.. Enumerable.Range(1, 3).Select(i => Role(i, Mg, i == 1 ? "User" : i == 2 ? "Group" : "ServicePrincipal", i <= 2 ? Owner : Other)),
             .. Enumerable.Range(4, 3).Select(i => Role(i, Subscription, i == 4 ? "User" : i == 5 ? "Group" : "ServicePrincipal", i == 4 ? Contributor : Other)),
-            Role(7, $"{Subscription}/resourceGroups/rg-example", "ServicePrincipal")]),
-        type: "microsoft.keyvault/vaults") with
+            Role(7, $"{Subscription}/resourceGroups/rg-example", "ServicePrincipal")])),
+        Cfg.Vault, Rows(Cfg.Row(Cfg.Vault, Cfg.VaultType, ("enablePurgeProtection", Cfg.Absent)))) with
         {
             PolicyNames = new Dictionary<string, SafeText> { [PurgeDefinition] = SafeText.From("Key vaults should have deletion protection enabled") }
         };
@@ -180,11 +188,14 @@ internal sealed class SecAzure
     /// <summary>Changes a health reply before it is returned, for example to add a quota header.</summary>
     public Action<string, HttpResponseMessage>? Stamp { get; set; }
     public bool Exists { get; set; } = true;
+    /// <summary>The resource that is checked: its ID and its type in lowercase. A VM unless a test says otherwise.</summary>
+    public (string Id, string Type) Target { get; set; } = (Sec.Vm, Sec.VmType);
     /// <summary>Each request and each reply, in order: (source, "sent" or "replied").</summary>
     public ConcurrentQueue<(string Source, string What)> Events { get; } = new();
     private readonly ConcurrentDictionary<string, int> calls = new();
 
-    public static bool IsSecurity(string source) => source is "plans" or "assessments" or "alerts" or "policy" or "roles" or "definition";
+    public static bool IsSecurity(string source) => source is "plans" or "assessments" or "alerts" or "policy" or "roles" or "definition"
+        or "config" or "siteconfig" or "firewall" or "auditlogs";
 
     public static JsonElement SourceOf(RunOutput run, string source) =>
         run.Json().GetProperty("security").GetProperty("sources").EnumerateArray().Single(x => x.GetProperty("source").GetString() == source);
@@ -200,12 +211,15 @@ internal sealed class SecAzure
                 : query.Contains("microsoft.security/locations/alerts", StringComparison.Ordinal) ? "alerts"
                 : query.Contains("microsoft.security/pricings", StringComparison.Ordinal) ? "plans"
                 : query.Contains("microsoft.policyinsights/policystates", StringComparison.Ordinal) ? "policy"
+                : query.Contains("appserviceresources", StringComparison.Ordinal) ? "siteconfig"
+                : query.Contains("| project id, type = tolower(type), resourceKind = ", StringComparison.Ordinal) ? "config"
                 : query.Contains("resourcechanges", StringComparison.OrdinalIgnoreCase) ? "changes"
                 : query.Contains("alertsmanagementresources", StringComparison.OrdinalIgnoreCase) ? "healthalerts"
                 : query.Contains("resourcecontainers", StringComparison.OrdinalIgnoreCase) ? "subscription" : "resource";
         }
         return r.Path.EndsWith("/providers/Microsoft.Authorization/roleAssignments", StringComparison.OrdinalIgnoreCase) ? "roles"
             : r.Path.Contains("/providers/Microsoft.Authorization/policyDefinitions", StringComparison.OrdinalIgnoreCase) ? "definition"
+            : r.Path.EndsWith("/firewallRules", StringComparison.OrdinalIgnoreCase) ? "firewall"
             : r.Path.Contains("/Microsoft.ResourceHealth/", StringComparison.Ordinal) ? "health"
             : r.Path.Contains("/eventtypes/management/values", StringComparison.OrdinalIgnoreCase) ? "activity"
             : r.Path.EndsWith("/diagnosticSettings", StringComparison.Ordinal) ? "diagnostics" : "other";
@@ -214,6 +228,10 @@ internal sealed class SecAzure
     public RecordingHandler Handler() => new(async (r, ct) =>
     {
         var source = Source(r);
+        // The health part reads the diagnostic settings once, before the security part starts. For a key vault the
+        // security part reads them again, on its own: that second read is "auditlogs".
+        if (source == "diagnostics" && Target.Type == "microsoft.keyvault/vaults" && calls.ContainsKey("diagnostics"))
+            source = "auditlogs";
         var n = calls.AddOrUpdate(source, 1, (_, v) => v + 1);
         Events.Enqueue((source, "sent"));
         try
@@ -221,7 +239,8 @@ internal sealed class SecAzure
             if (IsSecurity(source))
             {
                 var custom = OnAsync is null ? On?.Invoke(source, r, n) : await OnAsync(source, r, n, ct);
-                return custom ?? (source == "roles" ? Sec.List([]) : source == "definition" ? RecordingHandler.Error(HttpStatusCode.NotFound, "PolicyDefinitionNotFound") : Sec.Graph([]));
+                return custom ?? (source is "roles" or "firewall" or "auditlogs" ? Sec.List([])
+                    : source == "definition" ? RecordingHandler.Error(HttpStatusCode.NotFound, "PolicyDefinitionNotFound") : Sec.Graph([]));
             }
             var reply = Health?.Invoke(source, r, n) ?? Default(source, r);
             Stamp?.Invoke(source, reply);
@@ -235,6 +254,7 @@ internal sealed class SecAzure
 
     private HttpResponseMessage Default(string source, Recorded r) => source switch
             {
+                "resource" when Target.Id != Sec.Vm => Sec.Graph(Exists ? [$$"""{"id":"{{Target.Id}}","name":"{{Target.Id.Split('/')[^1]}}","type":"{{Target.Type}}","location":"japaneast","provisioningState":"Succeeded"}"""] : []),
                 "resource" => Sec.Graph(Exists ? [$$"""{"id":"{{Sec.Vm}}","name":"vm-app-01","type":"microsoft.compute/virtualmachines","location":"japaneast","provisioningState":"Succeeded","powerState":"PowerState/running"}"""] : []),
                 "changes" or "healthalerts" or "subscription" => Sec.Graph([]),
                 "health" when r.Path.EndsWith("/current", StringComparison.Ordinal) =>
@@ -246,6 +266,6 @@ internal sealed class SecAzure
 
     public Task<RunOutput> RunAsync(bool json = false, TestClock? clock = null, int retries = 0, CancellationToken userCancel = default,
         Action<CancellationTokenSource, TimeSpan>? securityBudget = null) =>
-        Azops.RunAsync(json ? ["check", Sec.Vm, "--json"] : ["check", Sec.Vm], Handler(), clock: clock ?? new TestClock(Sec.Now), retries: retries,
+        Azops.RunAsync(json ? ["check", Target.Id, "--json"] : ["check", Target.Id], Handler(), clock: clock ?? new TestClock(Sec.Now), retries: retries,
             userCancel: userCancel, securityBudget: securityBudget);
 }

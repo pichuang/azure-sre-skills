@@ -1,0 +1,11 @@
+// Resource Graph. The row of an App Service site or of a deployment slot, with the fields the setting checks
+// read and nothing else. kind tells a function app from a web app. A site without a managed identity has no
+// identity object, so identityType is then missing, not "None".
+// params: id (lowercase string literal)
+resources
+| where type in~ ('microsoft.web/sites', 'microsoft.web/sites/slots')
+| where tolower(id) == {{id}}
+| project id, type = tolower(type), resourceKind = tostring(kind),
+          httpsOnly = properties.httpsOnly,
+          identityType = identity.type
+| order by id asc

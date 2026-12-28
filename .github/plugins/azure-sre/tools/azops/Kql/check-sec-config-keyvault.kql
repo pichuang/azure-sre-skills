@@ -1,0 +1,18 @@
+// Resource Graph. The key vault's own row, with the fields the setting checks read and nothing else.
+// A field is projected as it is stored, so a missing field stays missing and is never given a default.
+// Access policies and network rules are counted here: no object ID and no address is returned.
+// This is the management plane only. Nothing is read from the vault itself.
+// params: id (lowercase string literal)
+resources
+| where type =~ 'microsoft.keyvault/vaults'
+| where tolower(id) == {{id}}
+| project id, type = tolower(type), resourceKind = tostring(kind),
+          enablePurgeProtection = properties.enablePurgeProtection,
+          enableSoftDelete = properties.enableSoftDelete,
+          publicNetworkAccess = properties.publicNetworkAccess,
+          defaultAction = properties.networkAcls.defaultAction,
+          ipRuleCount = array_length(properties.networkAcls.ipRules),
+          virtualNetworkRuleCount = array_length(properties.networkAcls.virtualNetworkRules),
+          enableRbacAuthorization = properties.enableRbacAuthorization,
+          accessPolicyCount = array_length(properties.accessPolicies)
+| order by id asc

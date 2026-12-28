@@ -149,7 +149,8 @@ public class SecurityCheckTests
             [SourceKind.PolicyStates] = Sec.Rows(Sec.Policy("Compliant")),
             [SourceKind.RoleAssignments] = Sec.Rows(Sec.Role(1, $"/subscriptions/{Azops.Sub}"))
         };
-        foreach (var kind in Enum.GetValues<SourceKind>())
+        // The five general sources. The sources of the setting checks are tested with the checks.
+        foreach (var kind in good.Keys)
         {
             SecurityRead Pick(SourceKind k) => k == kind ? bad : good[k];
             var r = Eval(Pick(SourceKind.DefenderPlans), Pick(SourceKind.DefenderAssessments), Pick(SourceKind.DefenderAlerts),
@@ -462,7 +463,7 @@ public class SecurityCheckTests
     [Fact]
     public void T65_ARowWithAStatusThatIsNotKnownBlocksNoneFoundAndIsCountedOnItsOwn()
     {
-        foreach (var odd in new[] { Sec.Assessment("k9", "Example odd", "SomethingNew"), """{"id":"/x/assessments/k9","key":"k9","displayName":"Example odd"}""" })
+        foreach (var odd in new[] { Sec.Assessment("k9", "Example odd", "SomethingNew"), $$"""{"id":"/x/assessments/k9","resourceId":"{{Sec.Vm.ToLowerInvariant()}}","key":"k9","displayName":"Example odd"}""" })
         {
             var r = Eval(assessments: Sec.Rows(Sec.Assessment("k1", "Example A", "Healthy"), Sec.Assessment("k2", "Example B", "NotApplicable"), odd));
             Assert.False(NoneFound(r, CheckedNoneKind.DefenderNoUnhealthy));
@@ -546,7 +547,7 @@ public class SecurityCheckTests
             type = Nullable.GetUnderlyingType(type) ?? type;
             if (type.IsGenericType && type.GetGenericArguments() is [var item])
                 type = item;
-            if (type == typeof(SettingRule) || type == typeof(SafeText) || type.IsEnum || type.IsPrimitive ||
+            if (type == typeof(SettingRule) || type == typeof(SettingField) || type == typeof(SafeText) || type.IsEnum || type.IsPrimitive ||
                 type == typeof(DateTimeOffset) || type == typeof(TimeSpan) || !seen.Add(type))
                 return;
             Assert.True(type.Namespace == "AzOps" && type.IsClass, $"{type} is not a type the security report may hold.");
@@ -554,6 +555,13 @@ public class SecurityCheckTests
                 Walk(p.PropertyType);
         }
         Walk(typeof(SecurityReport));
+        // A field of a setting check is made by its own functions only. Its name is a constant of the program, and its
+        // value is a boolean, a number, a constant, or words of a list of the program: none takes a text that was read.
+        Assert.Empty(typeof(SettingField).GetConstructors());
+        var makers = typeof(SettingField).GetMethods(BindingFlags.Public | BindingFlags.Static);
+        Assert.Equal(["Count", "Flag", "Known", "Listed", "Missing", "Unknown", "Unread"], makers.Select(m => m.Name).Order(StringComparer.Ordinal));
+        Assert.All(makers, m => Assert.Equal(typeof(Fixed), m.GetParameters()[0].ParameterType));
+        Assert.All(makers, m => Assert.DoesNotContain(m.GetParameters(), p => p.ParameterType == typeof(string) || p.ParameterType == typeof(object) || p.ParameterType == typeof(JsonElement)));
         Assert.Contains(typeof(Finding), seen);
         Assert.Contains(typeof(SourceReport), seen);
         Assert.DoesNotContain(typeof(string), seen);
@@ -583,7 +591,7 @@ public class SecurityCheckTests
         Assert.Equal(2, noReference.Findings.Count);
         var noAssignment = Eval(policy: Sec.Rows(Sec.Policy(assignment: ""), Sec.Policy(assignment: "")));
         Assert.Equal(2, noAssignment.Findings.Count);
-        var missing = Eval(policy: Sec.Rows("""{"id":"/p","complianceState":"NonCompliant"}""", """{"id":"/p","complianceState":"NonCompliant"}"""));
+        var missing = Eval(policy: Sec.Rows(Enumerable.Repeat($$"""{"id":"/p","resourceId":"{{Sec.Vm.ToLowerInvariant()}}","complianceState":"NonCompliant"}""", 2).ToArray()));
         Assert.Equal(2, missing.Findings.Count);
         Assert.Equal(2, missing.Policy!.NonCompliant);
         // The same whole key at the same time is one row read twice.

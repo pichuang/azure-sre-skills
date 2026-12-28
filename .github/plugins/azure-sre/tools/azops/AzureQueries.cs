@@ -354,14 +354,17 @@ internal sealed partial class AzureOperations : ISecurityReader
     internal static bool IsPolicyDefinitionId(string id) => PolicyDefinitionPath().IsMatch(id);
 
     /// <summary>
-    /// The only requests the security part may send: a Resource Graph query, a GET of role assignments, and a GET of
-    /// one policy definition (for its display name).
+    /// The only requests the security part may send: a Resource Graph query, a GET of role assignments, a GET of
+    /// one policy definition (for its display name), and the two lists of the setting checks, each matched as a whole
+    /// path (SecurityRules.IsSettingsRead). No path that lists keys, app settings, connection strings or secrets is
+    /// among them, and neither is a GET whose documented reply has a field for a secret (config/web of a site, the
+    /// auditing settings of a SQL server).
     /// </summary>
     internal static bool SecurityAllowed(RequestMethod method, Uri uri) =>
         uri.Scheme == Uri.UriSchemeHttps && uri.Authority.Equals(new Uri(ManagementEndpoint).Authority, StringComparison.OrdinalIgnoreCase) &&
         ((method == RequestMethod.Post && uri == GraphEndpoint) ||
          (method == RequestMethod.Get && (uri.AbsolutePath.EndsWith(RoleAssignmentsPath, StringComparison.OrdinalIgnoreCase) ||
-            IsPolicyDefinitionId(uri.AbsolutePath))));
+            IsPolicyDefinitionId(uri.AbsolutePath) || SecurityRules.IsSettingsRead(uri.AbsolutePath))));
 
     private static readonly HashSet<string> ContinuationParameters = new(StringComparer.OrdinalIgnoreCase) { "$skiptoken", "skiptoken", "continuationtoken" };
 
@@ -491,14 +494,31 @@ internal sealed partial class AzureOperations : ISecurityReader
     }
 
     // Rows that were read stay in the result. A problem on a later page means the list is not complete, whatever the problem was.
-    private static SecurityRead Stopped(List<JsonElement> rows, int pages, SecurityRead problem) => pages == 0
-        ? problem : new(rows, pages, ReadProblem.PagingIncomplete) { HttpStatus = problem.HttpStatus, Code = problem.Code };
+    private static SecurityRead Stopped(List<JsonElement> rows, int pages, SecurityRead problem, int bad) => pages == 0
+        ? problem : new(rows, pages, ReadProblem.PagingIncomplete) { HttpStatus = problem.HttpStatus, Code = problem.Code, BadRows = bad };
+
+    // A list that was read to the end. A row that is not an object (null, a number, a text, a list) is not a row of
+    // the answer: it is counted, the objects beside it are kept, and the list is then not complete.
+    private static SecurityRead Ended(List<JsonElement> rows, int pages, ReadProblem problem, int bad) =>
+        new(rows, pages, problem == ReadProblem.None && bad > 0 ? ReadProblem.RowsRejected : problem) { BadRows = bad };
+
+    private static int AddObjects(List<JsonElement> rows, JsonElement list)
+    {
+        var bad = 0;
+        foreach (var row in list.EnumerateArray())
+            if (row.ValueKind == JsonValueKind.Object)
+                rows.Add(row);
+            else
+                bad++;
+        return bad;
+    }
 
     async Task<SecurityRead> ISecurityReader.GraphAsync(KqlQuery query, string[] subscriptions, SecurityBudget budget)
     {
         var rows = new List<JsonElement>();
         var tokens = new HashSet<string>(StringComparer.Ordinal);
         var pages = 0;
+        var bad = 0;
         var scopeLimited = false;
         var counted = true;
         string? skipToken = null;
@@ -510,15 +530,14 @@ internal sealed partial class AzureOperations : ISecurityReader
             var body = new Dictionary<string, object?> { ["query"] = query.Text, ["options"] = options, ["subscriptions"] = subscriptions };
             var (reply, problem) = await SecuritySendAsync(RequestMethod.Post, GraphEndpoint, body, budget);
             if (reply is null)
-                return Stopped(rows, pages, problem);
+                return Stopped(rows, pages, problem, bad);
             var page = reply.Body;
             var data = page.Field("data");
             var next = page.Field("$skipToken");
             // A reply in another form can't be paged, so nothing is known about how complete it is.
-            if (data.ValueKind != JsonValueKind.Array || data.EnumerateArray().Any(r => r.ValueKind != JsonValueKind.Object) ||
-                next.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String))
-                return Stopped(rows, pages, SecurityRead.Failure(ReadProblem.Failed));
-            rows.AddRange(data.EnumerateArray());
+            if (data.ValueKind != JsonValueKind.Array || next.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String))
+                return Stopped(rows, pages, SecurityRead.Failure(ReadProblem.Failed), bad);
+            bad += AddObjects(rows, data);
             pages++;
             scopeLimited |= reply.ScopeLimited;
             // Each page says how many rows it holds. A page that says another number, or none, is not a page that can be trusted to be whole.
@@ -528,11 +547,11 @@ internal sealed partial class AzureOperations : ISecurityReader
                 // The read is complete only when the reply proves it: the service says the result was not cut short, every
                 // page held the rows it said it held, and the rows that were read are as many as the total. Anything
                 // else, a missing or unknown value included, leaves the rows as they are and the read not complete.
-                return counted && Truncated(page.Field("resultTruncated")) == false && Whole(page.Field("totalRecords")) == rows.Count
-                    ? new(rows, pages, scopeLimited ? ReadProblem.ScopePartial : ReadProblem.None)
-                    : new(rows, pages, ReadProblem.PagingIncomplete);
+                return counted && Truncated(page.Field("resultTruncated")) == false && Whole(page.Field("totalRecords")) == rows.Count + bad
+                    ? Ended(rows, pages, scopeLimited ? ReadProblem.ScopePartial : ReadProblem.None, bad)
+                    : Ended(rows, pages, ReadProblem.PagingIncomplete, bad);
             if (!tokens.Add(skipToken))
-                return new(rows, pages, ReadProblem.PagingIncomplete);
+                return Ended(rows, pages, ReadProblem.PagingIncomplete, bad);
         }
     }
 
@@ -560,6 +579,12 @@ internal sealed partial class AzureOperations : ISecurityReader
         return reply?.Body;
     }
 
+    async Task<SecurityRead> ISecurityReader.ArmFieldsAsync(ArmRead request, IReadOnlyList<string> keep, SecurityBudget budget)
+    {
+        var all = await ((ISecurityReader)this).ArmListAsync(request, budget);
+        return all with { Rows = all.Rows.Select(r => FieldAllowList.Keep(r, keep)).ToArray() };
+    }
+
     async Task<SecurityRead> ISecurityReader.ArmListAsync(ArmRead request, SecurityBudget budget)
     {
         if (request.Method != "GET")
@@ -568,23 +593,24 @@ internal sealed partial class AzureOperations : ISecurityReader
         var rows = new List<JsonElement>();
         var seen = new HashSet<Uri> { origin };
         var pages = 0;
+        var bad = 0;
         var page = origin;
         while (true)
         {
             var (reply, problem) = await SecuritySendAsync(RequestMethod.Get, page, null, budget);
             if (reply is null)
-                return Stopped(rows, pages, problem);
+                return Stopped(rows, pages, problem, bad);
             var value = reply.Body.Field("value");
-            if (value.ValueKind != JsonValueKind.Array || value.EnumerateArray().Any(r => r.ValueKind != JsonValueKind.Object))
-                return Stopped(rows, pages, SecurityRead.Failure(ReadProblem.Failed));
-            rows.AddRange(value.EnumerateArray());
+            if (value.ValueKind != JsonValueKind.Array)
+                return Stopped(rows, pages, SecurityRead.Failure(ReadProblem.Failed), bad);
+            bad += AddObjects(rows, value);
             pages++;
             var link = reply.Body.Field("nextLink");
             if (link.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null || link is { ValueKind: JsonValueKind.String } && link.GetString()!.Length == 0)
-                return new(rows, pages, ReadProblem.None);
+                return Ended(rows, pages, ReadProblem.None, bad);
             // A link that is not followed is never requested: the list is then not complete.
             if (link.ValueKind != JsonValueKind.String || SecurityNextLink(origin, link.GetString()!) is not { } next || !seen.Add(next))
-                return new(rows, pages, ReadProblem.PagingIncomplete);
+                return Ended(rows, pages, ReadProblem.PagingIncomplete, bad);
             page = next;
         }
     }

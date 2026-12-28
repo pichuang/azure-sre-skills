@@ -16,6 +16,44 @@ public class SecurityDocsTests
     private static string Read(params string[] parts) => File.ReadAllText(Path.Combine([Plugin(), .. parts])).Replace("\r\n", "\n");
 
     [Fact]
+    public void TheReadmeListsEveryRuleOfTheTableWithItsFieldsItsSeverityAndItsDocument()
+    {
+        var readme = Read("tools", "azops", "README.md");
+        var rules = SecurityRules.All.GroupBy(r => r.Id).ToArray();
+        Assert.Equal(21, rules.Length);
+        var rows = Regex.Matches(readme, @"(?m)^\| ([A-Z][0-9][a-z]?) \| (.*) \|$").ToDictionary(m => m.Groups[1].Value, m => m.Groups[2].Value.Split(" | "));
+        Assert.Equal(rules.Select(g => g.Key).Order(), rows.Keys.Order());
+        foreach (var group in rules)
+        {
+            var rule = group.First();
+            var row = rows[rule.Id];
+            // The last word of each field the rule reads is in the row, and so is the rule's document.
+            Assert.All(rule.Reads, read => Assert.Contains(Regex.Match(read, @"[A-Za-z]+(?=\W*(\(.*\))?$)").Value, row[0]));
+            Assert.Contains($"({rule.Doc})", row[4]);
+            // Q3a is never a hit, so its severity is never used.
+            var severity = rule.Id == "Q3a" ? "not used" : rule.Severity == Severity.NotRated ? "none (Policy)" : rule.Severity.ToString();
+            Assert.Equal(severity, row[3]);
+            // Every variant of a rule (web app, function app, slot) reads the same fields and has the same severity.
+            Assert.All(group, r => Assert.Equal((rule.Severity, rule.Doc), (r.Severity, r.Doc)));
+        }
+        var contradicting = string.Join(", ", SecurityRules.All.Where(r => r.CanContradict).Select(r => r.Id).Distinct().Order());
+        Assert.Equal("K1, K2, K4, Q1, S1, S2, S5", contradicting);
+        Assert.Contains("For K1, K2, K4, Q1, S1, S2, and S5, the built-in policy definition", readme);
+        // What is never called is named, and the lab limit of the slot checks is said.
+        foreach (var never in new[] { "`listKeys`", "`config/appsettings/list`", "`config/connectionstrings/list`", "`config/publishingcredentials/list`", "`publishxml`", "`vault.azure.net`" })
+            Assert.Contains(never, readme);
+        Assert.Contains("Not tested against a deployment slot in Azure", readme);
+        Assert.Contains("never fills in a default for a missing field", readme);
+
+        // The skill reads "Owner 0" as a number of the rows that were confirmed to apply.
+        var skill = Read("skills", "az-check", "SKILL.md");
+        Assert.Contains("A number such as `Owner 0` counts only the rows that were confirmed to apply to the resource.", skill);
+        Assert.Contains("never write that there is no Owner", skill);
+        Assert.Contains("`NotReturned`", skill);
+        Assert.Contains("never say the setting is on, off, safe, or a default", skill);
+    }
+
+    [Fact]
     public void T61_TheSkillPutsTheSecurityPartBetweenWhatIsUnknownAndTheNextSteps()
     {
         var skill = Read("skills", "az-check", "SKILL.md");
@@ -73,13 +111,20 @@ public class SecurityDocsTests
         Assert.Equal((12, 5, 4, 2, 1, 4, 3, 5, 3, 2, 1), (r.Total, r.ManagementGroup, r.Subscription, r.ResourceGroup, r.Resource, r.Users, r.Groups, r.ServicePrincipals, r.Owner, r.Contributor, r.UserAccessAdministrator));
 
         var two = SecurityCheck.Evaluate(examples[1]);
-        Assert.Equal((SecurityStatus.Partial, 0, 7), (two.Status, two.Findings.Count, two.NotChecked.Count));
+        Assert.Equal((SecurityStatus.Partial, 1, 6), (two.Status, two.Findings.Count, two.NotChecked.Count));
         Assert.Null(two.RoleAssignments);
+        // Example 2: one setting hit (S5) and four settings that meet no rule. Example 3: K1 came without its field, needs confirmation, and is one item with the Defender verdict of the same key.
+        Assert.Equal(("S5", 4, 6), (Assert.Single(two.Findings).Rule!.Id, two.CheckedNoneFound.Count, two.Sources.Count));
+        Assert.Contains("6 sources = 1 denied + 4 with no data + 1 complete", doc);
+        Assert.Contains("設定檢查 S5「Storage accounts should prevent shared key access」［Medium］", doc);
 
         var three = SecurityCheck.Evaluate(examples[2]);
         Assert.Equal(new AssessmentCounts(6, 4, 1, 1, 0), three.Assessments);
         Assert.Equal((8, 7, 1), (three.Policy!.Total, three.Policy.Compliant, three.Policy.NonCompliant));
         Assert.Equal((0, 2, 2), (three.Counts.ConfirmedRisk, three.Counts.NeedsConfirmation, three.Counts.Listed));
+        Assert.Equal([EvidenceKind.SettingUnconfirmed, EvidenceKind.DefenderVerdict], three.Findings[0].Evidence.Select(e => e.Kind));
+        Assert.Equal((4, 7, 2), (three.CheckedNoneFound.Count, three.Sources.Count, three.NotChecked.Count));
+        Assert.DoesNotContain(three.NotChecked, n => n.Rule is not null);
         Assert.Equal((7, 3, 3, 1, 0, 2, 2, 3, 2, 1), (three.RoleAssignments!.Total, three.RoleAssignments.ManagementGroup, three.RoleAssignments.Subscription,
             three.RoleAssignments.ResourceGroup, three.RoleAssignments.Resource, three.RoleAssignments.Users, three.RoleAssignments.Groups, three.RoleAssignments.ServicePrincipals,
             three.RoleAssignments.Owner, three.RoleAssignments.Contributor));
