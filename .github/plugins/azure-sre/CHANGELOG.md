@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Use `update-skill` to save a local lesson without a checkout. Ask to promote the lesson when you want to update a skill or the routing table in your checkout.
+- Keep local lessons in `${COPILOT_HOME:-$HOME/.copilot}/azure-sre/learned/azure-sre-learned.instructions.md`. The file stays outside the plugin installation folder, so plugin updates won't overwrite it.
+- Follow approved local lessons when they conflict with default routing. Suggest saving a lesson after a correction or repeated queries.
+- Use comma-separated folders in `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` to load the routing table and local lessons in Copilot CLI.
+
 ## 0.4.0
 
 This release adds four preview commands for everyday Azure questions and the first `azops` builds that you can install without building them yourself.
