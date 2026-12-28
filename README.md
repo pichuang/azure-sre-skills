@@ -117,7 +117,7 @@ On macOS or Linux, add the options to the end of the quick start command, after 
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/pichuang/azure-sre-skills/main/scripts/install.ps1))) -Version <x.y.z>
 ```
 
-- **Upgrade:** run the installer again. It replaces the installed version and prints `Upgraded azops <old> -> <new>`. If the upgrade fails or is interrupted, the previous version stays in place.
+- **Upgrade:** run the installer again. It replaces the installed version and prints `Upgraded azops <old> -> <new>`. If the upgrade fails, or you stop it with Ctrl+C or `SIGTERM` before the new version is in the install folder, the previous version stays in place. Stopped after that, the new version stays, and on macOS and Linux the `azops` link points to it. This doesn't cover a process that is killed (`SIGKILL`) or a machine that loses power: run the installer again afterwards.
 - **Uninstall:** run the installer with `--uninstall` or `-Uninstall`. It removes the install folder, and on macOS and Linux the `azops` link it created.
 - **What the installer changes:** only the install folder and, on macOS and Linux, a link named `azops` in `~/.local/bin`. It leaves an existing file or link with that name alone. It never edits shell startup files or your `PATH`. On Windows there's no link, so the line it prints adds the install folder to your user `PATH`.
 - **Checksums:** each release has `<asset>.sha256` files and a `SHA256SUMS` file. The installer compares the download with its `.sha256` file and stops on a mismatch, without changing the installed version.
@@ -143,7 +143,7 @@ The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. T
    .\.github\plugins\azure-sre\tools\azops\build.ps1
    ```
 
-   The `az-conn`, `az-check`, and `az-run` skills have PowerShell steps for Windows, where the executable is `azops.exe`. Those steps and the preview commands haven't been run on a Windows machine yet.
+   The `az-conn`, `az-check`, and `az-run` skills have PowerShell steps for Windows, where the executable is `azops.exe`. CI runs `azops --help`, checks usage errors, and runs unit tests on Windows. The skill steps and preview commands haven't been run from Windows against Azure.
 
 2. Start GitHub Copilot CLI with the plugin folder from your clone, without installing it. The same line works in PowerShell:
 
@@ -151,7 +151,7 @@ The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. T
    copilot --plugin-dir "$PWD/.github/plugins/azure-sre"
    ```
 
-   When Copilot asks for permission to run `azops`, allow it. `/az-conn` and `/az-check` run nothing else, and `/az-help` runs no command. `/az-run` also runs `mktemp`, `chmod`, `rm`, and `rmdir`, and writes one file, to keep the script in a private temporary folder while it previews it. To use Claude Code instead, see [Use the preview commands in Claude Code](#use-the-preview-commands-in-claude-code).
+   When Copilot asks for permission to run `azops`, allow it. `/az-conn` and `/az-check` run no other Azure queries, and `/az-help` runs no command. `/az-run` also runs `mktemp`, `chmod`, `rm`, and `rmdir`, and writes one file, to keep the script in a private temporary folder while it previews it. To use Claude Code instead, see [Use the preview commands in Claude Code](#use-the-preview-commands-in-claude-code).
 
 3. Type one of the [commands](#commands), or ask in your own words.
 
@@ -160,7 +160,7 @@ Each answer of `/az-conn`, `/az-check`, and `/az-run` has five parts: conclusion
 What to expect:
 
 - Addresses, names, resource IDs, ports, and time ranges may use letters, digits, and `/ . _ - ( )` only. A value with any other character isn't run, and the skill asks for it again. Write IP addresses without leading zeros.
-- The `az-conn`, `az-check`, and `az-run` skills use `azops` only when it prints the capability ID they expect (`azops preview-capability`). The first time, and after you update the plugin, run the build in step 1 or install the latest release with the [quick start](#quick-start); a copy in the plugin folder or on `PATH` is refused only when its capability ID doesn't match. If no copy passes, the skill says so and stops. It doesn't fall back to other queries.
+- The `az-conn`, `az-check`, and `az-run` skills use a copy of `azops` only when `azops preview-capability` exits with code 0 and prints exactly `azure-sre-preview-6`. They try the plugin folder first and `PATH` second, and stop only if neither copy passes. They don't fall back to other queries. The first time, and after you update the plugin, run the build in step 1 or install the latest release with the [quick start](#quick-start).
 - If you name a protocol (TCP, UDP, or ICMP), `/az-conn` answers from records of that protocol only.
 - `/az-check` reads the resource itself. Ask for its child resources too, such as VM extensions, and the skill adds `--children`. That reads the whole resource group, so the change period then covers one day at most.
 - `/az-check` reports the latest change record and the latest write in the Activity Log as two separate sentences. The account on a change record is where the record is filed; it doesn't show who made the change.
@@ -234,72 +234,67 @@ copilot --plugin-dir '<checkout-path>/.github/plugins/azure-sre'
 
 ## Install in an offline or restricted environment
 
-### Prepare the files
+Use the offline install package to install `azops` and the `azure-sre` plugin without a network connection. Put [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) (`az`) and [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli) (`copilot`) on `PATH` beforehand. The package doesn't include or download either CLI.
 
-On a machine with internet access, download the archive and checksum if the release has them:
+### Download the archive
 
-```bash
-gh release download --repo pichuang/azure-sre-skills \
-  --pattern 'azure-sre-skills*.tar.gz' --pattern 'azure-sre-skills*.tar.gz.sha256'
-```
+Download one archive for your OS and CPU from the [releases page](https://github.com/pichuang/azure-sre-skills/releases), plus its matching `<archive>.sha256` file. Each archive is approximately 45 MB. Copy both files to the target machine.
 
-If there's no release archive, clone the repository and archive the checked-out commit into a new folder:
-
-```bash
-git clone https://github.com/pichuang/azure-sre-skills.git
-cd azure-sre-skills
-mkdir offline-archive && git archive --format=tar.gz -o offline-archive/azure-sre-skills.tar.gz HEAD
-```
-
-To create the archive and its `.sha256` file together, run `bash scripts/package-offline.sh` from the checkout instead. Find both files in `dist/`.
-
-To include `azops`, build it with the .NET 10 SDK and access to NuGet. `dotnet publish` builds for the machine you run it on. To build for another target, add `-r` with `osx-arm64`, `osx-x64`, `linux-x64`, `linux-arm64`, `win-x64`, or `win-arm64`.
-
-```bash
-dotnet publish .github/plugins/azure-sre/tools/azops/AzOps.csproj -c Release -o .github/plugins/azure-sre/tools/azops/out
-bash scripts/package-offline.sh --with-azops
-```
-
-You can also download `azops-<os>-<cpu>.tar.gz` or `.zip` and its `.sha256` file from the release, and extract it on the target machine.
-
-If you need the Azure CLI `resource-graph` or `log-analytics` extensions, download their `.whl` files from the [Azure CLI extension index](https://learn.microsoft.com/en-us/cli/azure/azure-cli-extensions-list).
+| OS | Archive |
+| --- | --- |
+| macOS | `azure-sre-offline-osx-arm64.tar.gz` or `azure-sre-offline-osx-x64.tar.gz` |
+| Linux (glibc) | `azure-sre-offline-linux-x64.tar.gz` or `azure-sre-offline-linux-arm64.tar.gz` |
+| Windows | `azure-sre-offline-win-x64.zip` or `azure-sre-offline-win-arm64.zip` |
 
 ### Verify and extract the archive
 
-If you don't have a `.sha256` file, record the checksum in one before you transfer the archive. On macOS, run `shasum -a 256 <archive>`. On Linux, run `sha256sum <archive>`. Replace `<archive>` with the archive filename.
+Verify the archive before you extract it. Replace `<archive>` with the downloaded filename. Compare the hash with the 64 hexadecimal characters at the start of `<archive>.sha256`; stop if they differ.
 
-Copy the archive, `.sha256` file, and any wheels to the target machine. Run the checksum command for that OS and compare the hash with the `.sha256` file. If it matches, extract the archive into a new directory. The command stops if `azure-sre-skills` already exists, so that it doesn't replace files in it:
+- macOS: `shasum -a 256 '<archive>'`
+- Linux: `sha256sum '<archive>'`
+- Windows (PowerShell): `Get-FileHash -Algorithm SHA256 -LiteralPath '<archive>'`
 
-```bash
-mkdir azure-sre-skills && tar -xzf '<archive>' -C azure-sre-skills
-```
-
-For each wheel, run `az extension add --source '<path-to-whl>'`. If you packaged `azops`, add `.github/plugins/azure-sre/tools/azops/out` from the extracted directory to your `PATH`.
-
-### Choose an installation method
-
-Replace `<extracted-path>` with the absolute path to the directory you extracted into.
-
-Extract into a directory you'll keep, not removable media or a temporary folder. Copilot CLI loads a local marketplace in place and doesn't copy it. If you move or delete the directory, the plugin disappears from `copilot plugin list` without an error.
-
-**GitHub Copilot CLI**
+On macOS or Linux, extract to a new directory. If `offline-install` already exists, choose another name:
 
 ```bash
-copilot plugin marketplace add '<extracted-path>'
-copilot plugin install azure-sre@pichuang
+mkdir offline-install && tar -xzf '<archive>' -C offline-install
 ```
 
-**Without a marketplace**
+On Windows, use **Extract All** and select a new destination directory.
 
-Copy the directories under `.github/plugins/azure-sre/skills/` from the extracted archive to `~/.copilot/skills/` for Copilot CLI. Copy `.github/plugins/azure-sre/instructions/azure-sre.instructions.md` to `.github/instructions/` in your target repository.
+### Run the installer
 
-To load the plugin for one Copilot CLI session, run `copilot --plugin-dir '<extracted-path>/.github/plugins/azure-sre'`.
+Open the extracted `azure-sre-offline-<rid>` folder and run:
 
-### Verify the offline installation
+- macOS or Linux: `sh install.sh`
+- Windows (PowerShell): `powershell -ExecutionPolicy Bypass -File .\install.ps1`
 
-In Copilot CLI, run `copilot plugin list` if you installed the plugin. Run `copilot skill list` and confirm that all ten skills are available.
+The installer in the package installs only from the `payload` folder next to it and never downloads anything. If that folder is missing or incomplete, it stops with exit code 4. The installer verifies the payload and registers the plugin from the install folder. Keep the install folder: Copilot CLI loads the plugin from that location. You can delete the extracted package after installation, or keep it to run the uninstaller. Run `copilot plugin list` to check that `azure-sre@pichuang` is enabled, and `copilot skill list` to check that the ten skills are available. The skills still need access to the model and Azure endpoints to run diagnostics.
 
-Offline installation covers the skill files. To use them for diagnostics, you still need access to the model endpoint and the relevant Azure management endpoints.
+The routing instructions are in the install folder, at `.github/plugins/azure-sre/instructions/azure-sre.instructions.md`. Copy that file to `.github/instructions/` in the repository or workspace where you run Copilot. The default install folder is `~/.local/share/azops` on macOS and Linux and `%LOCALAPPDATA%\Programs\azops` on Windows.
+
+The package doesn't include Azure CLI extensions. If you need the `resource-graph` or `log-analytics` extension, download its `.whl` file from the [Azure CLI extension index](https://learn.microsoft.com/en-us/cli/azure/azure-cli-extensions-list) on a connected machine, copy it over, and run `az extension add --source '<path-to-whl>'`.
+
+If `copilot` is missing, the installer installs `azops` without registering the plugin. Install Copilot CLI separately, then rerun the installer or use the two commands it prints. If `az` is missing, the installer explains that `azops` and the skills need Azure CLI to sign in. A missing CLI alone doesn't cause the install to fail.
+
+If a marketplace named `pichuang` is registered from GitHub or another folder, the installer leaves that registration alone, installs `azops`, and exits with code 1. To switch to this package's plugin, run these three commands in order:
+
+1. `copilot plugin uninstall azure-sre@pichuang`
+2. `copilot plugin marketplace remove pichuang`
+3. Rerun the exact command printed by the installer: `sh '<package-dir>/install.sh' --install-dir '<install-dir>'` on macOS or Linux, or `powershell -ExecutionPolicy Bypass -File '<package-dir>\install.ps1' -InstallDir '<install-dir>'` on Windows.
+
+To upgrade, run the installer from a newer offline package. To uninstall, run `sh install.sh --uninstall` or `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall` from an extracted package. Include your install directory if you used a custom one. The installer removes the owned installation and its local marketplace registration, and leaves registrations from other locations alone.
+
+If `copilot` is missing or fails during the uninstall, the installer still removes `azops` and prints how to remove the registration that is left. When `copilot` failed, it exits with code 1. Check where the registration comes from before you remove it:
+
+1. Run `copilot plugin marketplace list`.
+2. Only if it shows `pichuang (Local: <install folder>)`, with the folder that was just removed, run `copilot plugin marketplace remove --force pichuang`.
+
+`--force` removes whatever marketplace is named `pichuang`, together with its plugins. If the list shows another source or no `pichuang` marketplace, or you can't check, don't use `--force`.
+
+The quick start installer replaces an offline install, and the installer of an offline package replaces an online one. The quick start installer first removes the local marketplace registration. If it then fails or is stopped before the new version is in the install folder, the offline install stays, and the installer prints the two commands that register it again. If `copilot` is missing, the registration stays, and the installer ends with the same check and `--force` command.
+
+The offline install was run on macOS Arm64. The release workflow's `install` job runs the Linux x64 and Windows x64 offline installs. The `osx-x64`, `linux-arm64`, and `win-arm64` packages are cross-compiled and aren't run. The separate `azure-sre-skills-<sha>.tar.gz` is a source archive and contains no executables.
 
 ## Verify the installation
 

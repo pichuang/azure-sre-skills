@@ -43,7 +43,9 @@ public static class Tools
     }
 }
 
-public sealed record RunResult(int ExitCode, string Output)
+// Output holds both streams in the order their lines were read, which isn't always the order they were written
+// in: a line of standard error can come before or after a line of standard output. Stdout holds only the latter.
+public sealed record RunResult(int ExitCode, string Output, string Stdout = "")
 {
     public string[] Lines => Output.Replace("\r\n", "\n").Split('\n');
     public bool Has(string text) => Output.Replace("\r\n", "\n").Contains(text, StringComparison.Ordinal);
@@ -77,8 +79,9 @@ public static class Proc
                 info.Environment[key] = value;
         }
         var output = new StringBuilder();
+        var stdout = new StringBuilder();
         using var process = new Process { StartInfo = info };
-        process.OutputDataReceived += (_, e) => { if (e.Data is not null) lock (output) output.AppendLine(e.Data); };
+        process.OutputDataReceived += (_, e) => { if (e.Data is not null) lock (output) { output.AppendLine(e.Data); stdout.AppendLine(e.Data); } };
         process.ErrorDataReceived += (_, e) => { if (e.Data is not null) lock (output) output.AppendLine(e.Data); };
         process.Start();
         process.StandardInput.Close();
@@ -91,7 +94,7 @@ public static class Proc
         }
         process.WaitForExit();
         lock (output)
-            return new RunResult(process.ExitCode, output.ToString());
+            return new RunResult(process.ExitCode, output.ToString(), stdout.ToString());
     }
 }
 
@@ -100,8 +103,10 @@ internal sealed class FileServer : IDisposable
 {
     private readonly HttpListener listener = new();
     private readonly string root;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> requestHits = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> flakyHits = new();
     public string BaseUrl { get; }
+    public int RequestsFor(string prefix) => requestHits.Where(hit => hit.Key.StartsWith(prefix, StringComparison.Ordinal)).Sum(hit => hit.Value);
     // Requests received so far for one path under /flaky/.
     public int FlakyHits(string relative) => flakyHits.GetValueOrDefault("flaky/" + relative);
 
@@ -140,6 +145,7 @@ internal sealed class FileServer : IDisposable
             HttpListenerContext context;
             try { context = await listener.GetContextAsync(); }
             catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException or InvalidOperationException) { return; }
+            requestHits.AddOrUpdate(context.Request.Url!.AbsolutePath, 1, (_, n) => n + 1);
             _ = Task.Run(() => Serve(context));
         }
     }
@@ -220,7 +226,15 @@ public sealed class ReleaseFixture : IDisposable
     });
     public static ReleaseFixture Shared => shared.Value;
 
-    public string Work { get; } = Directory.CreateTempSubdirectory("azops-release-tests-").FullName;
+    public string Work { get; } = PhysicalPath(Directory.CreateTempSubdirectory("azops-release-tests-"));
+
+    internal static string PhysicalPath(DirectoryInfo dir)
+    {
+        if (dir.ResolveLinkTarget(returnFinalTarget: true) is DirectoryInfo resolved)
+            return PhysicalPath(resolved);
+        return dir.Parent is { } parent ? System.IO.Path.Combine(PhysicalPath(parent), dir.Name) : dir.FullName;
+    }
+
     internal FileServer Server { get; }
     public string Releases => Server.BaseUrl + "/releases";
     public string FlakyReleases => Server.BaseUrl + "/flaky";

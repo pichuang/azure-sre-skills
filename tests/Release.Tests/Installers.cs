@@ -55,6 +55,7 @@ public sealed class Case
     public required string Dir { get; init; }
     public required string InstallDir { get; init; }
     public required string CommandDir { get; init; }
+    public string? InstallerFile { get; set; }
     public Dictionary<string, string?> Env { get; } = new();
     public List<string> PathPrefix { get; } = [];
 }
@@ -80,6 +81,8 @@ public sealed class ShInstaller(string shell) : Installer
             CommandDir = Path.Combine(dir, ".local", "bin")
         };
         c.Env["HOME"] = dir;
+        c.Env["COPILOT_HOME"] = Path.Combine(dir, "copilot-home");
+        c.Env["COPILOT_CACHE_HOME"] = Path.Combine(dir, "copilot-cache");
         c.Env["SHELL"] = "/bin/zsh";
         c.Env["TMPDIR"] = Directory.CreateDirectory(Path.Combine(dir, "tmp")).FullName;
         c.Env["AZOPS_RELEASE_BASE_URL"] = release.Releases;
@@ -97,7 +100,7 @@ public sealed class ShInstaller(string shell) : Installer
     }
 
     public override RunResult Run(Case c, params string[] args) =>
-        Proc.Run(shell, [Script, .. args], Environment(c), clearEnv: true, workDir: c.Dir);
+        Proc.Run(shell, [c.InstallerFile ?? Script, .. args], Environment(c), clearEnv: true, workDir: c.Dir);
 
     public string ShellPath => shell;
 
@@ -141,16 +144,67 @@ public sealed class ShInstaller(string shell) : Installer
         finally { c.PathPrefix.Remove(bin); }
     }
 
+    // A stand-in for mv that sends TERM to the installer and then moves as asked: at "old" when the previous
+    // version is moved away, at "new" when the staged version is moved into the install folder.
+    public RunResult RunWithTermDuringSwap(Case c, string at, params string[] args)
+    {
+        var bin = Directory.CreateDirectory(Path.Combine(c.Dir, "termbin")).FullName;
+        OfflinePackage.WriteShell(Path.Combine(bin, "mv"), $$"""
+            case "{{at}}:$1:$2" in
+              old:*:*/.azops-old.*/azops|new:*/.azops-stage.*:*) kill -s TERM "$PPID" ;;
+            esac
+            exec /bin/mv "$@"
+            """.Replace("\r\n", "\n"));
+        c.PathPrefix.Insert(0, bin);
+        try { return Run(c, args); }
+        finally { c.PathPrefix.Remove(bin); }
+    }
+
     public override void WriteFakeCopilot(string dir, string log, string state)
     {
         Directory.CreateDirectory(dir);
         var file = Path.Combine(dir, "copilot");
         File.WriteAllText(file, $$"""
             #!/bin/sh
-            echo "$*" >> '{{log}}'
+            printf '%s\n' "$*" >> '{{log}}'
+            if [ "$*" = "${AZOPS_TEST_COPILOT_FAIL:-}" ]; then printf '%s\n' 'injected Copilot CLI failure' >&2; exit 1; fi
+            market='{{state}}.marketplace'
+            plugin='{{state}}'
+            source=''
+            if [ -f "$market" ]; then IFS= read -r source < "$market"; fi
+            marketplace_readable() {
+              case "$source" in
+                "Local: "*) [ -f "${source#Local: }/.github/plugin/marketplace.json" ] ;;
+                *) return 0 ;;
+              esac
+            }
             case "$*" in
-              "plugin list") [ -f '{{state}}' ] && echo "  * azure-sre@pichuang (v0.3.0)"; exit 0 ;;
-              "plugin install azure-sre@pichuang") : > '{{state}}' ;;
+              "plugin marketplace list")
+                if [ -n "$source" ]; then printf '  • pichuang (%s)\n' "$source"; fi ;;
+              "plugin marketplace add "*)
+                if [ -n "$source" ]; then
+                  printf '%s\n' 'Failed to add marketplace: Marketplace "pichuang" already registered' >&2; exit 1
+                fi
+                case "$4" in
+                  pichuang/azure-sre-skills) source="GitHub: $4" ;;
+                  *) source="Local: $4" ;;
+                esac
+                printf '%s\n' "$source" > "$market" ;;
+              "plugin list")
+                marketplace_readable || exit 0
+                if [ -f "$plugin" ]; then printf '%s\n' '  • azure-sre@pichuang (v0.4.0) (enabled)'
+                elif [ "${source#Local: }" != "$source" ]; then printf '%s\n' '  • azure-sre@pichuang (v0.4.0) (disabled)'; fi ;;
+              "plugin install azure-sre@pichuang")
+                [ -n "$source" ] || exit 1
+                if [ -z "${AZOPS_TEST_COPILOT_STAYS_DISABLED:-}" ]; then : > "$plugin"; fi ;;
+              "plugin update azure-sre@pichuang") [ -f "$plugin" ] || exit 1 ;;
+              "plugin uninstall azure-sre@pichuang") marketplace_readable && rm -f "$plugin" || exit 1 ;;
+              "plugin marketplace remove --force pichuang") rm -f "$plugin" "$market" ;;
+              "plugin marketplace remove pichuang")
+                if ! marketplace_readable; then printf '%s\n' 'Cannot verify marketplace dependents' >&2; exit 1; fi
+                if [ -f "$plugin" ]; then printf '%s\n' 'Use --force to remove an in-use marketplace' >&2; exit 1; fi
+                rm -f "$market" ;;
+              *) exit 1 ;;
             esac
             exit 0
             """.Replace("\r\n", "\n") + "\n");
@@ -188,6 +242,8 @@ public sealed class PsInstaller(string name, string exe) : Installer
         c.Env["LOCALAPPDATA"] = local;
         c.Env["HOME"] = release.PowerShellHome;
         c.Env["USERPROFILE"] = release.PowerShellHome;
+        c.Env["COPILOT_HOME"] = Path.Combine(dir, "copilot-home");
+        c.Env["COPILOT_CACHE_HOME"] = Path.Combine(dir, "copilot-cache");
         foreach (var temp in new[] { "TMPDIR", "TEMP", "TMP" })
             c.Env[temp] = Directory.CreateDirectory(Path.Combine(dir, "tmp")).FullName;
         c.Env["AZOPS_RELEASE_BASE_URL"] = release.Releases;
@@ -217,7 +273,7 @@ public sealed class PsInstaller(string name, string exe) : Installer
     }
 
     public override RunResult Run(Case c, params string[] args) =>
-        Proc.Run(exe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", Script, .. args.Select(Opt)], Environment(c), workDir: c.Dir);
+        Proc.Run(exe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", c.InstallerFile ?? Script, .. args.Select(Opt)], Environment(c), workDir: c.Dir);
 
     // The same as Run, with the output in UTF-8. On Windows, PowerShell writes redirected output in the console's code
     // page, which has no curly quotes, so a path that contains them would come back changed.
@@ -240,11 +296,42 @@ public sealed class PsInstaller(string name, string exe) : Installer
         return Proc.Run(exe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command], env);
     }
 
-    public override RunResult RunWithFailingSwap(Case c, params string[] args) =>
-        Proc.Run(exe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-            "function Move-Item { param($LiteralPath, $Destination) if ($LiteralPath -like '*.azops-stage*') { throw 'injected failure' }; " +
-            "Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination $Destination }; " +
-            $"& ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{Script}'))) {string.Join(' ', args.Select(Opt))}"], Environment(c), workDir: c.Dir);
+    public override RunResult RunWithFailingSwap(Case c, params string[] args)
+    {
+        var env = Environment(c);
+        env["AZOPS_TEST_SCRIPT"] = c.InstallerFile ?? Script;
+        env["AZOPS_TEST_ARGS"] = string.Join('\n', args.Select(Opt));
+        env["AZOPS_TEST_SIGNAL"] = c.Env.GetValueOrDefault("AZOPS_TEST_SIGNAL");
+        return Proc.Run(exe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            """
+            function Move-Item {
+                param($LiteralPath, $Destination)
+                if ($LiteralPath -like '*.azops-stage*') {
+                    if ($env:AZOPS_TEST_SIGNAL -eq 'INT') {
+                        & /bin/kill -s INT $PID
+                        Start-Sleep -Seconds 1
+                    }
+                    throw 'injected failure'
+                }
+                Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination
+            }
+            $a = @(); if ($env:AZOPS_TEST_ARGS) { $a = $env:AZOPS_TEST_ARGS -split [char]10 }
+            & $env:AZOPS_TEST_SCRIPT @a; exit $LASTEXITCODE
+            """], env, workDir: c.Dir);
+    }
+
+    // Run the installer after defining the functions in the prelude, which stand in for cmdlets the installer calls.
+    public RunResult RunWithPrelude(Case c, string prelude, params string[] args)
+    {
+        var env = Environment(c);
+        env["AZOPS_TEST_SCRIPT"] = c.InstallerFile ?? Script;
+        env["AZOPS_TEST_ARGS"] = string.Join('\n', args.Select(Opt));
+        return Proc.Run(exe, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", prelude + """
+
+            $a = @(); if ($env:AZOPS_TEST_ARGS) { $a = $env:AZOPS_TEST_ARGS -split [char]10 }
+            & $env:AZOPS_TEST_SCRIPT @a; exit $LASTEXITCODE
+            """], env, workDir: c.Dir);
+    }
 
     // Run a command line in this PowerShell with the case's environment.
     public RunResult Command(Case c, string command) =>
@@ -278,9 +365,47 @@ public sealed class PsInstaller(string name, string exe) : Installer
         Directory.CreateDirectory(dir);
         File.WriteAllText(Path.Combine(dir, "copilot.ps1"), $$"""
             $line = $args -join ' '
-            Add-Content -LiteralPath '{{log}}' -Value $line
-            if ($line -eq 'plugin list' -and (Test-Path -LiteralPath '{{state}}')) { '  * azure-sre@pichuang (v0.3.0)' }
-            if ($line -eq 'plugin install azure-sre@pichuang') { Set-Content -LiteralPath '{{state}}' -Value 1 }
+            [IO.File]::AppendAllText('{{log}}', $line + "`n")
+            if ($line -eq $env:AZOPS_TEST_COPILOT_FAIL) { [Console]::Error.WriteLine('injected Copilot CLI failure'); exit 1 }
+            $market = '{{state}}.marketplace'
+            $plugin = '{{state}}'
+            $source = ''
+            if ([IO.File]::Exists($market)) { $source = [IO.File]::ReadAllText($market).TrimEnd("`r", "`n") }
+            $marketplaceReadable = -not $source.StartsWith('Local: ') -or
+                [IO.File]::Exists((Join-Path ($source.Substring(7)) '.github/plugin/marketplace.json'))
+            $bullet = [char]0x2022
+            switch -Wildcard ($line) {
+                'plugin marketplace list' { if ($source) { "  $bullet pichuang ($source)" } }
+                'plugin marketplace add *' {
+                    if ($source) {
+                        [Console]::Error.WriteLine('Failed to add marketplace: Marketplace "pichuang" already registered')
+                        exit 1
+                    }
+                    $source = if ($args[3] -eq 'pichuang/azure-sre-skills') { "GitHub: $($args[3])" } else { "Local: $($args[3])" }
+                    [IO.File]::WriteAllText($market, $source + "`n")
+                }
+                'plugin list' {
+                    if (-not $marketplaceReadable) { exit 0 }
+                    if ([IO.File]::Exists($plugin)) { "  $bullet azure-sre@pichuang (v0.4.0) (enabled)" }
+                    elseif ($source.StartsWith('Local: ')) { "  $bullet azure-sre@pichuang (v0.4.0) (disabled)" }
+                }
+                'plugin install azure-sre@pichuang' {
+                    if (-not $source) { exit 1 }
+                    if (-not $env:AZOPS_TEST_COPILOT_STAYS_DISABLED) { [IO.File]::WriteAllText($plugin, '') }
+                }
+                'plugin update azure-sre@pichuang' { if (-not [IO.File]::Exists($plugin)) { exit 1 } }
+                'plugin uninstall azure-sre@pichuang' {
+                    if (-not $marketplaceReadable) { exit 1 }
+                    [IO.File]::Delete($plugin)
+                }
+                'plugin marketplace remove --force pichuang' { [IO.File]::Delete($plugin); [IO.File]::Delete($market) }
+                'plugin marketplace remove pichuang' {
+                    if (-not $marketplaceReadable) { [Console]::Error.WriteLine('Cannot verify marketplace dependents'); exit 1 }
+                    if ([IO.File]::Exists($plugin)) { [Console]::Error.WriteLine('Use --force to remove an in-use marketplace'); exit 1 }
+                    [IO.File]::Delete($market)
+                }
+                default { exit 1 }
+            }
             exit 0
             """);
     }

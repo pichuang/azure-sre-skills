@@ -287,6 +287,8 @@ public abstract class SafetyScenarios(string installer) : ScenarioBase(installer
     {
         var i = Need();
         var c = i.NewCase(release, "settings");
+        c.Env["HOME"] = c.Dir;
+        c.Env["USERPROFILE"] = c.Dir;
         var settings = new Dictionary<string, string>
         {
             [Path.Combine(c.Dir, ".zshrc")] = "# my settings",
@@ -297,15 +299,33 @@ public abstract class SafetyScenarios(string installer) : ScenarioBase(installer
             File.WriteAllText(file, text);
         var other = Path.Combine(c.Dir, "other", "azops");
 
+        void CheckSettings()
+        {
+            foreach (var (file, text) in settings)
+                Assert.Equal(text, File.ReadAllText(file));
+            Assert.False(Directory.Exists(Path.Combine(c.Dir, ".config")));
+        }
+
         Expect(i.Run(c, "--add-to-path"), i, c, 2, "azops-install: error: unknown option: {opt:add-to-path}.");
         Assert.Equal(0, i.Run(c).ExitCode);
         Assert.Equal(0, i.Run(c, "--install-dir", other).ExitCode);
         Assert.Equal(0, i.Run(c, "--uninstall", "--install-dir", Path.Combine(c.Dir, "missing")).ExitCode);
         Assert.Equal(0, i.Run(c, "--uninstall", "--install-dir", other).ExitCode);
         Assert.Equal(0, i.Run(c, "--uninstall").ExitCode);
-        foreach (var (file, text) in settings)
-            Assert.Equal(text, File.ReadAllText(file));
-        Assert.False(Directory.Exists(Path.Combine(c.Dir, ".config")));
+        CheckSettings();
+
+        var gitConfig = Path.Combine(c.Dir, ".gitconfig");
+        File.WriteAllText(gitConfig, "[user]\n");
+        settings[gitConfig] = "[user]\n";
+        _ = new OfflineTools(i, c);
+        _ = new OfflinePackage(i, c);
+        Expect(i.Run(c), i, c, 0, "Installed the azure-sre plugin");
+        CheckSettings();
+        _ = new OfflinePackage(i, c, "0.5.0");
+        Expect(i.Run(c), i, c, 0, "Upgraded azops 0.4.0 -> 0.5.0");
+        CheckSettings();
+        Expect(i.Run(c, "--uninstall"), i, c, 0, "Removed the pichuang marketplace");
+        CheckSettings();
     }
 
     [ScenarioFact]
@@ -403,14 +423,26 @@ public class ShSafetyTests
         Assert.Equal(0, i.Run(c, "--version", "0.4.0").ExitCode);
         c.Env["AZOPS_RELEASE_BASE_URL"] = release.FlakyReleases;
         c.Env["AZOPS_DOWNLOAD_TIMEOUT"] = "5";
+        // A stand-in for curl records the time limit each attempt was given, then runs curl.
+        var bin = Directory.CreateDirectory(Path.Combine(c.Dir, "curlbin")).FullName;
+        var limits = Path.Combine(c.Dir, "curl-limits");
+        File.WriteAllText(Path.Combine(bin, "curl"), $"#!/bin/sh\nprintf '%s\\n' \"$*\" | sed -n 's/.*--max-time \\([0-9]*\\) .*/\\1/p' >> '{limits}'\nPATH=/usr/bin:/bin:/usr/sbin:/sbin exec curl \"$@\"\n");
+        File.SetUnixFileMode(Path.Combine(bin, "curl"), (UnixFileMode)0b111_101_101);
+        c.PathPrefix.Insert(0, bin);
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var r = i.Run(c);
         var elapsed = clock.Elapsed;
         var asset = "latest/download/" + i.AssetFor(i.DefaultRid);
         Assert.True(r.ExitCode == 1 && r.Has($"azops-install: error: couldn't download {release.FlakyReleases}/{asset}."), r.ToString());
         Assert.Equal(2, release.Server.FlakyHits(asset));
-        // 5 seconds, plus the time to start the shell and curl. Without a shared limit this takes 6 or more.
-        Assert.True(elapsed < TimeSpan.FromSeconds(5.7), $"took {elapsed}\n{r}");
+        // The first attempt gets the whole limit. The retry, after a failed attempt and a second of waiting, gets
+        // what is left of the same 5 seconds, and never the whole limit again. The installer computes it in whole
+        // seconds from the time elapsed, so on a busy machine it is smaller, never larger.
+        var given = File.ReadAllLines(limits).Select(int.Parse).ToArray();
+        Assert.True(given.Length == 2 && given[0] == 5 && given[1] is >= 1 and <= 3, $"curl was given {string.Join(", ", given)}\n{r}");
+        // The run ends when the retry's limit does: 5 seconds, plus the time to start the shell and curl, which
+        // on a loaded machine is more than a fraction of a second. A retry that ignored its limit would hang.
+        Assert.True(elapsed < TimeSpan.FromSeconds(5) + TimeSpan.FromSeconds(given[1]), $"took {elapsed}\n{r}");
         Assert.Equal("0.4.0", File.ReadAllLines(Path.Combine(c.InstallDir, ".azops-install"))[0]["version=".Length..]);
     }
 
@@ -509,17 +541,13 @@ public class ShSafetyTests
         var extract = Block("### Verify and extract the archive");
         Assert.Contains("'<archive>'", extract);
         var archive = Path.Combine(release.Work, "releases", "latest", "download", "azops-osx-arm64.tar.gz");
-        var folder = Directory.CreateDirectory(Path.Combine(c.Dir, "azure-sre-skills")).FullName;
+        var folder = Directory.CreateDirectory(Path.Combine(c.Dir, "offline-install")).FullName;
         File.WriteAllText(Path.Combine(folder, "azops"), "mine");
         r = i.Shell(c, extract.Replace("'<archive>'", $"'{archive}'"));
         Assert.True(r.ExitCode != 0 && File.ReadAllText(Path.Combine(folder, "azops")) == "mine", r.ToString());
         Directory.Delete(folder, recursive: true);
         r = i.Shell(c, extract.Replace("'<archive>'", $"'{archive}'"));
         Assert.True(r.ExitCode == 0 && File.Exists(Path.Combine(folder, "azops")), r.ToString());
-
-        // Archiving a checkout writes into a folder that the same command creates.
-        var archiveBlock = Block("clone the repository and archive the checked-out commit");
-        Assert.Matches(@"(?m)^mkdir (\S+) && git archive --format=tar\.gz -o \1/azure-sre-skills\.tar\.gz HEAD$", archiveBlock);
     }
 
     [NeedsTheory("sh")]

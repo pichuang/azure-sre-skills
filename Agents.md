@@ -24,8 +24,8 @@
 |-- scripts/
 |   |-- install.sh              (azops installer for macOS and Linux)
 |   |-- install.ps1             (azops installer for Windows)
-|   |-- package-azops.cs        (builds the release archives)
-|   `-- package-offline.sh
+|   |-- package-azops.cs        (builds the azops and offline install archives)
+|   `-- package-offline.sh      (builds the source archive)
 `-- tests/
     |-- Release.Tests/          (installer, packager, and build script tests)
     `-- regressions.tsv
@@ -46,6 +46,7 @@ Write commit messages in English.
 Write tools and tests in .NET 10. Use PowerShell, written to run in PowerShell 7, only where .NET doesn't fit. `scripts/install.sh` is the one POSIX `sh` script, because a new macOS or Linux machine has neither. Don't add Bash scripts.
 
 - Keep `scripts/install.sh` and `scripts/install.ps1` in step: the same options, defaults, messages, and exit codes. `tests/Release.Tests` compares them.
+- Each installer has one mode line, `mode=online` in `install.sh` and `$script:AzOpsInstallMode = 'online'` in `install.ps1`. Keep it exactly once. `scripts/package-azops.cs` changes it to offline in the copies that go into an offline archive, and `--check` compares those copies with the scripts in the checkout. The online installers never look for a package next to them, and the offline copies never download.
 - The installers write only to the install folder and the `azops` link in `~/.local/bin`. Don't make them edit shell startup files, `PATH`, or anything else the user owns. Print the line for the user to add instead.
 - Keep build settings in `AzOps.csproj` and `build.ps1`. `build.sh` only forwards to `build.ps1`.
 - When you change the supported runtime identifiers, update `AzOps.csproj`, `build.ps1`, `scripts/package-azops.cs`, and `.github/workflows/release.yml` together.
@@ -63,7 +64,7 @@ dotnet test tests/Release.Tests -c Release
 
 Version numbers follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). While the version is `0.y.z`, bump MINOR for new skills or changes that break how people install or call the plugin, and PATCH for fixes and documentation.
 
-The release workflow (`.github/workflows/release.yml`) builds `azops` for every supported runtime identifier, packages and checks the assets, installs them from a local server on macOS, Linux, and Windows, and starts the installed `azops`. A `v*` tag also attaches the assets to a draft release. Every other run is a rehearsal: it does the same work and keeps the assets as the workflow artifact `release-assets`, and it can't write to a tag or a release.
+The release workflow (`.github/workflows/release.yml`) builds `azops` for every supported runtime identifier and checks the archives. On macOS, Linux, and Windows, it tests the online installer against a local server and the offline package with outbound access blocked. A pushed `v*` tag also attaches the assets to a draft release. Every other run is a rehearsal: it does the same work and keeps the assets as the workflow artifact `release-assets`, and it can't write to a tag or a release.
 
 ### Prepare
 
@@ -95,11 +96,19 @@ dotnet test tests/Release.Tests -c Release --filter FullyQualifiedName~InstallsA
 
 `AZOPS_TEST_RELEASE_DIR` must be a full path: the tests run from their build folder, so they stop when the path is relative. One test passes for each installer your OS has; the others are reported as skipped.
 
+To rehearse the offline install, use the same downloaded `dist` folder. Put GitHub Copilot CLI 1.0.129 on `PATH` without signing in, then build `tests/Release.Tests` before blocking outbound access. Set `AZOPS_TEST_OFFLINE_DIR` to the absolute `dist` path and `AZOPS_TEST_RELEASE_VERSION` to `v<version>`. Run:
+
+```text
+dotnet test tests/Release.Tests -c Release --no-build --filter FullyQualifiedName~OfflinePackageInstallsWithTheNetworkBlocked
+```
+
+On macOS, the test applies `sandbox-exec` to the install scenario. On Linux, run the command in a network namespace that has only loopback. On Windows, use the release workflow's outbound firewall rules and cleanup step. The test stops if the test process or installer shell can reach GitHub. Expect one install on macOS or Linux and two on Windows (PowerShell 7 and Windows PowerShell 5.1).
+
 ### Release
 
 1. Merge the pull request. Check that the rehearsal for the merged commit passed, or start one by hand and wait for it.
-2. Tag that commit on `main` as `v<version>` and push the tag. The workflow checks that the tag matches both version fields, then runs the same jobs as the rehearsal and attaches the archives, their `.sha256` files, `SHA256SUMS`, and the offline package to a draft release.
-3. Check the draft: it has an archive and a `.sha256` file for each of the six runtime identifiers, `SHA256SUMS`, and the offline package with its `.sha256` file, and the workflow run is green.
+2. Tag that commit on `main` as `v<version>` and push the tag. The workflow checks that the tag matches both version fields, runs the same jobs as the rehearsal, and attaches the assets to a draft release.
+3. Check that the workflow is green and the draft has 27 files: six `azops-<rid>` archives and their `.sha256` files, six `azure-sre-offline-<rid>` install archives and their `.sha256` files, `SHA256SUMS` for those 12 archives, and `azure-sre-skills-<sha>.tar.gz` with its own `.sha256`.
 4. Wait until every job of the workflow run has finished, and of any second run for the tag: a run replaces the draft's assets one at a time. Then replace the draft's notes with the changelog entry and publish the release by hand. `scripts/install.sh` and `scripts/install.ps1` install the latest published release.
 5. Install from the published release on one machine with the command in `README.md`, and run `azops --help`.
 

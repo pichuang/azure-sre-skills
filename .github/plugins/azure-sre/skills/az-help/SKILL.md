@@ -32,7 +32,7 @@ Answer from this page, in the user's language. Don't run any command. If the use
 - In a plain question, say "Azure", for example "這台 Azure VM 現在健康嗎". Without it, an assistant with other tools installed may look somewhere else.
 - `/az-check` with `--children` added to the question ("含子資源") also reads child resources such as VM extensions; changes then cover one day at most.
 - `/az-run` only supports Azure VMs. For another kind of resource, such as an Azure Arc machine, it says what it found and still reports the script's risk category.
-- `/az-conn`, `/az-check`, and `/az-run` need `azops` from this plugin. They use a copy only when `azops preview-capability` prints `azure-sre-preview-6`. Otherwise they stop and say so; they don't fall back to other queries. A copy in the plugin folder is tried first, and when it is missing or fails the check the copy on `PATH` is tried next. On Windows they use PowerShell steps that haven't been run on a Windows machine yet. If azops is missing or older, there are two ways to get it, in this order. Give the commands only: don't run them yourself.
+- `/az-conn`, `/az-check`, and `/az-run` need `azops` from this plugin. They use a copy only when `azops preview-capability` exits with code 0 and prints exactly `azure-sre-preview-6`. A copy in the plugin folder is tried first, and when it is missing or fails the check the copy on `PATH` is tried next. They stop only if neither copy passes; they don't fall back to other queries. The Windows PowerShell steps haven't been run against Azure from Windows. If neither copy passes, give these two ways to get azops, in this order. Give the commands only: don't run them yourself.
 
   1. Install the release. It needs no .NET SDK and no administrator rights. On macOS or Linux:
 
