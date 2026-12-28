@@ -1,0 +1,11 @@
+// Log Analytics. Which firewall and flow tables have any rows from each resource in
+// the window plus one hour on each side. A table missing here had no rows; that
+// does not prove that nothing happened. NTANetAnalytics has no documented
+// _ResourceId column, so the column is read only where it exists.
+// params: start, end (datetime literals)
+union isfuzzy=true withsource = TableName
+    AZFWNetworkRule, AZFWApplicationRule, AZFWNatRule, AZFWThreatIntel, AZFWIdpsSignature, NTANetAnalytics,
+    (AzureDiagnostics | where Category startswith "AzureFirewall")
+| where TimeGenerated between (({{start}} - 1h) .. ({{end}} + 1h))
+| extend ResourceId = tolower(tostring(column_ifexists("_ResourceId", "")))
+| summarize hits = count(), lastSeen = max(TimeGenerated) by TableName, ResourceId

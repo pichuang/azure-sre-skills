@@ -1,0 +1,23 @@
+// Log Analytics, legacy AzureDiagnostics mode. Parses the msg_s text of network and
+// application rule lines of the form
+// "TCP request from 10.0.1.4:50000 to 10.0.2.5:443. Action: Deny.".
+// Lines without ports (ICMP) and DNAT lines are not parsed; azops says so in its output.
+// Application rule lines carry an FQDN, so they are only possibly related.
+// The port filter applies to the forward direction only.
+// params: src, dst (string literals), port (int, -1 = any), start, end (datetime literals)
+AzureDiagnostics
+| where TimeGenerated between ({{start}} .. {{end}})
+| where Category in ("AzureFirewallNetworkRule", "AzureFirewallApplicationRule")
+| extend msg = tostring(column_ifexists("msg_s", ""))
+| extend Protocol = extract(@"^(\S+) request from ", 1, msg),
+         SourceIp = extract(@" request from ([0-9.]+):[0-9]+ to ", 1, msg),
+         Destination = extract(@" to ([^:\s]+):[0-9]+", 1, msg),
+         DestinationPort = toint(extract(@" to [^:\s]+:([0-9]+)", 1, msg)),
+         Action = extract(@"Action: ?([A-Za-z]+)", 1, msg)
+| where (SourceIp == {{src}} and ({{port}} < 0 or DestinationPort == {{port}})
+         and (Destination == {{dst}} or Category == "AzureFirewallApplicationRule"))
+     or (SourceIp == {{dst}} and Destination == {{src}})
+| extend Direction = iff(SourceIp == {{src}}, 'forward', 'reverse')
+| summarize hits = count(), firstSeen = min(TimeGenerated), lastSeen = max(TimeGenerated)
+    by Direction, Category, Action, Protocol, Destination, DestinationPort, ResourceId = tolower(_ResourceId)
+| order by lastSeen desc

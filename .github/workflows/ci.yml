@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check install.sh and build.sh as POSIX sh
+        run: |
+          shellcheck -s sh scripts/install.sh .github/plugins/azure-sre/tools/azops/build.sh
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Parse the PowerShell scripts
+        run: |
+          $failed = $false
+          foreach ($file in 'scripts/install.ps1', '.github/plugins/azure-sre/tools/azops/build.ps1') {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors)
+            foreach ($e in $errors) { Write-Host "::error file=$file,line=$($e.Extent.StartLineNumber)::$($e.Message)"; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # shells: the installers the release tests must run on this runner; a missing one fails the job.
+          # sh2: a second POSIX shell for install.sh. /bin/sh is dash on Ubuntu and bash on macOS.
+          - { os: ubuntu-latest, shells: 'sh,pwsh', sh2: bash }
+          - { os: macos-latest, shells: 'sh,pwsh', sh2: dash }
+          - { os: windows-latest, shells: 'pwsh,powershell', sh2: '' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        id: sdk
+        with:
+          dotnet-version: 10.0.x
+
+      # Every step below runs even when an earlier one failed, so that one run shows all the failures of a platform.
+      # A failed step still fails the job. Nothing runs after a cancel or without the SDK.
+
+      # Unit tests, then a self-contained publish for the runner's own RID.
+      - name: Test and publish azops (build.ps1)
+        id: build
+        run: ./.github/plugins/azure-sre/tools/azops/build.ps1 -Output (Join-Path $env:RUNNER_TEMP 'azops')
+      # build.ps1 doesn't publish when a unit test fails. The steps below still need the executable, so it is
+      # published here without the tests. The step above stays failed.
+      - name: Publish azops after the step above failed
+        id: republish
+        if: ${{ !cancelled() && steps.build.outcome == 'failure' }}
+        run: ./.github/plugins/azure-sre/tools/azops/build.ps1 -SkipTests -Output (Join-Path $env:RUNNER_TEMP 'azops')
+      - name: Publish with Windows PowerShell 5.1
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && runner.os == 'Windows' }}
+        shell: powershell
+        run: ./.github/plugins/azure-sre/tools/azops/build.ps1 -SkipTests -Output (Join-Path $env:RUNNER_TEMP 'azops51')
+      - name: Publish through build.sh
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && runner.os != 'Windows' }}
+        run: |
+          sh .github/plugins/azure-sre/tools/azops/build.sh -SkipTests -Output (Join-Path $env:RUNNER_TEMP 'azops-sh')
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $env:RUNNER_TEMP 'azops-sh/azops'))) { exit 1 }
+
+      # Skipped, and shown as skipped, when neither publish step above produced the executable.
+      - name: Run the published executable
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || steps.republish.outcome == 'success') }}
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'azops/azops'
+          if ($IsWindows) { $exe += '.exe' }
+          $help = & $exe --help
+          if ($LASTEXITCODE -ne 0 -or $help[0] -ne 'Usage: azops <command> [options]') { Write-Host "::error::azops --help failed"; exit 1 }
+          # A missing subscription is a usage error (exit 2) on every platform, before any Azure call.
+          & $exe whoami
+          if ($LASTEXITCODE -ne 2) { Write-Host "::error::azops whoami exited $LASTEXITCODE, expected 2"; exit 1 }
+          # The preview commands are in the same executable. The az-* skills use it only when it prints this ID.
+          # Exactly one line with exactly this text: -ne ignores case, and on several lines it filters instead of comparing.
+          $capability = @(& $exe preview-capability)
+          if ($LASTEXITCODE -ne 0 -or $capability.Count -ne 1 -or $capability[0] -cne 'azure-sre-preview-6') { Write-Host "::error::azops preview-capability printed '$capability' (exit $LASTEXITCODE)"; exit 1 }
+          $preview = & $exe conn --help
+          if ($LASTEXITCODE -ne 0 -or $preview[0] -ne 'Preview commands (read-only; they need no profile):') { Write-Host "::error::azops conn --help failed"; exit 1 }
+          # Bad input is refused (exit 2) before any sign-in or Azure call, and the unknown option isn't repeated.
+          $refused = & $exe check --no-such-option-Zx9 --json | Out-String
+          if ($LASTEXITCODE -ne 2 -or $refused -notmatch 'Unknown option for check' -or $refused -match 'Zx9') { Write-Host "::error::azops check with an unknown option exited $LASTEXITCODE"; exit 1 }
+          exit 0
+
+      # Packager, installer, and build script tests. The installers run against a fake release served
+      # from 127.0.0.1, and install the build published above to check that it starts.
+      # Without a published build AZOPS_TEST_PUBLISH_DIR is empty, and the tests that install a real build are
+      # skipped by the test project; the others don't need it.
+      - name: Release tooling tests
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        env:
+          AZOPS_TEST_PUBLISH_DIR: ${{ (steps.build.outcome == 'success' || steps.republish.outcome == 'success') && format('{0}/azops', runner.temp) || '' }}
+          AZOPS_TEST_REQUIRE: ${{ matrix.shells }}
+        run: dotnet test tests/Release.Tests -c Release
+      - name: install.sh tests with ${{ matrix.sh2 }}
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' && matrix.sh2 != '' }}
+        env:
+          TEST_SHELL: ${{ matrix.sh2 }}
+          AZOPS_TEST_PUBLISH_DIR: ${{ (steps.build.outcome == 'success' || steps.republish.outcome == 'success') && format('{0}/azops', runner.temp) || '' }}
+          AZOPS_TEST_REQUIRE: sh
+        # Builds for itself: with --no-build it would fail for want of the build of the step above when that step failed to compile.
+        run: dotnet test tests/Release.Tests -c Release --filter "FullyQualifiedName~Release.Tests.Sh"

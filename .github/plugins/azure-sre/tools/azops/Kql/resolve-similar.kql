@@ -1,0 +1,11 @@
+// Resource Graph. Names that start or end like a name that was not found. azops ranks them
+// by edit distance and shows at most three as "similar". They are never used as a match.
+// params: head, tail (lowercase string literals), typeClause and rgClause (boolean expressions built by azops)
+resources
+| project id, name, type = tolower(type), resourceGroup, subscriptionId, location
+| extend lname = tolower(name)
+| where lname startswith {{head}} or lname endswith {{tail}}
+| where {{typeClause}}
+| where {{rgClause}}
+| project match = 'similar', id, name, type, resourceGroup, subscriptionId, location
+| order by name asc, id asc

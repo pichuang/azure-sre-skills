@@ -31,27 +31,44 @@ internal sealed record Cli(
     public bool IncludeChildren { get; init; }
     public int Port { get; init; }
     public ProxyMode ViaProxy { get; init; }
+    public bool AllSubscriptions { get; init; }
+    public string? DestinationIp { get; init; }
+    public int? DestinationPort { get; init; }
 
     public const string Help = """
         Usage: azops <command> [options]
+
+        Read-only commands:
           whoami
-          arg "<KQL>" [--subs all|id,...]
+          arg "<KQL>" [--subs all|id,...]   (default scope: the --subscription; --subs all: every readable one)
           kql "<KQL>"|@file --workspace <resource ID or customer ID>
               [--since 2h | --from <ISO timestamp> --to <ISO timestamp>] [--tz Asia/Taipei]
+          vm-status [<VM name or ID> ...] [--rg <resource group>] [--sub <id>] [--parallel 4]
+          fw-deny [--since 2h] [--top 5] [--src <IP>] [--fqdn <name> | --dst <IP>] [--port <n>]
+          changes <resource name or ID> [--days 7] [--include-children]
+
+        Read-only preview commands (no profile needed):
+          conn | check | run   see azops conn --help
+
+        Commands that run inside a VM:
+        These change guest state and need VM Run Command permission. Get approval before you run one.
           runcmd <VM name or ID>[,...] (--ps "<script>" | --file x.ps1 | --sh "<script>")
                  [--rg <resource group>] [--sub <id>] [--parallel 4] [--managed]
                  [--full [--full-max-chunks 50]]
-          vm-status [<VM name or ID> ...] [--rg <resource group>] [--sub <id>] [--parallel 4]
-          fw-deny [--since 2h] [--top 5] [--fqdn <name>] [--source <IP>]
-          changes <resource name or ID> [--days 7] [--include-children]
           net-path <Windows VM name or ID> <FQDN> [--port 443] [--via-proxy auto|yes|no]
 
         All commands: [--auth sp|cli] [--subscription <CLI auth subscription ID>]
                       [--json] [--timeout <seconds or 2m>]
         Scenario commands: [--profile <file>] (or AZOPS_PROFILE; default ~/.config/azops/profile.json)
+        fw-deny and net-path need a profile; changes runs without one.
         By default --full adds 90s per chunk retrieval call to the 5m per-VM timeout.
         The default is --auth cli. Provide --subscription unless a single subscription can be inferred.
         """;
+
+    // conn, check and run have their own arguments. This carries what the sign-in needs from them.
+    internal static Cli ForSignIn(string? subscription, bool json, TimeSpan timeout) =>
+        new(Command.WhoAmI, AuthMode.Cli, json, timeout, string.IsNullOrWhiteSpace(subscription) ? null : subscription,
+            null, null, null, null, null, null, [], [], null, null, null, null, 4, false, false, DefaultFullMaxChunks, true);
 
     public static Cli? Parse(string[] args)
     {
@@ -73,6 +90,7 @@ internal sealed record Cli(
         var managed = false;
         var full = false;
         var includeChildren = false;
+        var allSubscriptions = false;
         var optionsEnded = false;
         for (var i = 1; i < args.Length; i++)
         {
@@ -152,7 +170,8 @@ internal sealed record Cli(
         DateTimeOffset? from = null, to = null;
         TimeZoneInfo? zone = null;
         ScriptKind? scriptKind = null;
-        string? fqdn = null, sourceIp = null;
+        string? fqdn = null, sourceIp = null, destinationIp = null;
+        int? destinationPort = null;
         var top = 5;
         var days = 7;
         var port = 443;
@@ -169,7 +188,8 @@ internal sealed record Cli(
                 query = positional[0];
                 if (command == Command.Arg)
                 {
-                    if (Get("--subs") is { } subs && !subs.Equals("all", StringComparison.OrdinalIgnoreCase))
+                    allSubscriptions = Get("--subs")?.Equals("all", StringComparison.OrdinalIgnoreCase) == true;
+                    if (Get("--subs") is { } subs && !allSubscriptions)
                         subscriptions = Csv(subs).Select(s => GuidValue(s, "--subs")).Distinct().ToArray();
                     break;
                 }
@@ -221,9 +241,17 @@ internal sealed record Cli(
                 top = Integer(Get("--top"), "--top", top, 1000);
                 if (Get("--fqdn") is { } filter)
                     fqdn = Hostname(filter);
-                if (Get("--source") is { } source)
-                    sourceIp = IPAddress.TryParse(source, out var ip) && !source.Contains('%') ? ip.ToString()
-                        : throw new UsageException("--source requires an IP address.");
+                Require(Get("--src") is null || Get("--source") is null, "--src and --source are the same option. Give only one.");
+                if ((Get("--src") ?? Get("--source")) is { } source)
+                    sourceIp = IpText(source)
+                        ?? throw new UsageException($"{(Get("--src") is null ? "--source" : "--src")} requires an IP address.");
+                if (Get("--dst") is { } destination)
+                    destinationIp = IpText(destination)
+                        ?? throw new UsageException("--dst requires an IP address. Use --fqdn for a host name.");
+                Require(destinationIp is null || fqdn is null, "--dst and --fqdn can't be combined: --dst reads only network rules " +
+                    "and --fqdn reads only application rules, so together they would read neither. Run fw-deny once with each.");
+                if (Get("--port") is { } destinationPortValue)
+                    destinationPort = Integer(destinationPortValue, "--port", 0, 65535);
                 break;
             case Command.Changes:
                 Require(positional.Count == 1 && (positional[0].StartsWith('/') ? IsArmResourceId(positional[0])
@@ -254,13 +282,17 @@ internal sealed record Cli(
                 throw new UsageException("--auth cli requires --subscription when a single subscription cannot be inferred.");
             authSubscription = scope[0];
         }
+        // arg without --subs queries the sign-in subscription. --auth sp has none and keeps every readable subscription.
+        if (command == Command.Arg && Get("--subs") is null && authSubscription is not null)
+            subscriptions = [authSubscription];
 
         return new(command, auth, json, timeout, authSubscription, query, workspace, since, from, to,
             zone, subscriptions, targets, Get("--rg"), scriptKind, script, scriptFile, parallel, managed, full, fullMaxChunks,
             timeoutValue is not null)
         {
             ProfilePath = Get("--profile"), Top = top, Fqdn = fqdn, SourceIp = sourceIp, Days = days,
-            IncludeChildren = includeChildren, Port = port, ViaProxy = viaProxy
+            IncludeChildren = includeChildren, Port = port, ViaProxy = viaProxy,
+            AllSubscriptions = allSubscriptions, DestinationIp = destinationIp, DestinationPort = destinationPort
         };
     }
 
@@ -270,7 +302,7 @@ internal sealed record Cli(
         Command.Kql => key is "--workspace" or "--since" or "--from" or "--to" or "--tz",
         Command.RunCmd => key is "--ps" or "--file" or "--sh" or "--rg" or "--sub" or "--parallel" or "--full-max-chunks",
         Command.VmStatus => key is "--rg" or "--sub" or "--parallel",
-        Command.FwDeny => key is "--profile" or "--since" or "--top" or "--fqdn" or "--source",
+        Command.FwDeny => key is "--profile" or "--since" or "--top" or "--fqdn" or "--source" or "--src" or "--dst" or "--port",
         Command.Changes => key is "--profile" or "--days",
         Command.NetPath => key is "--profile" or "--port" or "--via-proxy",
         _ => false
@@ -289,6 +321,22 @@ internal sealed record Cli(
     private static bool IsVmTarget(string value) => value.StartsWith('/')
         ? IsResourceId(value, "Microsoft.Compute", "virtualMachines")
         : Regex.IsMatch(value, @"\A[A-Za-z0-9_.-]{1,64}\z");
+
+    // An IP address in its usual written form. IPAddress.TryParse alone also takes 443, 10.1 and 010.0.0.1
+    // and reads them as other addresses than the user meant.
+    internal static string? IpText(string value)
+    {
+        if (value.Contains('%') || !IPAddress.TryParse(value, out var ip))
+            return null;
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            var parts = value.Split('.');
+            if (parts.Length != 4 || parts.Any(p => p.Length is 0 or > 3 || !p.All(char.IsAsciiDigit) ||
+                (p.Length > 1 && p[0] == '0') || int.Parse(p, CultureInfo.InvariantCulture) > 255))
+                return null;
+        }
+        return ip.ToString();
+    }
 
     internal static bool IsArmResourceId(string value)
     {

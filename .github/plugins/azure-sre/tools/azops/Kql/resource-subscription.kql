@@ -1,0 +1,7 @@
+// Resource Graph. The display name of one subscription, for the text report only.
+// Zero rows means the name is not shown; nothing else depends on this query.
+// params: id (lowercase string literal, a subscription ID)
+resourcecontainers
+| where type =~ 'microsoft.resources/subscriptions'
+| where tolower(subscriptionId) == {{id}}
+| project name

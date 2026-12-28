@@ -8,6 +8,25 @@
     <Nullable>enable</Nullable>
     <DefaultItemExcludes>$(DefaultItemExcludes);tests/**;out/**</DefaultItemExcludes>
   </PropertyGroup>
+  <!-- A Release build records no folder of the machine that built it: the path to the debug symbols and to each
+       source file starts at /_/azops instead. scripts/package-azops.cs refuses a build that names a build folder.
+       PathMap separates its pairs with a comma and a pair's two paths with an equals sign, so a folder name that
+       has either one writes it twice, as the .NET SDK does for its own maps. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <PathMap>$(MSBuildProjectDirectory.Replace(',', ',,').Replace('=', '=='))=/_/azops</PathMap>
+  </PropertyGroup>
+  <!-- dotnet publish builds a self-contained ReadyToRun executable for the SDK's own RID unless -r says otherwise.
+       build.ps1, build.sh, and the release workflow rely on these defaults. -->
+  <PropertyGroup Condition="'$(_IsPublishing)' == 'true'">
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</RuntimeIdentifier>
+    <SelfContained Condition="'$(SelfContained)' == ''">true</SelfContained>
+    <PublishReadyToRun Condition="'$(PublishReadyToRun)' == ''">true</PublishReadyToRun>
+    <AzOpsSupportedRids>osx-arm64;osx-x64;linux-x64;linux-arm64;win-x64;win-arm64</AzOpsSupportedRids>
+  </PropertyGroup>
+  <Target Name="AzOpsCheckRid" BeforeTargets="Restore;_CheckForInvalidConfigurationAndPlatform" Condition="'$(_IsPublishing)' == 'true'">
+    <Error Condition="!$([System.String]::Copy(';$(AzOpsSupportedRids);').Contains(';$(RuntimeIdentifier);'))"
+           Text="azops publishes for $(AzOpsSupportedRids.Replace(';', ', ')). Pass one of them with -r; got '$(RuntimeIdentifier)'." />
+  </Target>
   <ItemGroup>
     <PackageReference Include="Azure.Core" Version="1.64.0" />
     <PackageReference Include="Azure.Monitor.Query" Version="1.7.1" />
@@ -15,5 +34,6 @@
     <PackageReference Include="Azure.ResourceManager.OperationalInsights" Version="1.4.0" />
     <InternalsVisibleTo Include="AzOps.Tests" />
     <EmbeddedResource Include="NetPathProbe.ps1" LogicalName="AzOps.NetPathProbe.ps1" />
+    <EmbeddedResource Include="Kql/*.kql" LogicalName="AzOps.Kql.%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

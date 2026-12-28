@@ -1,0 +1,13 @@
+// Resource Graph. Azure Monitor alerts whose target is the resource and that started
+// in the window, or that started earlier and are still marked Fired. Advisor recommendations are not alerts and are not queried.
+// params: id (lowercase string literal), start (datetime literal)
+alertsmanagementresources
+| where type =~ 'microsoft.alertsmanagement/alerts'
+| extend e = properties.essentials
+| where tolower(tostring(e.targetResource)) == {{id}}
+| extend startedAt = todatetime(e.startDateTime)
+| where startedAt >= {{start}} or tostring(e.monitorCondition) =~ 'Fired'
+| project name, severity = tostring(e.severity), monitorCondition = tostring(e.monitorCondition),
+          alertState = tostring(e.alertState), signalType = tostring(e.signalType),
+          monitorService = tostring(e.monitorService), startedAt
+| order by startedAt desc

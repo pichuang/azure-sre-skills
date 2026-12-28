@@ -1,0 +1,13 @@
+// Log Analytics, resource-specific table. Network rule decisions for the pair. Rows
+// in the reverse direction (source and destination swapped) are returned separately and
+// never decide the answer; the log does not say which end opened the connection.
+// params: src, dst (string literals), port (int, -1 = any), start, end (datetime literals)
+AZFWNetworkRule
+| where TimeGenerated between ({{start}} .. {{end}})
+| where (SourceIp == {{src}} and DestinationIp == {{dst}} and ({{port}} < 0 or DestinationPort == {{port}}))
+     or (SourceIp == {{dst}} and DestinationIp == {{src}})
+| extend Direction = iff(SourceIp == {{src}}, 'forward', 'reverse')
+| summarize hits = count(), firstSeen = min(TimeGenerated), lastSeen = max(TimeGenerated)
+    by Direction, Action, ActionReason, Protocol, DestinationPort, Policy, RuleCollectionGroup, RuleCollection, Rule,
+       ResourceId = tolower(_ResourceId)
+| order by lastSeen desc

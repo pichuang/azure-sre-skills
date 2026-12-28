@@ -1,0 +1,22 @@
+// Resource Graph. Every readable Azure Firewall, flow log, and Log Analytics workspace.
+// The column is named entry because kind is reserved in Resource Graph.
+resources
+| where type =~ 'microsoft.network/azurefirewalls'
+| project entry = 'firewall', id, subscriptionId, location,
+          privateIps = pack_array(tostring(properties.ipConfigurations[0].properties.privateIPAddress),
+                                  tostring(properties.hubIPAddresses.privateIPAddress))
+| union (
+    resources
+    | where type =~ 'microsoft.network/networkwatchers/flowlogs'
+    | extend ta = properties.flowAnalyticsConfiguration.networkWatcherFlowAnalyticsConfiguration
+    | project entry = 'flowLog', id, subscriptionId, location,
+              enabled = tobool(properties.enabled),
+              target = tostring(properties.targetResourceId),
+              taEnabled = tobool(ta.enabled),
+              taWorkspaceResourceId = tostring(ta.workspaceResourceId))
+| union (
+    resources
+    | where type =~ 'microsoft.operationalinsights/workspaces'
+    | project entry = 'workspace', id, subscriptionId, location,
+              customerId = tostring(properties.customerId))
+| order by entry asc, id asc
