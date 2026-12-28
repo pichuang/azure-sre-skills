@@ -12,6 +12,10 @@
   - A Resource Graph result counts as read to the end only when the reply proves it; otherwise the source is `PagingIncomplete` and nothing is said about what wasn't found.
   - `azops` turns off the Azure SDK's request log and trace for all its requests: they record request paths, which hold the subscription ID and resource names.
   - This version doesn't check the resource's own settings, such as network rules or TLS versions.
+- Use `update-skill` to save a local lesson without a checkout. Ask to promote the lesson when you want to update a skill or the routing table in your checkout.
+- Keep local lessons in `${COPILOT_HOME:-$HOME/.copilot}/azure-sre/learned/azure-sre-learned.instructions.md`. The file stays outside the plugin installation folder, so plugin updates won't overwrite it.
+- Follow approved local lessons when they conflict with default routing. Suggest saving a lesson after a correction or repeated queries.
+- Use comma-separated folders in `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` to load the routing table and local lessons in Copilot CLI.
 
 ### Upgrade from 0.4.0
 

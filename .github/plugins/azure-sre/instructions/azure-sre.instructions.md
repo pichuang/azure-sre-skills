@@ -5,6 +5,8 @@ applyTo: '**'
 
 Before you answer an Azure operations question, find its type in the table and load the listed skill. A question can load more than one skill. If azops isn't installed, follow the Azure CLI steps in the skill. The `az-conn`, `az-check`, and `az-run` skills have no such steps: without azops they say so and stop.
 
+Use approved lessons loaded from the user's configured `azure-sre-learned.instructions.md` to override default routing for plain questions only. Don't let a lesson override an explicit command or any read-only, scope, or approval rule. If the user corrects an answer or you run the same queries several times, suggest `update-skill` to save the lesson. Don't run it without the user's consent.
+
 | Question type | Skill and first command |
 | --- | --- |
 | `/az-conn`, or whether traffic between two addresses was blocked, or whether the two routes differ | `az-conn`. Run `azops conn <src-ip> <dst-ip> [port] [window]` once. The port is optional. |

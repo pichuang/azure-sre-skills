@@ -37,7 +37,7 @@
 2. Add `.github/skills/<name>` as a relative symlink to `../plugins/azure-sre/skills/<name>`. Check that Git records mode `120000`.
 3. List the skill in `README.md` and update the routing instructions if a new question type needs a route.
 
-Keep skill workflows read-only against Azure. `update-skill` can edit a local checkout. Use placeholders such as `<tenant-id>` and `<subscription-id>` in docs and examples. Keep real IDs, IP addresses, and internal names out of the repository.
+Keep skill workflows read-only against Azure. `update-skill` saves user-approved lessons in the user's local lessons file and can edit a checkout only when asked to promote a lesson. Never save or promote a lesson that relaxes read-only, scope, or approval rules. Use placeholders such as `<tenant-id>` and `<subscription-id>` in docs and examples. Keep real IDs, IP addresses, and internal names out of the repository.
 
 Write commit messages in English.
 

@@ -1,6 +1,6 @@
 # Azure SRE Skills
 
-Azure SRE Skills gives Azure operators ten skills for GitHub Copilot CLI and Claude Code: four preview slash commands, five read-only diagnostic skills for routine checks and incident triage, and an `update-skill` skill that turns lessons from a conversation into skill edits. Use them to route questions to the right diagnostic workflow and gather evidence. In a GitHub Copilot benchmark of eight Azure operations questions, adding skills, routing, and prewritten scenario commands raised `gpt-6.2-sol` accuracy from 0.59 to 0.66 and improved correct skill selection from 3/8 to 8/8.
+Azure SRE Skills gives Azure operators ten skills for GitHub Copilot CLI and Claude Code: four preview slash commands, five read-only diagnostic skills for routine checks and incident triage, and an `update-skill` skill that saves approved lessons locally or promotes them to a checkout. Use them to route questions to the right diagnostic workflow and gather evidence. In a GitHub Copilot benchmark of eight Azure operations questions, adding skills, routing, and prewritten scenario commands raised `gpt-6.2-sol` accuracy from 0.59 to 0.66 and improved correct skill selection from 3/8 to 8/8.
 
 ## Commands
 
@@ -272,7 +272,7 @@ Open the extracted `azure-sre-offline-<rid>` folder and run:
 
 The installer in the package installs only from the `payload` folder next to it and never downloads anything. If that folder is missing or incomplete, it stops with exit code 4. The installer verifies the payload and registers the plugin from the install folder. Keep the install folder: Copilot CLI loads the plugin from that location. You can delete the extracted package after installation, or keep it to run the uninstaller. Run `copilot plugin list` to check that `azure-sre@pichuang` is enabled, and `copilot skill list` to check that the ten skills are available. The skills still need access to the model and Azure endpoints to run diagnostics.
 
-The routing instructions are in the install folder, at `.github/plugins/azure-sre/instructions/azure-sre.instructions.md`. Copy that file to `.github/instructions/` in the repository or workspace where you run Copilot. The default install folder is `~/.local/share/azops` on macOS and Linux and `%LOCALAPPDATA%\Programs\azops` on Windows.
+The routing instructions are in the install folder, at `.github/plugins/azure-sre/instructions/azure-sre.instructions.md`. Copy that file to `.github/instructions/` in the repository or workspace where you run Copilot, or [configure Copilot CLI to load it from the install folder](#add-the-routing-instructions). With either method, [add the personal lessons folder separately](#add-the-routing-instructions) to load saved lessons. The default install folder is `${XDG_DATA_HOME:-$HOME/.local/share}/azops` on macOS and Linux and `%LOCALAPPDATA%\Programs\azops` on Windows.
 
 The package doesn't include Azure CLI extensions. If you need the `resource-graph` or `log-analytics` extension, download its `.whl` file from the [Azure CLI extension index](https://learn.microsoft.com/en-us/cli/azure/azure-cli-extensions-list) on a connected machine, copy it over, and run `az extension add --source '<path-to-whl>'`.
 
@@ -308,7 +308,9 @@ Confirm that `azure-sre` is enabled in the plugin list. In the skill list, check
 
 ## Add the routing instructions
 
-The plugin installs the skills but not the routing table. In the benchmark, the routing table raised correct skill selection on open-ended questions from 3/8 to 8/8. Copy [`azure-sre.instructions.md`](.github/plugins/azure-sre/instructions/azure-sre.instructions.md) to `.github/instructions/` in the repository or workspace where you run Copilot:
+The plugin installs the skills but doesn't load the routing table. In the benchmark, the routing table raised correct skill selection on open-ended questions from 3/8 to 8/8.
+
+To load routing for one repository or workspace, copy [`azure-sre.instructions.md`](.github/plugins/azure-sre/instructions/azure-sre.instructions.md) to its `.github/instructions/` folder. This loads routing, not personal lessons. For an offline install, use the installed copy instead of downloading it:
 
 ```bash
 mkdir -p .github/instructions
@@ -316,6 +318,30 @@ sh -c 'set -C; if [ -e "$2" ] || [ -L "$2" ]; then echo "$2 already exists; not 
 ```
 
 The command downloads to a new temporary file in the same folder, then gives it the final name only if nothing has that name. It stops without writing if `azure-sre.instructions.md` already exists as a file, a folder, a link, or anything else. If it reports that the file exists, compare your copy with the [published file](.github/plugins/azure-sre/instructions/azure-sre.instructions.md) and merge the changes yourself. To replace your copy instead, delete it, then run the command again.
+
+For Copilot CLI, add the personal lessons folder to `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`, even if you've already copied the routing file. If you haven't copied the routing file, you can add its folder to the same variable. Use absolute directory paths separated by commas, not colons:
+
+| What to load | Directory |
+| --- | --- |
+| Personal lessons | `<copilot-home>/azure-sre/learned` |
+| Routing from the GitHub marketplace install | `<copilot-home>/installed-plugins/pichuang/azure-sre/instructions` |
+| Routing from an offline install | `<install-dir>/.github/plugins/azure-sre/instructions` |
+
+`<copilot-home>` is `COPILOT_HOME` when set and nonempty, otherwise the `.copilot` folder in your home directory (for example, `%USERPROFILE%\.copilot` on Windows). Run the line for your shell to add the personal lessons folder while keeping any existing entries:
+
+Bash or Zsh:
+
+```bash
+export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}${COPILOT_HOME:-$HOME/.copilot}/azure-sre/learned"
+```
+
+PowerShell:
+
+```powershell
+$env:COPILOT_CUSTOM_INSTRUCTIONS_DIRS = (@($env:COPILOT_CUSTOM_INSTRUCTIONS_DIRS, (Join-Path $(if ($env:COPILOT_HOME) { $env:COPILOT_HOME } else { Join-Path $HOME '.copilot' }) 'azure-sre/learned')) | Where-Object { $_ }) -join ','
+```
+
+Set the variable before starting Copilot CLI. If you want it set in future terminals, add the line to your shell profile yourself. Run `copilot instruction list` to check for `azure-sre.instructions.md` and, after saving a lesson, `azure-sre-learned.instructions.md`.
 
 ## Prerequisites
 
@@ -363,7 +389,7 @@ dotnet publish .github/plugins/azure-sre/tools/azops/AzOps.csproj -c Release -o 
 | [`azure-net-debug`](.github/plugins/azure-sre/skills/azure-net-debug/SKILL.md) | Traces connectivity through DNS, routes, NSGs, firewalls, and proxies | DNS, TLS, `HTTP 470`, private endpoints, VPN |
 | [`azure-resource-investigate`](.github/plugins/azure-sre/skills/azure-resource-investigate/SKILL.md) | Correlates resource status, change records, and service logs | Who changed a resource, deployment failures, Activity Log, `403` or `5xx` |
 | [`entra-signin-debug`](.github/plugins/azure-sre/skills/entra-signin-debug/SKILL.md) | Investigates Entra sign-in issues using a correlation ID | AADSTS, MFA, Conditional Access, PRT, GSA |
-| [`update-skill`](.github/plugins/azure-sre/skills/update-skill/SKILL.md) | Turns one lesson from the current conversation into a minimal edit to a skill or the routing table, plus a regression case | A skill picked the wrong workflow, ran the wrong query, or repeated the same queries |
+| [`update-skill`](.github/plugins/azure-sre/skills/update-skill/SKILL.md) | Saves one approved lesson without a checkout, or promotes it to a skill or routing edit with a regression case on request | A skill picked the wrong workflow, ran the wrong query, or repeated the same queries |
 
 ## Configure your environment
 
@@ -373,11 +399,16 @@ dotnet publish .github/plugins/azure-sre/tools/azops/AzOps.csproj -c Release -o 
 
 ## Keep the skills up to date
 
-The installed plugin is overwritten when you run `copilot plugin update`, so edit a fork instead:
+After you correct an Azure answer, run `update-skill` in the same conversation. Copilot shows you the proposed lesson and saves it locally only after you approve. You don't need a checkout. New sessions load saved lessons only if you [configure the personal lessons folder](#add-the-routing-instructions); copying the routing file doesn't configure it. If the folder isn't configured, `update-skill` shows you how to add it without editing your shell settings.
 
-1. Fork this repository and clone it. Set `AZURE_SRE_SKILLS_DIR` to the clone's path.
-2. When an answer goes wrong, ask Copilot to run `update-skill` in the same conversation. It summarizes the lesson, edits one file in the clone, adds a line to `tests/regressions.tsv`, and shows the diff before it commits.
-3. Test the change with `copilot --plugin-dir "$AZURE_SRE_SKILLS_DIR/.github/plugins/azure-sre"`, then push to your fork. Install from the fork with `copilot plugin marketplace add <owner>/azure-sre-skills`, and pick up later changes with `copilot plugin update`.
+To review or change lessons, open `<copilot-home>/azure-sre/learned/azure-sre-learned.instructions.md` in an editor. Edit or delete an entry, or delete the file to remove all lessons. Keep the lessons folder outside the plugin and `azops` install folders, including when you choose a custom install folder. Upgrades and uninstalls leave it alone. Even after uninstalling the plugin, Copilot CLI still loads the file if the folder remains in `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`. Remove that entry to stop loading lessons without deleting them.
+
+To promote a lesson upstream, use a checkout you own, such as a fork:
+
+1. Fork this repository and clone it, or use an existing checkout. Set `AZURE_SRE_SKILLS_DIR` to the checkout path.
+2. Ask Copilot to "promote this lesson." It edits one skill or the routing table, adds a line to `tests/regressions.tsv`, and shows you the diff. Approve the changes before Copilot commits.
+3. [Test the checkout's skills and routing](.github/plugins/azure-sre/skills/update-skill/SKILL.md#promote-a-lesson-upstream-1) in a separate terminal, without loading your local lessons or a workspace routing copy.
+4. To use the change from your fork, push it and add the fork with `copilot plugin marketplace add <owner>/azure-sre-skills`. Pick up later changes with `copilot plugin update`; if you copied the routing file, update that copy separately. Keep the local lesson until you've confirmed that your normal Copilot session loads the promoted change, then review and approve its removal separately.
 
 Keep tenant, subscription, and resource values in your private profile, not in skills.
 
@@ -457,7 +488,7 @@ Keep tenant, subscription, and resource values in your private profile, not in s
 
 ## Known limitations
 
-- The plugin's diagnostic workflows are read-only. `update-skill` edits only local files in your clone. The diagnostic workflows don't run VM Run Command. The bundled `azops` CLI also has commands that authorized operators can run separately, outside the plugin's read-only workflows.
+- The plugin's diagnostic workflows are read-only. `update-skill` saves approved lessons locally and edits a checkout only when you ask to promote a lesson. The diagnostic workflows don't run VM Run Command. The bundled `azops` CLI also has commands that authorized operators can run separately, outside the plugin's read-only workflows.
 - When you bring your own key (BYOK) through `providers.json`, Copilot CLI can send more than the 128 tools the Azure Responses API accepts. Use `COPILOT_PROVIDER_*` environment variables instead, such as `COPILOT_PROVIDER_TYPE=openai`, `COPILOT_PROVIDER_BASE_URL`, and `COPILOT_PROVIDER_WIRE_API=responses`. Check that `COPILOT_PROVIDERS_CONFIG` doesn't point to another configuration file. If you still exceed the limit, disable tools or MCP servers you don't need for the session.
 - Accuracy in the benchmark was about 0.6 to 0.7. Review the evidence and verify the results before acting.
 - `azops` releases cover macOS, Linux, and Windows on x64 and Arm64. Linux builds need glibc, so musl-based distributions such as Alpine aren't supported. They also need the libraries that every self-contained .NET app needs, such as ICU, OpenSSL, `libgcc`, and `libstdc++`. See the [.NET dependencies on Linux](https://learn.microsoft.com/dotnet/core/install/linux-scripted-manual#dependencies). Release 0.3.0 and earlier have no `azops` binaries.
