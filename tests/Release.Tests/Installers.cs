@@ -92,10 +92,38 @@ public sealed class ShInstaller(string shell) : Installer
         return c;
     }
 
+    // The system folders install.sh runs with, without the machine's own az and copilot: a CI runner has az in
+    // /usr/bin, and a case that says there is no Azure CLI must not find that one.
+    public static string SystemPath => systemPath.Value;
+    private static readonly Lazy<string> systemPath = new(() =>
+        HideTools(["/usr/bin", "/bin", "/usr/sbin", "/sbin"], ["az", "copilot"], Path.Combine(ReleaseFixture.Shared.Work, "system")));
+
+    // The folders as a PATH value. A folder that holds one of the hidden tools is replaced by a new folder under
+    // shadowRoot with a link to everything else in it.
+    internal static string HideTools(string[] dirs, string[] hidden, string shadowRoot)
+    {
+        var path = new List<string>();
+        foreach (var dir in dirs)
+        {
+            // A link that leads nowhere still has the name, so look at the entry and not at what it points to.
+            if (!hidden.Any(name => new FileInfo(Path.Combine(dir, name)) is { } tool && (tool.Exists || tool.LinkTarget is not null)))
+            {
+                path.Add(dir);
+                continue;
+            }
+            var shadow = Directory.CreateDirectory(Path.Combine(shadowRoot, path.Count.ToString())).FullName;
+            foreach (var entry in Directory.EnumerateFileSystemEntries(dir))
+                if (!hidden.Contains(Path.GetFileName(entry)))
+                    File.CreateSymbolicLink(Path.Combine(shadow, Path.GetFileName(entry)), entry);
+            path.Add(shadow);
+        }
+        return string.Join(':', path);
+    }
+
     // A case can replace the system folders on PATH, for example to hide curl.
     private Dictionary<string, string?> Environment(Case c)
     {
-        var system = c.Env.TryGetValue("PATH", out var own) && own is not null ? own : "/usr/bin:/bin:/usr/sbin:/sbin";
+        var system = c.Env.TryGetValue("PATH", out var own) && own is not null ? own : SystemPath;
         return new Dictionary<string, string?>(c.Env) { ["PATH"] = string.Join(':', c.PathPrefix.Append(system)) };
     }
 

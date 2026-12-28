@@ -71,7 +71,8 @@ internal sealed class OfflineTools
     {
         var bin = Directory.CreateDirectory(Path.Combine(c.Dir, "offline-bin")).FullName;
         c.PathPrefix.Insert(0, bin);
-        c.Env["PATH"] = i is ShInstaller ? "/usr/bin:/bin:/usr/sbin:/sbin" : bin;
+        // The case decides whether copilot and az exist: nothing of the machine's own may stand in for them.
+        c.Env["PATH"] = i is ShInstaller ? ShInstaller.SystemPath : bin;
         copilotPath = Path.Combine(bin, i is ShInstaller ? "copilot" : "copilot.ps1");
         Log = Path.Combine(c.Dir, "copilot.log");
         Plugin = Path.Combine(c.Dir, "copilot.state");
@@ -107,10 +108,11 @@ public abstract class OfflineScenarios(string installer) : ScenarioBase(installe
         var exe = OfflineExe(i, c);
         Assert.True(File.Exists(exe), exe);
         var result = OperatingSystem.IsWindows()
-            ? Proc.Run(exe, ["/d", "/c", "echo", "azops fixture"], c.Env, workDir: c.Dir)
+            // One word: an argument with a space is passed in quotes, and cmd's echo prints the quotes too.
+            ? Proc.Run(exe, ["/d", "/c", "echo", "azops-fixture"], c.Env, workDir: c.Dir)
             : Proc.Run(exe, ["whoami"], c.Env, workDir: c.Dir);
         Assert.True(result.ExitCode == 0, result.ToString());
-        Assert.Equal(OperatingSystem.IsWindows() ? "azops fixture" : $"azops fake {version} whoami", result.Output.Trim());
+        Assert.Equal(OperatingSystem.IsWindows() ? "azops-fixture" : $"azops fake {version} whoami", result.Output.Trim());
         if (i is ShInstaller)
             Assert.Equal(exe, new FileInfo(Link(i, c)).LinkTarget);
         else

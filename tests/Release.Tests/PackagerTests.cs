@@ -643,7 +643,7 @@ public class PackagerTests : IDisposable
 
     public void Dispose()
     {
-        try { Directory.Delete(work, true); }
+        try { TestFolders.Delete(work); }
         catch (IOException) { }
     }
 

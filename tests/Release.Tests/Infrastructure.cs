@@ -98,10 +98,42 @@ public static class Proc
     }
 }
 
+public static class TestFolders
+{
+    // Delete a folder and everything in it. Git marks the objects it writes read-only and hides .git on
+    // Windows, and Windows doesn't delete a read-only file, so those files are made writable first.
+    // A root that is a link is refused: the files behind it belong to whatever it points to.
+    public static void Delete(string dir)
+    {
+        dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
+        if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))
+            throw new InvalidOperationException($"{dir} is a link, so it wasn't removed and nothing behind it was changed.");
+        var all = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+        foreach (var file in Directory.EnumerateFiles(dir, "*", all))
+            if (File.GetAttributes(file).HasFlag(FileAttributes.ReadOnly))
+                File.SetAttributes(file, FileAttributes.Normal);
+        Directory.Delete(dir, recursive: true);
+    }
+
+    // Delete a test's work folder after its body ran. A cleanup that fails doesn't replace the failure of the
+    // body: both are reported. A cleanup that fails alone still fails the test.
+    public static void DeleteAfter(Exception? failure, string dir)
+    {
+        try { Delete(dir); }
+        catch (Exception cleanup) when (failure is not null)
+        {
+            throw new AggregateException("The test failed, and then its work folder couldn't be removed.", failure, cleanup);
+        }
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+}
+
 // Serves a directory over HTTP on 127.0.0.1, like a GitHub Releases tree: missing files return 404.
 internal sealed class FileServer : IDisposable
 {
     private readonly HttpListener listener = new();
+    private readonly CancellationTokenSource stopping = new();
     private readonly string root;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> requestHits = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> flakyHits = new();
@@ -150,7 +182,7 @@ internal sealed class FileServer : IDisposable
         }
     }
 
-    private void Serve(HttpListenerContext context)
+    private async Task Serve(HttpListenerContext context)
     {
         try
         {
@@ -176,7 +208,9 @@ internal sealed class FileServer : IDisposable
                     context.Response.OutputStream.Write("partial"u8);
                     context.Response.OutputStream.Flush();
                 }
-                Thread.Sleep(TimeSpan.FromSeconds(90));
+                // The wait holds no thread, so many stalled downloads don't keep other requests from being served.
+                try { await Task.Delay(TimeSpan.FromSeconds(90), stopping.Token); }
+                catch (OperationCanceledException) { }
                 context.Response.Abort();
                 return;
             }
@@ -210,6 +244,7 @@ internal sealed class FileServer : IDisposable
 
     public void Dispose()
     {
+        stopping.Cancel();
         try { listener.Stop(); listener.Close(); }
         catch (ObjectDisposedException) { }
     }
@@ -228,11 +263,15 @@ public sealed class ReleaseFixture : IDisposable
 
     public string Work { get; } = PhysicalPath(Directory.CreateTempSubdirectory("azops-release-tests-"));
 
+    // The folder with every link above it followed, as the installers print it.
     internal static string PhysicalPath(DirectoryInfo dir)
     {
+        // A root is never a link, and Windows throws when a drive root such as C:\ is asked for its target.
+        if (dir.Parent is not { } parent)
+            return dir.FullName;
         if (dir.ResolveLinkTarget(returnFinalTarget: true) is DirectoryInfo resolved)
             return PhysicalPath(resolved);
-        return dir.Parent is { } parent ? System.IO.Path.Combine(PhysicalPath(parent), dir.Name) : dir.FullName;
+        return System.IO.Path.Combine(PhysicalPath(parent), dir.Name);
     }
 
     internal FileServer Server { get; }

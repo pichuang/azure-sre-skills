@@ -65,6 +65,7 @@ public abstract class RealOfflinePackageScenarios(string installer)
         c.Env["NO_COLOR"] = "1";
         c.Env["SHELL"] = "/bin/sh";
 
+        Exception? failure = null;
         try
         {
             await AssertTestProcessIsOffline();
@@ -164,10 +165,8 @@ public abstract class RealOfflinePackageScenarios(string installer)
             Assert.Null(new FileInfo(Path.Combine(c.CommandDir, "azops")).LinkTarget);
             Assert.False(Directory.Exists(c.InstallDir));
         }
-        finally
-        {
-            work.Delete(recursive: true);
-        }
+        catch (Exception ex) { failure = ex; }
+        TestFolders.DeleteAfter(failure, work.FullName);
     }
 
     private static async Task AssertTestProcessIsOffline()
