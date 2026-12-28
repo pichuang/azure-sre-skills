@@ -132,7 +132,7 @@ public abstract class RealOfflinePackageScenarios(string installer)
                 Assert.True(help.ExitCode == 0 && help.Lines[0] == "Usage: azops <command> [options]", help.ToString());
                 var capability = Proc.Run(exe, ["preview-capability"], c.Env, workDir: home);
                 Assert.True(capability.ExitCode == 0, capability.ToString());
-                Assert.Equal("azure-sre-preview-6\n", capability.Output.ReplaceLineEndings("\n"));
+                Assert.Equal("azure-sre-preview-7\n", capability.Output.ReplaceLineEndings("\n"));
                 Assert.Equal(expectedVersion + "\n", File.ReadAllText(Path.Combine(c.InstallDir, "VERSION")));
                 Assert.Contains(Copilot("plugin list"), line => line.Trim() == $"• azure-sre@pichuang (v{expectedVersion}) (enabled)");
                 Assert.Contains(Copilot("plugin marketplace list"), line => line.Trim() == $"• pichuang (Local: {c.InstallDir})");

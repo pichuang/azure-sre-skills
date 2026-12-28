@@ -8,6 +8,8 @@ internal sealed class FakeReader : IAzureReader
     public const string Sub = "00000000-0000-0000-0000-000000000001";
     public GraphFirstPage Page { get; set; } = new([], 0, false);
     public bool GraphScopeLimited { get; set; }
+    /// <summary>The security reads. Null, as for a reader that has none: check then adds no security part.</summary>
+    public ISecurityReader? Security { get; set; }
     public Dictionary<string, string> Graph { get; } = new();
     public Dictionary<string, Func<IReadOnlyList<Dictionary<string, object?>>>> Logs { get; } = new();
     public Func<ArmRead, JsonElement[]> Arm { get; set; } = _ => [];
@@ -314,7 +316,7 @@ public partial class TriageTests
     public void EveryEmbeddedQueryLoadsAndRefusesUnboundParameters()
     {
         var names = Kql.Names.ToArray();
-        Assert.Equal(17, names.Length);
+        Assert.Equal(21, names.Length);
         foreach (var name in names)
         {
             var template = Kql.Template(name);
@@ -789,7 +791,7 @@ public partial class TriageTests
         Assert.EndsWith("/effectiveNetworkSecurityGroups?api-version=2024-05-01", ArmRead.EffectiveNsgs(NicA).Path);
         // ArmRead has no public constructor and IAzureReader has no write method.
         Assert.Empty(typeof(ArmRead).GetConstructors());
-        Assert.Equal(["ArmGetAsync", "ArmListAsync", "DirectoryObjectsAsync", "get_GraphScopeLimited", "GraphAllAsync", "GraphFirstPageAsync", "LogsAsync", "SubscriptionsAsync"],
+        Assert.Equal(["ArmGetAsync", "ArmListAsync", "DirectoryObjectsAsync", "get_GraphScopeLimited", "get_Security", "GraphAllAsync", "GraphFirstPageAsync", "LogsAsync", "SubscriptionsAsync"],
             typeof(IAzureReader).GetMethods().Select(m => m.Name).Order());
     }
 

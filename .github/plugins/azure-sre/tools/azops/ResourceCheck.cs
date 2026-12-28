@@ -175,8 +175,23 @@ internal static class ResourceCheck
             AlertWindow = alertWindow, HealthProvider = provider, Directory = directory, HealthHistory = await healthHistory,
             SubscriptionName = (await subscriptionName).Value?.Rows.Select(r => Connectivity.Text(r, "name")).FirstOrDefault(n => n.Length > 0)
         };
-        return Evaluate(evidence, context.DeadlineHit) with { Resolved = [resolution] };
+        // The health report is final here: every health read returned, with its pages and retries, and the status,
+        // the verdict and the exit code are set. Only now is the first security request sent, so it can't take any
+        // request quota a health read needed, and its result is attached without changing anything above.
+        var report = Evaluate(evidence, context.DeadlineHit) with { Resolved = [resolution] };
+        var details = report.Details as CheckDetails;
+        var security = await SecurityCheck.RunAsync(context, id, details?.Type, details?.Exists == true, alertWindow);
+        // One sentence of the health part is about something the security part also looks at. With a security part, it
+        // says where, in words that hold whether that read worked or not; nothing else of the health report is touched.
+        return security is null ? report : report with
+        {
+            Security = security,
+            Unknown = report.Unknown.Select(u => u.Contains(RolesAbove, StringComparison.Ordinal) ? $"{u} {RolesAboveSeeSecurity}" : u).ToArray()
+        };
     }
+
+    internal const string RolesAbove = "Role assignments made on the resource group, the subscription or a management group also apply to this resource, and this part did not check changes to them";
+    internal const string RolesAboveSeeSecurity = "Whether the current role assignments were read, and their numbers if they were, is under Security.";
 
     private static string? AsGuid(string? value) => Guid.TryParse(value, out var guid) && guid != Guid.Empty ? guid.ToString() : null;
 
@@ -798,9 +813,10 @@ internal static class ResourceCheck
                 "so two different IDs may be the same application. azops does not guess.");
         if (loose is { Length: > 0 })
             unknown.Add($"{loose.Length} Activity Log event(s) have no operation ID. They are listed one by one and counted as events: several of them can belong to one operation, so their number is not a number of operations.");
-        // e. Role assignments made above the resource apply to it too and are never read. That is said in a line that is
-        // already there, so the answer does not grow by a line every time.
-        const string RolesAbove = "Role assignments made on the resource group, the subscription or a management group also apply to this resource, and they were not checked";
+        // e. Role assignments made above the resource apply to it too, and changes to them are never read here. That is
+        // said in a line that is already there, so the answer does not grow by a line every time. The sentence is about
+        // changes only. RunAsync adds where the current assignments are reported; that sentence is fixed and does not say
+        // whether they were read, because the health report is final before the security part reads anything.
         if (!e.Children && row is not null)
             unknown.Add($"Changes to child resources (for example VM extensions) were not checked. {RolesAbove} either.");
         unknown.Add("Not checked in this preview: metrics, Service Health events, the guest OS, and anything the resource depends on. Advisor recommendations are not alerts and were not read.");

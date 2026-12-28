@@ -1,0 +1,13 @@
+// Resource Graph. Azure Policy states of the resource, one row per assignment and definition.
+// The id of a state row is not unique, so the order uses the whole key to keep pages stable.
+// params: id (lowercase string literal)
+policyresources
+| where type =~ 'microsoft.policyinsights/policystates'
+| where tolower(tostring(properties.resourceId)) == {{id}}
+| project id, assignmentId = tolower(tostring(properties.policyAssignmentId)),
+          definitionId = tolower(tostring(properties.policyDefinitionId)),
+          referenceId = tolower(tostring(properties.policyDefinitionReferenceId)),
+          complianceState = tostring(properties.complianceState), evaluatedAt = tostring(properties.timestamp),
+          assignmentName = tostring(properties.policyAssignmentName),
+          definitionName = tostring(properties.policyDefinitionName)
+| order by id asc, assignmentId asc, definitionId asc, referenceId asc

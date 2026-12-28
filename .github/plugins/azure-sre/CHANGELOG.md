@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### What's new
+
+- **`/az-check` adds a security part.** After the health result is final, `azops check` reads five more sources for the resource: the subscription's Microsoft Defender for Cloud plan settings, Defender assessments, Defender alerts that name the resource by its Azure resource ID, Azure Policy states, and role assignments at or above the resource. The report gets a `Security` section after `Still unknown`, the answer gets a 資安檢查 part before the next steps, and `--json` gets a `security` object.
+  - It can't change the health result, the first line of the report, or the exit code. Read the first line under `Security` (`Complete`, `Partial`, or `NotChecked`) for the state of the security reads.
+  - An unhealthy assessment of severity High or Critical is listed as confirmed risk. Medium and Low assessments and policy states that aren't compliant are listed as needing confirmation. At most five items are listed in the text; the rest are counted, and the JSON has all of them.
+  - A source that returned nothing is reported as not checked, never as "none found": the cause can be a missing permission. The report never says a resource is secure or compliant and gives no score.
+  - Everything is read-only. It reads names, statuses, severities, and times, and no secret, key, or setting value. Names from Azure are cleaned and masked before they are printed, and a value outside the lists `azops` knows is printed as `Unrecognized`. A built-in policy definition is named by a GUID, which is masked; `azops` reads its display name with one GET per definition (five at most; `Coverage` says how many more were left without one) and, when it can't, says the name is masked and numbers the item.
+  - A Resource Graph result counts as read to the end only when the reply proves it; otherwise the source is `PagingIncomplete` and nothing is said about what wasn't found.
+  - `azops` turns off the Azure SDK's request log and trace for all its requests: they record request paths, which hold the subscription ID and resource names.
+  - This version doesn't check the resource's own settings, such as network rules or TLS versions.
+
+### Upgrade from 0.4.0
+
+1. Update the plugin and install the matching `azops`. `/az-conn`, `/az-check`, and `/az-run` now use a copy of `azops` only when `azops preview-capability` prints exactly `azure-sre-preview-7`; a 0.4.0 build prints `azure-sre-preview-6` and is refused. With the plugin updated and `azops` still at 0.4.0, the three skills stop before they run anything, say which copies they tried and what each printed, and give the install commands. They don't run the 0.4.0 build, so `/az-check` never reports a security check that wasn't made. The installer installs the latest published release: until a release with this change is published, it installs 0.4.0 again, and the way to get a matching `azops` is to build it from source (`bash tools/azops/build.sh` in the plugin folder).
+2. A sign-in that can read the resource but not the Defender or Policy data still gets the health report as before. The security part then says which sources returned nothing or were denied. It hasn't been tested with a sign-in that has less than Owner on the subscription.
+3. If you parse the JSON of `check`, the existing fields keep their names and structure. One sentence in `unknown`, about role assignments above the resource, has new wording: it now ends by saying that the current role assignments are reported under `Security`, so don't compare that text with a fixed string. `security` is a new top-level object.
+4. `check` sends five more read requests for each run, and up to five more for the display names of policy definitions. Measured against one VM, 20 runs each: the median run went from 3.0 to 4.9 seconds and the 95th percentile from 4.2 to 5.5 seconds. The security reads stop after 30 seconds at most.
+
 ## 0.4.0
 
 This release adds four preview commands for everyday Azure questions and the first `azops` builds that you can install without building them yourself.

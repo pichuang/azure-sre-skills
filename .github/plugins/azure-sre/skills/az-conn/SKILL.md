@@ -108,7 +108,7 @@ In PowerShell, print the exit code on the next line:
 & '<full path to azops.exe>' preview-capability; "exit code $LASTEXITCODE"
 ```
 
-Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-6`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
+Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-7`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
 
 If no candidate passes, tell the user which copies you tried and what each printed. A copy in the plugin folder is tried first, and when it is missing or fails the check the copy on `PATH` is tried next, so an older build in the plugin folder doesn't hide a newer installed copy. Then give the user these two ways to get azops, in this order. Give the commands only: don't run them yourself.
 
@@ -137,7 +137,7 @@ The exit code says how the run went. The report says what was found. Read both.
 
 | Exit code | Meaning | What to do |
 | --- | --- | --- |
-| 0 | Every planned source finished. | Answer from the report. The verdict can still be inconclusive or unhealthy. |
+| 0 | Every planned source finished. For `/az-check`, that means the health sources; the security part has its own status on the first line under `Security`. | Answer from the report. The verdict can still be inconclusive or unhealthy. |
 | 1 | The run is incomplete: a source failed, was cut short, was skipped, or the time limit passed; or azops got no token and couldn't tell why, as when it couldn't read the sign-in state. | If a report was printed, answer from it first, then say which sources are missing. If only an error was printed and its first line starts with `FAILED:`, follow the `FAILED:` rule below. If the time limit passed before azops found the resources to query, only an error is printed: quote it and stop. |
 | 2 | No result for what was asked: bad input, a resource ID and subscription that disagree, a name that needs a choice or wasn't found, a sign-in the Azure CLI says is missing or expired or a credential that can't be used, the resource to check wasn't found or can't be read, or `run` found none of the VMs that were named. | If a report was printed, answer from it. If only an error was printed and its first line starts with `FAILED:`, follow the `FAILED:` rule below. Otherwise the input was wrong: quote the error and explain the format. |
 

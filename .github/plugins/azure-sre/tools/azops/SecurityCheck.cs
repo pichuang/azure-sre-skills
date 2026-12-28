@@ -1,0 +1,1073 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+
+namespace AzOps;
+
+// The security part of "azops check". It starts after the health report is final, reads on its own budget and its own
+// request settings, and its result is attached to the report: it never changes the health conclusion, the status or
+// the exit code. Every value it prints is a closed-set member, a number, a time or a SafeText (see TextSafety.cs).
+
+// Closed sets. Each has Unrecognized for a value that is missing or not listed here; such a value is never printed.
+// The members are the values that Microsoft Learn documents, with those seen in a read-only lab check added.
+
+[JsonConverter(typeof(JsonStringEnumConverter<AssessmentState>))]
+internal enum AssessmentState { Healthy, Unhealthy, NotApplicable, Unrecognized }
+
+/// <summary>Why Defender gave a status. NotGiven is an empty value, which is the usual case.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<AssessmentCause>))]
+internal enum AssessmentCause
+{
+    NotGiven, OffByPolicy, Exempt, Unknown, NoComplianceReport, NonInternetFacingVms, VmHasNoPublicIp, VnetHasNoAppGateways,
+    PreparationStepFailed, UnsupportedOperationalState, Unrecognized
+}
+
+/// <summary>Informational is an alert severity only. NotRated is a finding whose source gives no severity, such as Azure Policy.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<Severity>))]
+internal enum Severity { Critical, High, Medium, Low, Informational, NotRated, Unrecognized }
+
+[JsonConverter(typeof(JsonStringEnumConverter<RiskLevel>))]
+internal enum RiskLevel { Critical, High, Medium, Low, None, NotGiven, Unrecognized }
+
+[JsonConverter(typeof(JsonStringEnumConverter<ComplianceState>))]
+internal enum ComplianceState { Compliant, NonCompliant, Conflict, Exempt, Unknown, Error, Protected, Unrecognized }
+
+[JsonConverter(typeof(JsonStringEnumConverter<AlertState>))]
+internal enum AlertState { Active, InProgress, Resolved, Dismissed, Unrecognized }
+
+[JsonConverter(typeof(JsonStringEnumConverter<PlanTier>))]
+internal enum PlanTier { Free, Standard, Unrecognized }
+
+[JsonConverter(typeof(JsonStringEnumConverter<PlanName>))]
+internal enum PlanName
+{
+    VirtualMachines, SqlServers, AppServices, StorageAccounts, SqlServerVirtualMachines, KeyVaults, Arm, Dns,
+    OpenSourceRelationalDatabases, CosmosDbs, Containers, KubernetesService, ContainerRegistry, CloudPosture, Api, AI,
+    Discovery, FoundationalCspm, Unrecognized
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<PrincipalKind>))]
+internal enum PrincipalKind { User, Group, ServicePrincipal, ForeignGroup, Device, Unrecognized }
+
+/// <summary>Error codes of Azure Resource Manager and Resource Graph that the security part names. Any other is Unrecognized.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ErrorCode>))]
+internal enum ErrorCode
+{
+    AuthorizationFailed, AuthenticationFailed, InvalidAuthenticationToken, InvalidAuthenticationTokenTenant, ExpiredAuthenticationToken,
+    LinkedAuthorizationFailed, RequestDisallowedByPolicy, SubscriptionNotFound, ResourceNotFound, ResourceGroupNotFound, NotFound,
+    MissingSubscriptionRegistration, NoRegisteredProviderFound, TooManyRequests, RateLimiting, BadRequest, InvalidQuery,
+    InternalServerError, ServiceUnavailable, GatewayTimeout, DisallowedOperation, Unrecognized
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<SourceKind>))]
+internal enum SourceKind { DefenderPlans, DefenderAssessments, DefenderAlerts, PolicyStates, RoleAssignments }
+
+[JsonConverter(typeof(JsonStringEnumConverter<SourceState>))]
+internal enum SourceState { Complete, ZeroRows, PagingIncomplete, ScopePartial, Denied, Timeout, Failed }
+
+[JsonConverter(typeof(JsonStringEnumConverter<SecurityStatus>))]
+internal enum SecurityStatus { NotChecked, Partial, Complete }
+
+[JsonConverter(typeof(JsonStringEnumConverter<NotCheckedReason>))]
+internal enum NotCheckedReason { ResourceNotConfirmed, Timeout, InternalError }
+
+[JsonConverter(typeof(JsonStringEnumConverter<FindingClass>))]
+internal enum FindingClass { ConfirmedRisk, NeedsConfirmation }
+
+[JsonConverter(typeof(JsonStringEnumConverter<FindingKind>))]
+internal enum FindingKind { Defender, Setting, Policy }
+
+/// <summary>Where the name of a policy item comes from. Masked: the definition's name is an ID and no display name was read.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<PolicyNameSource>))]
+internal enum PolicyNameSource { DisplayName, DefinitionName, Masked }
+
+[JsonConverter(typeof(JsonStringEnumConverter<EvidenceKind>))]
+internal enum EvidenceKind { DefenderVerdict, DefenderNote, SettingHit, SettingOpposite, SettingFieldUnknown, PolicyState }
+
+[JsonConverter(typeof(JsonStringEnumConverter<NotCheckedWhat>))]
+internal enum NotCheckedWhat
+{
+    DefenderPlans, DefenderAssessments, DefenderAlerts, PolicyStates, RoleAssignments, TypeSettings, Setting,
+    GroupMembersEligibleAndDenyAssignments, ResourceLevelDefenderPlan
+}
+
+/// <summary>The fixed words for "not checked". They are not interchangeable.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<NotCheckedWhy>))]
+internal enum NotCheckedWhy
+{
+    Denied, ZeroRows, PagingIncomplete, ScopePartial, Timeout, Failed, NotSupported, NotRead, FieldUnknown, Unrecognized,
+    /// <summary>Every assessment that came back is NotApplicable, so nothing was assessed.</summary>
+    NotApplicable
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<CheckedNoneKind>))]
+internal enum CheckedNoneKind { DefenderNoUnhealthy, PolicyAllCompliant, SettingNoHit }
+
+[JsonConverter(typeof(JsonStringEnumConverter<ScopeLevel>))]
+internal enum ScopeLevel { Root, ManagementGroup, Subscription, ResourceGroup, Resource, Elsewhere, Unrecognized }
+
+[JsonConverter(typeof(JsonStringEnumConverter<SettingOutcome>))]
+internal enum SettingOutcome
+{
+    Hit,
+    /// <summary>Every field the rule reads has a known value and the condition is not met.</summary>
+    NoHit,
+    /// <summary>NoHit, and the value read is the plain opposite of what the rule looks for.</summary>
+    OppositeRead,
+    /// <summary>A field is missing, null or not a value the rule knows.</summary>
+    FieldUnknown
+}
+
+internal enum ReadProblem { None, PagingIncomplete, ScopePartial, Denied, Timeout, Failed }
+
+/// <summary>What one security read returned. Rows are what was read before a problem, if any.</summary>
+internal sealed record SecurityRead(IReadOnlyList<JsonElement> Rows, int Pages, ReadProblem Problem)
+{
+    public int? HttpStatus { get; init; }
+    public ErrorCode? Code { get; init; }
+    public static SecurityRead Failure(ReadProblem problem) => new([], 0, problem);
+}
+
+/// <summary>The time left for security reads, and the two ways they stop: the budget and Ctrl-C.</summary>
+internal sealed record SecurityBudget(CancellationToken Token, Func<TimeSpan> Remaining, CancellationToken UserCancel);
+
+/// <summary>
+/// The reads of the security part. They have their own request settings and request limit, return what they read with
+/// a statement of how complete it is, and throw only when the user cancels.
+/// </summary>
+internal interface ISecurityReader
+{
+    Task<SecurityRead> GraphAsync(KqlQuery query, string[] subscriptions, SecurityBudget budget);
+    Task<SecurityRead> ArmListAsync(ArmRead request, SecurityBudget budget);
+    /// <summary>One object, asked for once, or null when it was not read. It never decides how complete a source is.</summary>
+    Task<JsonElement?> ArmObjectAsync(ArmRead request, SecurityBudget budget);
+}
+
+/// <summary>
+/// One setting check, from the table in the program. AssessmentKey is the name of the Defender assessment resource for
+/// the same check, once that was confirmed; without it the check is never merged with a Defender assessment.
+/// </summary>
+[JsonConverter(typeof(SettingRuleJson))]
+internal sealed record SettingRule(string Id, string Name, Severity Severity, string? AssessmentKey, bool CanContradict);
+
+internal sealed class SettingRuleJson : JsonConverter<SettingRule>
+{
+    public override SettingRule Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => throw new NotSupportedException();
+    public override void Write(Utf8JsonWriter writer, SettingRule value, JsonSerializerOptions options)
+    {
+        writer.WriteStartObject();
+        writer.WriteString("id", value.Id);
+        writer.WriteString("name", value.Name);
+        writer.WriteEndObject();
+    }
+}
+
+internal sealed record SettingResult(SettingRule Rule, SettingOutcome Outcome);
+
+internal sealed record SecurityEvidence(string Id, string? Type, DateTimeOffset Now, TimeSpan AlertWindow, DateTimeOffset ReadAt,
+    SecurityRead Plans, SecurityRead Assessments, SecurityRead Alerts, SecurityRead Policy, SecurityRead Roles)
+{
+    /// <summary>Results of the setting checks. Empty in this version: the checks themselves come later.</summary>
+    public IReadOnlyList<SettingResult> Settings { get; init; } = [];
+    /// <summary>Display names of policy definitions that were read, by the definition's ID in lowercase.</summary>
+    public IReadOnlyDictionary<string, SafeText> PolicyNames { get; init; } = new Dictionary<string, SafeText>();
+    /// <summary>Definitions with a masked name whose display name was not asked for, because the limit was reached.</summary>
+    public int PolicyNamesNotAsked { get; init; }
+}
+
+internal sealed record SourceReport(SourceKind Source, SourceState State, int Rows, int Pages, DateTimeOffset ReadAt)
+{
+    public int? HttpStatus { get; init; }
+    public ErrorCode? Code { get; init; }
+}
+
+internal sealed record EvidenceLine(EvidenceKind Kind)
+{
+    public AssessmentState? State { get; init; }
+    public AssessmentCause? Cause { get; init; }
+    public Severity? Severity { get; init; }
+    public RiskLevel? Risk { get; init; }
+    public DateTimeOffset? StatusChanged { get; init; }
+    public DateTimeOffset? FirstEvaluated { get; init; }
+    public DateTimeOffset? ReadAt { get; init; }
+    public SettingRule? Rule { get; init; }
+    public ComplianceState? Compliance { get; init; }
+    public SafeText? Assignment { get; init; }
+    public DateTimeOffset? EvaluatedAt { get; init; }
+}
+
+internal sealed record Finding(FindingClass Class, Severity Severity, FindingKind Kind)
+{
+    public int Number { get; init; }
+    public bool Listed { get; init; }
+    /// <summary>The item holds a setting that was read this time and met a rule's condition. Such items are always listed.</summary>
+    public bool SettingHit { get; init; }
+    public SafeText? Name { get; init; }
+    /// <summary>Policy items only: what Name is.</summary>
+    public PolicyNameSource? NameSource { get; init; }
+    public SettingRule? Rule { get; init; }
+    public RiskLevel Risk { get; init; } = RiskLevel.NotGiven;
+    public IReadOnlyList<EvidenceLine> Evidence { get; init; } = [];
+    /// <summary>A Defender verdict and a setting read this time disagree, so the item needs confirmation.</summary>
+    public bool Contradiction { get; init; }
+    /// <summary>A Defender assessment and a policy state name the same policy definition. They stay two items.</summary>
+    public bool SameDefinitionElsewhere { get; init; }
+    /// <summary>A setting check and a Defender assessment have the same name, and it is not confirmed that they are the same check.</summary>
+    public bool SameNameUnconfirmed { get; init; }
+    [JsonIgnore] public DateTimeOffset? Changed { get; init; }
+}
+
+internal sealed record NotListed(FindingKind Kind, Severity Severity, int Count);
+internal sealed record SecurityCounts(int ConfirmedRisk, int NeedsConfirmation, int Listed, IReadOnlyList<NotListed> NotListed)
+{
+    public int NotListedTotal => NotListed.Sum(n => n.Count);
+}
+internal sealed record AssessmentCounts(int Total, int Healthy, int Unhealthy, int NotApplicable, int Unrecognized);
+internal sealed record PolicyCounts(int Total, int Compliant, int NonCompliant, int Conflict, int Exempt, int Unknown, int Error, int Protected, int Unrecognized);
+internal sealed record AlertItem(SafeText Name, Severity Severity, AlertState State, DateTimeOffset? Started);
+internal sealed record PlanSummary(int Standard, int Free, int Unrecognized)
+{
+    public PlanName? ResourcePlan { get; init; }
+    public PlanTier? ResourcePlanTier { get; init; }
+}
+internal sealed record CheckedNone(CheckedNoneKind Kind)
+{
+    public int Total { get; init; }
+    public int Healthy { get; init; }
+    public int NotApplicable { get; init; }
+    public SettingRule? Rule { get; init; }
+}
+internal sealed record NotCheckedItem(NotCheckedWhat What, NotCheckedWhy Why)
+{
+    public int? Count { get; init; }
+    public int? HttpStatus { get; init; }
+    public ErrorCode? Code { get; init; }
+    public SettingRule? Rule { get; init; }
+}
+internal sealed record RoleSummary(int Total, int Root, int ManagementGroup, int Subscription, int ResourceGroup, int Resource, int ScopeUnrecognized,
+    int Users, int Groups, int ServicePrincipals, int OtherPrincipals, int PrincipalUnrecognized,
+    int Owner, int Contributor, int UserAccessAdministrator, int RoleBasedAccessControlAdministrator)
+{
+    /// <summary>Rows without a role definition ID that can be read. They are in none of the four numbers of built-in roles.</summary>
+    public int RoleNotIdentified { get; init; }
+    /// <summary>
+    /// Rows of the reply whose scope is surely not this resource or above it. Like the rows of ScopeUnrecognized, they
+    /// are in no other number of this record: Total, the levels, the principal types and the roles are of the rows
+    /// that apply to the resource.
+    /// </summary>
+    public int ScopeElsewhere { get; init; }
+}
+
+internal sealed record SecurityReport(SecurityStatus Status)
+{
+    public NotCheckedReason? Reason { get; init; }
+    public DateTimeOffset? ReadAt { get; init; }
+    public TimeSpan? AlertWindow { get; init; }
+    public IReadOnlyList<SourceReport> Sources { get; init; } = [];
+    public PlanSummary? Plans { get; init; }
+    public AssessmentCounts? Assessments { get; init; }
+    public PolicyCounts? Policy { get; init; }
+    public IReadOnlyList<AlertItem> Alerts { get; init; } = [];
+    public int AlertsWithoutTime { get; init; }
+    public IReadOnlyList<Finding> Findings { get; init; } = [];
+    public SecurityCounts Counts { get; init; } = new(0, 0, 0, []);
+    public IReadOnlyList<CheckedNone> CheckedNoneFound { get; init; } = [];
+    public IReadOnlyList<NotCheckedItem> NotChecked { get; init; } = [];
+    public RoleSummary? RoleAssignments { get; init; }
+    /// <summary>Policy definitions with a masked name that were left without a display name because of the limit on such requests.</summary>
+    public int PolicyDisplayNamesNotAsked { get; init; }
+
+    public static SecurityReport Skipped(NotCheckedReason reason) => new(SecurityStatus.NotChecked) { Reason = reason };
+}
+
+internal static partial class SecurityCheck
+{
+    /// <summary>The longest the security reads may take, counted from the moment the health report is final.</summary>
+    public static readonly TimeSpan Budget = TimeSpan.FromSeconds(30);
+    /// <summary>With less than this left of the command's time limit, no security request is sent.</summary>
+    public static readonly TimeSpan MinimumLeft = TimeSpan.FromSeconds(5);
+    /// <summary>Items without a setting that was read this time: at most this many are listed in the text report.</summary>
+    public const int ListLimit = 5;
+    /// <summary>Display names of policy definitions: at most this many are asked for, one request each.</summary>
+    public const int NameLimit = 5;
+    internal const string RoleApiVersion = "2022-04-01";
+    internal const string PolicyDefinitionApiVersion = "2023-04-01";
+
+    // Built-in role definition IDs. They are the same in every tenant.
+    private const string OwnerRole = "8e3af657-a8ff-443c-a75c-2fe8c4bcb635";
+    private const string ContributorRole = "b24988ac-6180-42a0-ab88-20f7382dd24c";
+    private const string UserAccessAdministratorRole = "18d7d88d-d35e-4fb5-a5c3-7773c20a72d9";
+    private const string RbacAdministratorRole = "f58310d9-a9f6-439a-9e8d-f62e7b41a168";
+
+    /// <summary>
+    /// Runs after the health report is final. Whatever happens here becomes a status of the security part: only a
+    /// cancel by the user leaves this method as an exception.
+    /// </summary>
+    public static async Task<SecurityReport?> RunAsync(TriageContext context, string id, string? type, bool resourceConfirmed, TimeSpan alertWindow)
+    {
+        if (context.Azure.Security is not { } reader)
+            return null;
+        if (!resourceConfirmed)
+            return SecurityReport.Skipped(NotCheckedReason.ResourceNotConfirmed);
+        try
+        {
+            var left = context.TimeLeft();
+            if (left < MinimumLeft)
+                return SecurityReport.Skipped(NotCheckedReason.Timeout);
+            var allowed = left < Budget ? left : Budget;
+            using var source = CancellationTokenSource.CreateLinkedTokenSource(context.Deadline, context.UserCancel);
+            var end = context.Elapsed() + allowed;
+            context.StartSecurityBudget(source, allowed);
+            var budget = new SecurityBudget(source.Token, () => end - context.Elapsed(), context.UserCancel);
+            string[] scope = [id.Split('/')[2]];
+            var lower = Kql.Str(id.ToLowerInvariant());
+            var plans = reader.GraphAsync(Kql.Load("check-sec-pricings"), scope, budget);
+            var assessments = reader.GraphAsync(Kql.Load("check-sec-assessments", ("id", lower)), scope, budget);
+            var alerts = reader.GraphAsync(Kql.Load("check-sec-alerts", ("id", lower),
+                ("start", Kql.Time(context.Now - alertWindow)), ("end", Kql.Time(context.Now))), scope, budget);
+            var policy = reader.GraphAsync(Kql.Load("check-sec-policy", ("id", lower)), scope, budget);
+            var roles = reader.ArmListAsync(ArmRead.Get(
+                $"{id}/providers/Microsoft.Authorization/roleAssignments?api-version={RoleApiVersion}&$filter=atScope()"), budget);
+            await Task.WhenAll(plans, assessments, alerts, policy, roles);
+            // The five sources are final here. The names are read after them, in the time that is left, and change none of them.
+            var (names, notAsked) = await PolicyNamesAsync(reader, (await policy).Rows, budget);
+            return Evaluate(new(id, type, context.Now, alertWindow, context.Clock(), await plans, await assessments, await alerts, await policy, await roles)
+            {
+                PolicyNames = names, PolicyNamesNotAsked = notAsked
+            });
+        }
+        catch (OperationCanceledException) when (context.UserCancel.IsCancellationRequested)
+        {
+            throw;
+        }
+        // Nothing the security part does may end the command or change the health report that is already final.
+        catch (Exception)
+        {
+            return SecurityReport.Skipped(NotCheckedReason.InternalError);
+        }
+    }
+
+    private static bool IsMasked(SafeText name) => name.Value.Length == 0 || name.Value.Contains(TextSafety.Masked, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The display names of policy definitions whose own name is masked (a built-in definition is named by a GUID).
+    /// Only for states that are not compliant, the newest first, one GET per definition and at most NameLimit of them,
+    /// each sent once. Resource Graph has no built-in definition, so the name can't come with the policy states.
+    /// A name that is not read is simply missing: the item then says so.
+    /// </summary>
+    private static async Task<(IReadOnlyDictionary<string, SafeText> Names, int NotAsked)> PolicyNamesAsync(ISecurityReader reader, IReadOnlyList<JsonElement> rows, SecurityBudget budget)
+    {
+        var names = new Dictionary<string, SafeText>(StringComparer.Ordinal);
+        var all = rows.Where(r => TextSafety.Closed<ComplianceState>(r, "complianceState") == ComplianceState.NonCompliant &&
+                IsMasked(TextSafety.Name(r, "definitionName")) && AzureOperations.IsPolicyDefinitionId(Lower(r, "definitionId")))
+            .OrderByDescending(r => TextSafety.Time(TextSafety.Text(r, "evaluatedAt")) ?? DateTimeOffset.MinValue)
+            .Select(r => Lower(r, "definitionId")).Distinct(StringComparer.Ordinal).ToArray();
+        var ids = all.Take(NameLimit).ToArray();
+        // What is over the limit is counted, and the report says so.
+        var notAsked = all.Length - ids.Length;
+        if (ids.Length == 0 || budget.Remaining() < MinimumLeft || budget.Token.IsCancellationRequested)
+            return (names, notAsked);
+        var reads = ids.Select(async id =>
+        {
+            try
+            {
+                var body = await reader.ArmObjectAsync(ArmRead.Get($"{id}?api-version={PolicyDefinitionApiVersion}"), budget);
+                return body is { } found ? DefinitionName(found, id) : null;
+            }
+            catch (OperationCanceledException) when (budget.UserCancel.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }).ToArray();
+        await Task.WhenAll(reads);
+        for (var i = 0; i < ids.Length; i++)
+            if (await reads[i] is { } name && !IsMasked(name))
+                names[ids[i]] = name;
+        return (names, notAsked);
+    }
+
+    /// <summary>
+    /// The display name in the reply to a GET of one policy definition, or null. The reply is used only when it is the
+    /// definition that was asked for: its id is a policy definition ID and is the requested one (case is ignored), its
+    /// type is the policy definition type, and properties.displayName is a string. Anything else gives no name.
+    /// </summary>
+    internal static SafeText? DefinitionName(JsonElement reply, string requestedId)
+    {
+        if (reply.ValueKind != JsonValueKind.Object ||
+            !reply.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String ||
+            !reply.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String ||
+            !reply.TryGetProperty("properties", out var properties) || properties.ValueKind != JsonValueKind.Object ||
+            !properties.TryGetProperty("displayName", out var name) || name.ValueKind != JsonValueKind.String)
+            return null;
+        var replyId = id.GetString()!;
+        if (!AzureOperations.IsPolicyDefinitionId(replyId) || !replyId.Equals(requestedId, StringComparison.OrdinalIgnoreCase) ||
+            !type.GetString()!.Equals(PolicyDefinitionType, StringComparison.OrdinalIgnoreCase))
+            return null;
+        return TextSafety.Name(properties, "displayName");
+    }
+
+    private const string PolicyDefinitionType = "Microsoft.Authorization/policyDefinitions";
+
+    private sealed record Assessment(string RowId, string Key, SafeText Name, AssessmentState State, AssessmentCause Cause, Severity Severity,
+        RiskLevel Risk, DateTimeOffset? Changed, DateTimeOffset? First, string DefinitionId);
+
+    private sealed record PolicyRow(string AssignmentId, string DefinitionId, string ReferenceId, ComplianceState State,
+        DateTimeOffset? At, SafeText Assignment, SafeText Definition);
+
+    private static string Lower(JsonElement row, string field) => (TextSafety.Text(row, field) ?? "").ToLowerInvariant();
+
+    private static SourceReport Source(SourceKind kind, SecurityRead read, DateTimeOffset at) => new(kind, read.Problem switch
+    {
+        ReadProblem.None => read.Rows.Count == 0 ? SourceState.ZeroRows : SourceState.Complete,
+        ReadProblem.PagingIncomplete => SourceState.PagingIncomplete,
+        ReadProblem.ScopePartial => SourceState.ScopePartial,
+        ReadProblem.Denied => SourceState.Denied,
+        ReadProblem.Timeout => SourceState.Timeout,
+        _ => SourceState.Failed
+    }, read.Rows.Count, read.Pages, at) { HttpStatus = read.HttpStatus, Code = read.Code };
+
+    private static NotCheckedWhy Why(SourceState state) => state switch
+    {
+        SourceState.ZeroRows => NotCheckedWhy.ZeroRows,
+        SourceState.PagingIncomplete => NotCheckedWhy.PagingIncomplete,
+        SourceState.ScopePartial => NotCheckedWhy.ScopePartial,
+        SourceState.Denied => NotCheckedWhy.Denied,
+        SourceState.Timeout => NotCheckedWhy.Timeout,
+        _ => NotCheckedWhy.Failed
+    };
+
+    private static int Rank(Severity severity) => severity switch
+    {
+        Severity.Critical => 0, Severity.High => 1, Severity.Medium => 2, Severity.Low => 3, _ => 4
+    };
+
+    private static int Rank(RiskLevel risk) => risk switch
+    {
+        RiskLevel.Critical => 0, RiskLevel.High => 1, RiskLevel.Medium => 2, RiskLevel.Low => 3, _ => 4
+    };
+
+    // Only the severity decides the class. A contradiction is the one exception, and it only lowers.
+    private static FindingClass Class(Severity severity, bool contradiction) =>
+        !contradiction && severity is Severity.Critical or Severity.High ? FindingClass.ConfirmedRisk : FindingClass.NeedsConfirmation;
+
+    private static Severity Higher(Severity a, Severity b) => Rank(a) <= Rank(b) ? a : b;
+
+    // Rows that are the same row read twice, on two pages, count once. A row without an ID is never merged with another.
+    private static IEnumerable<JsonElement> Once(IEnumerable<JsonElement> rows)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in rows)
+            if (TextSafety.Text(row, "id") is not { Length: > 0 } id || seen.Add(id))
+                yield return row;
+    }
+
+    internal static SecurityReport Evaluate(SecurityEvidence e)
+    {
+        var sources = new[]
+        {
+            Source(SourceKind.DefenderPlans, e.Plans, e.ReadAt), Source(SourceKind.DefenderAssessments, e.Assessments, e.ReadAt),
+            Source(SourceKind.DefenderAlerts, e.Alerts, e.ReadAt), Source(SourceKind.PolicyStates, e.Policy, e.ReadAt),
+            Source(SourceKind.RoleAssignments, e.Roles, e.ReadAt)
+        };
+        SourceReport Of(SourceKind kind) => sources.Single(s => s.Source == kind);
+        var notChecked = new List<NotCheckedItem>();
+        var none = new List<CheckedNone>();
+        void Unread(NotCheckedWhat what, SourceReport source) =>
+            notChecked.Add(new(what, Why(source.State)) { HttpStatus = source.HttpStatus, Code = source.Code });
+
+        // Defender plan settings: stated as what was read, and never used as evidence for anything else.
+        PlanSummary? plans = null;
+        if (e.Plans.Rows.Count > 0)
+        {
+            var read = Once(e.Plans.Rows).Select(r => (Plan: TextSafety.Closed<PlanName>(r, "plan"), Tier: TextSafety.Closed<PlanTier>(r, "tier"))).ToArray();
+            var mine = ResourcePlan(e.Type);
+            var match = mine is null ? [] : read.Where(p => p.Plan == mine).ToArray();
+            plans = new(read.Count(p => p.Tier == PlanTier.Standard), read.Count(p => p.Tier == PlanTier.Free), read.Count(p => p.Tier == PlanTier.Unrecognized))
+            {
+                ResourcePlan = match.Length == 1 ? mine : null, ResourcePlanTier = match.Length == 1 ? match[0].Tier : null
+            };
+        }
+        if (Of(SourceKind.DefenderPlans).State != SourceState.Complete)
+            Unread(NotCheckedWhat.DefenderPlans, Of(SourceKind.DefenderPlans));
+
+        // Defender assessments.
+        var assessments = Once(e.Assessments.Rows).Select(r =>
+        {
+            var cause = TextSafety.Text(r, "statusCause");
+            var risk = TextSafety.Text(r, "riskLevel");
+            return new Assessment(Lower(r, "id"), Lower(r, "key"), TextSafety.Name(r, "displayName"), TextSafety.Closed<AssessmentState>(r, "statusCode"),
+                string.IsNullOrEmpty(cause) ? AssessmentCause.NotGiven : TextSafety.Closed<AssessmentCause>(cause),
+                AssessmentSeverity(TextSafety.Closed<Severity>(r, "severity")),
+                string.IsNullOrEmpty(risk) ? RiskLevel.NotGiven : Risk(TextSafety.Closed<RiskLevel>(risk)),
+                TextSafety.Time(TextSafety.Text(r, "statusChanged")), TextSafety.Time(TextSafety.Text(r, "firstEvaluated")), Lower(r, "policyDefinitionId"));
+        }).ToArray();
+        var assessmentState = Of(SourceKind.DefenderAssessments).State;
+        var counts = new AssessmentCounts(assessments.Length, assessments.Count(a => a.State == AssessmentState.Healthy),
+            assessments.Count(a => a.State == AssessmentState.Unhealthy), assessments.Count(a => a.State == AssessmentState.NotApplicable),
+            assessments.Count(a => a.State == AssessmentState.Unrecognized));
+        if (assessmentState != SourceState.Complete)
+            Unread(NotCheckedWhat.DefenderAssessments, Of(SourceKind.DefenderAssessments));
+        if (counts.Unrecognized > 0)
+            notChecked.Add(new(NotCheckedWhat.DefenderAssessments, NotCheckedWhy.Unrecognized) { Count = counts.Unrecognized });
+        else if (assessmentState == SourceState.Complete && counts.Unhealthy == 0)
+        {
+            // "None found" needs a read that is complete, every row understood, and at least one row that was assessed.
+            if (counts.Healthy > 0)
+                none.Add(new(CheckedNoneKind.DefenderNoUnhealthy) { Total = counts.Total, Healthy = counts.Healthy, NotApplicable = counts.NotApplicable });
+            else
+                notChecked.Add(new(NotCheckedWhat.DefenderAssessments, NotCheckedWhy.NotApplicable) { Count = counts.NotApplicable });
+        }
+
+        // Policy states. One observation per row; a row is merged with another only when it is the same row.
+        var policyRows = e.Policy.Rows.Select(r => new PolicyRow(Lower(r, "assignmentId"), Lower(r, "definitionId"), Lower(r, "referenceId"),
+            TextSafety.Closed<ComplianceState>(r, "complianceState"), TextSafety.Time(TextSafety.Text(r, "evaluatedAt")),
+            TextSafety.Name(r, "assignmentName"), TextSafety.Name(r, "definitionName"))).ToArray();
+        var policy = new List<PolicyRow>();
+        var seenPolicy = new HashSet<(string, string, string, ComplianceState, DateTimeOffset?)>();
+        foreach (var row in policyRows)
+            // A row whose key is not whole (a single definition has no reference ID) is kept as it is: an empty value is not a match.
+            if (row.AssignmentId.Length == 0 || row.DefinitionId.Length == 0 || row.ReferenceId.Length == 0 ||
+                seenPolicy.Add((row.AssignmentId, row.DefinitionId, row.ReferenceId, row.State, row.At)))
+                policy.Add(row);
+        int States(ComplianceState state) => policy.Count(p => p.State == state);
+        var policyCounts = new PolicyCounts(policy.Count, States(ComplianceState.Compliant), States(ComplianceState.NonCompliant),
+            States(ComplianceState.Conflict), States(ComplianceState.Exempt), States(ComplianceState.Unknown), States(ComplianceState.Error),
+            States(ComplianceState.Protected), States(ComplianceState.Unrecognized));
+        var policyState = Of(SourceKind.PolicyStates).State;
+        if (policyState != SourceState.Complete)
+            Unread(NotCheckedWhat.PolicyStates, Of(SourceKind.PolicyStates));
+        if (policyCounts.Unrecognized > 0)
+            notChecked.Add(new(NotCheckedWhat.PolicyStates, NotCheckedWhy.Unrecognized) { Count = policyCounts.Unrecognized });
+        else if (policyState == SourceState.Complete && policyCounts.Compliant == policyCounts.Total)
+            none.Add(new(CheckedNoneKind.PolicyAllCompliant) { Total = policyCounts.Total });
+
+        // Findings. Only two kinds of evidence can make an item or raise its severity: a setting that met a rule's
+        // condition, and a Defender assessment whose status is Unhealthy.
+        var findings = new List<Finding>();
+        var merged = new HashSet<Assessment>();
+        var demoted = new Dictionary<Assessment, SettingRule>();
+        var unknownUnder = new Dictionary<Assessment, SettingRule>();
+        var definitionsInPolicy = policy.Where(p => p.State == ComplianceState.NonCompliant && p.DefinitionId.Length > 0)
+            .Select(p => p.DefinitionId).ToHashSet(StringComparer.Ordinal);
+        var definitionsInDefender = assessments.Where(a => a.State == AssessmentState.Unhealthy && a.DefinitionId.Length > 0)
+            .Select(a => a.DefinitionId).ToHashSet(StringComparer.Ordinal);
+        EvidenceLine Verdict(Assessment a, EvidenceKind kind = EvidenceKind.DefenderVerdict) => new(kind)
+        {
+            State = a.State, Cause = a.Cause, Severity = a.Severity, Risk = a.Risk, StatusChanged = a.Changed, FirstEvaluated = a.First, ReadAt = e.ReadAt
+        };
+
+        foreach (var result in e.Settings)
+        {
+            var rule = result.Rule;
+            // The same check is known by the assessment key in the table, and only when exactly one row has it.
+            var keyed = rule.AssessmentKey is { Length: > 0 } key ? assessments.Where(a => a.Key == key.ToLowerInvariant()).ToArray() : [];
+            var same = keyed.Length == 1 ? keyed[0] : null;
+            switch (result.Outcome)
+            {
+                case SettingOutcome.Hit when same is { State: AssessmentState.Unhealthy }:
+                    merged.Add(same);
+                    var severity = Higher(rule.Severity, same.Severity);
+                    findings.Add(new(Class(severity, false), severity, FindingKind.Setting)
+                    {
+                        SettingHit = true, Rule = rule, Name = same.Name, Risk = same.Risk, Changed = same.Changed,
+                        Evidence = [new(EvidenceKind.SettingHit) { Rule = rule, ReadAt = e.ReadAt }, Verdict(same)]
+                    });
+                    break;
+                case SettingOutcome.Hit:
+                    findings.Add(new(Class(rule.Severity, false), rule.Severity, FindingKind.Setting)
+                    {
+                        SettingHit = true, Rule = rule,
+                        // Another state of the same check is a note. It is not a verdict of "unhealthy" and raises nothing.
+                        Evidence = same is null ? [new(EvidenceKind.SettingHit) { Rule = rule, ReadAt = e.ReadAt }]
+                            : [new(EvidenceKind.SettingHit) { Rule = rule, ReadAt = e.ReadAt }, Verdict(same, EvidenceKind.DefenderNote)],
+                        SameNameUnconfirmed = same is null && assessments.Any(a => a.State == AssessmentState.Unhealthy && a.Name.Value == rule.Name)
+                    });
+                    break;
+                case SettingOutcome.OppositeRead when rule.CanContradict && same is { State: AssessmentState.Unhealthy }:
+                    demoted[same] = rule;
+                    break;
+                case SettingOutcome.NoHit or SettingOutcome.OppositeRead:
+                    none.Add(new(CheckedNoneKind.SettingNoHit) { Rule = rule });
+                    break;
+                case SettingOutcome.FieldUnknown when same is { State: AssessmentState.Unhealthy }:
+                    unknownUnder[same] = rule;
+                    break;
+                default:
+                    notChecked.Add(new(NotCheckedWhat.Setting, NotCheckedWhy.FieldUnknown) { Rule = rule });
+                    break;
+            }
+        }
+        var hitNames = e.Settings.Where(s => s.Outcome == SettingOutcome.Hit).Select(s => s.Rule.Name).ToHashSet(StringComparer.Ordinal);
+        foreach (var a in assessments.Where(a => a.State == AssessmentState.Unhealthy && !merged.Contains(a)))
+        {
+            var contradiction = demoted.TryGetValue(a, out var opposite);
+            var evidence = new List<EvidenceLine> { Verdict(a) };
+            if (contradiction)
+                evidence.Add(new(EvidenceKind.SettingOpposite) { Rule = opposite, ReadAt = e.ReadAt });
+            if (unknownUnder.TryGetValue(a, out var unknown))
+                evidence.Add(new(EvidenceKind.SettingFieldUnknown) { Rule = unknown, ReadAt = e.ReadAt });
+            findings.Add(new(Class(a.Severity, contradiction), a.Severity, FindingKind.Defender)
+            {
+                Name = a.Name, Risk = a.Risk, Changed = a.Changed, Evidence = evidence, Contradiction = contradiction,
+                SameDefinitionElsewhere = a.DefinitionId.Length > 0 && definitionsInPolicy.Contains(a.DefinitionId),
+                SameNameUnconfirmed = hitNames.Contains(a.Name.Value) && !e.Settings.Any(s => s.Outcome == SettingOutcome.Hit &&
+                    s.Rule.Name == a.Name.Value && s.Rule.AssessmentKey?.ToLowerInvariant() == a.Key)
+            });
+        }
+        foreach (var p in policy.Where(p => p.State == ComplianceState.NonCompliant))
+        {
+            // The display name when it was read; the definition's own name when that is readable; and otherwise the item says the name is masked.
+            var named = e.PolicyNames.TryGetValue(p.DefinitionId, out var display);
+            findings.Add(new(FindingClass.NeedsConfirmation, Severity.NotRated, FindingKind.Policy)
+            {
+                Name = named ? display : p.Definition, Changed = p.At,
+                NameSource = named ? PolicyNameSource.DisplayName : IsMasked(p.Definition) ? PolicyNameSource.Masked : PolicyNameSource.DefinitionName,
+                Evidence = [new(EvidenceKind.PolicyState) { Compliance = p.State, Assignment = p.Assignment, EvaluatedAt = p.At, ReadAt = e.ReadAt }],
+                SameDefinitionElsewhere = p.DefinitionId.Length > 0 && definitionsInDefender.Contains(p.DefinitionId)
+            });
+        }
+
+        // Order: class, severity, items with a setting read this time, risk level, newest change. Then the limit:
+        // items with a setting hit are always listed and are not counted; the others are listed up to the limit.
+        var ordered = findings.OrderBy(f => f.Class).ThenBy(f => Rank(f.Severity)).ThenBy(f => f.SettingHit ? 0 : 1)
+            .ThenBy(f => Rank(f.Risk)).ThenByDescending(f => f.Changed ?? DateTimeOffset.MinValue).ToArray();
+        var free = ListLimit;
+        ordered = ordered.Select((f, i) => f with { Number = i + 1, Listed = f.SettingHit || free-- > 0 }).ToArray();
+        var notListed = ordered.Where(f => !f.Listed).GroupBy(f => (f.Kind, f.Severity))
+            .Select(g => new NotListed(g.Key.Kind, g.Key.Severity, g.Count())).ToArray();
+
+        // Defender alerts: the rows that matched this resource by ID and started in the period, each alert once.
+        var from = e.Now - e.AlertWindow;
+        var alertRows = Once(e.Alerts.Rows).Select(r => new AlertItem(TextSafety.Name(r, "displayName"),
+            AlertSeverity(TextSafety.Closed<Severity>(r, "severity")),
+            TextSafety.Closed<AlertState>(r, "status"), TextSafety.Time(TextSafety.Text(r, "startTime")))).ToArray();
+        // Both ends of the period are included. An alert without a start time that can be read is kept and said to have none.
+        var alerts = alertRows.Where(a => a.Started is not { } t || (t >= from && t <= e.Now))
+            .OrderBy(a => Rank(a.Severity)).ThenByDescending(a => a.Started ?? DateTimeOffset.MinValue).ToArray();
+
+        // Role assignments at this scope and above: numbers only.
+        RoleSummary? roles = null;
+        var roleState = Of(SourceKind.RoleAssignments).State;
+        if (roleState == SourceState.Complete)
+        {
+            // The role is the GUID at the end of the role definition ID. A row without one is counted as not identified.
+            var all = Once(e.Roles.Rows).Select(r => r.Field("properties")).Select(p => (Level: Level(TextSafety.Text(p, "scope"), e.Id),
+                Kind: TextSafety.Closed<PrincipalKind>(p, "principalType"),
+                Role: Guid.TryParse((TextSafety.Text(p, "roleDefinitionId") ?? "").Split('/')[^1], out var role) ? role.ToString("D") : null)).ToArray();
+            // Every number but the last two is of the rows that apply to the resource. A row whose scope is elsewhere,
+            // or can't be recognized, is counted on its own and is in no total, level, principal type or role.
+            var rows = all.Where(r => r.Level is not (ScopeLevel.Elsewhere or ScopeLevel.Unrecognized)).ToArray();
+            int At(ScopeLevel level) => rows.Count(r => r.Level == level);
+            int Is(PrincipalKind kind) => rows.Count(r => r.Kind == kind);
+            int Has(string role) => rows.Count(r => r.Role == role);
+            roles = new(rows.Length, At(ScopeLevel.Root), At(ScopeLevel.ManagementGroup), At(ScopeLevel.Subscription), At(ScopeLevel.ResourceGroup),
+                At(ScopeLevel.Resource), all.Count(r => r.Level == ScopeLevel.Unrecognized), Is(PrincipalKind.User), Is(PrincipalKind.Group), Is(PrincipalKind.ServicePrincipal),
+                Is(PrincipalKind.ForeignGroup) + Is(PrincipalKind.Device), Is(PrincipalKind.Unrecognized),
+                Has(OwnerRole), Has(ContributorRole), Has(UserAccessAdministratorRole), Has(RbacAdministratorRole))
+            {
+                RoleNotIdentified = rows.Count(r => r.Role is null), ScopeElsewhere = all.Count(r => r.Level == ScopeLevel.Elsewhere)
+            };
+        }
+        else
+            Unread(NotCheckedWhat.RoleAssignments, Of(SourceKind.RoleAssignments));
+
+        // Never read by azops, said every time.
+        notChecked.Add(new(NotCheckedWhat.TypeSettings, NotCheckedWhy.NotSupported));
+        notChecked.Add(new(NotCheckedWhat.GroupMembersEligibleAndDenyAssignments, NotCheckedWhy.NotRead));
+        notChecked.Add(new(NotCheckedWhat.ResourceLevelDefenderPlan, NotCheckedWhy.NotRead));
+
+        var partial = sources.Any(s => s.State is not (SourceState.Complete or SourceState.ZeroRows));
+        return new(partial ? SecurityStatus.Partial : SecurityStatus.Complete)
+        {
+            ReadAt = e.ReadAt, AlertWindow = e.AlertWindow, Sources = sources, Plans = plans,
+            Assessments = assessments.Length > 0 ? counts : null, Policy = policy.Count > 0 ? policyCounts : null,
+            Alerts = alerts, AlertsWithoutTime = alerts.Count(a => a.Started is null), Findings = ordered,
+            Counts = new(ordered.Count(f => f.Class == FindingClass.ConfirmedRisk), ordered.Count(f => f.Class == FindingClass.NeedsConfirmation),
+                ordered.Count(f => f.Listed), notListed),
+            CheckedNoneFound = none, NotChecked = notChecked, RoleAssignments = roles, PolicyDisplayNamesNotAsked = e.PolicyNamesNotAsked
+        };
+    }
+
+    // NotRated, NotGiven and the severities of the other source are names of this program, not values Azure sends.
+    private static Severity AssessmentSeverity(Severity s) => s is Severity.Informational or Severity.NotRated ? Severity.Unrecognized : s;
+    private static Severity AlertSeverity(Severity s) => s is Severity.Critical or Severity.NotRated ? Severity.Unrecognized : s;
+    private static RiskLevel Risk(RiskLevel level) => level == RiskLevel.NotGiven ? RiskLevel.Unrecognized : level;
+
+    /// <summary>
+    /// Where the scope of a role assignment is, seen from the resource that is checked. A level is given only to a scope
+    /// that is the resource or is above it: the root, a management group (the reply can't say which ones are above, so
+    /// each is taken as one), its subscription, its resource group, the resource itself, or a parent resource of it (a
+    /// VM for one of its extensions). The service is asked for exactly those, but the reply is not taken on trust:
+    /// - Unrecognized: text that ParseScope does not take as a scope. It is never taken as applying, and never as
+    ///   surely about something else.
+    /// - Elsewhere: a scope that is surely not this resource or above it (another subscription, resource group or
+    ///   resource, something under the resource, a resource of the tenant).
+    /// Segments are compared whole and without regard to case, so vm1 is never taken for vm10. Nothing here throws.
+    /// </summary>
+    internal static ScopeLevel Level(string? scope, string resourceId)
+    {
+        if (ParseScope(scope) is not { } path)
+            return ScopeLevel.Unrecognized;
+        if (path.Parts.Length == 0)
+            return ScopeLevel.Root;
+        if (path.ManagementGroup)
+            return ScopeLevel.ManagementGroup;
+        var own = resourceId.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (path.Parts.Length > own.Length || !path.Parts.SequenceEqual(own.Take(path.Parts.Length), StringComparer.OrdinalIgnoreCase))
+            return ScopeLevel.Elsewhere;
+        // It is the start of the resource ID and is itself a whole scope, so it ends where a resource (or a group) ends.
+        return path.Parts.Length > path.Base ? ScopeLevel.Resource : path.Base == 2 ? ScopeLevel.Subscription : ScopeLevel.ResourceGroup;
+    }
+
+    /// <summary>The segments of a scope. Base is how many of them name the subscription (2) or the resource group (4); 0 for the tenant.</summary>
+    internal sealed record ScopePath(string[] Parts, int Base, bool ManagementGroup);
+
+    // What each segment of a scope may be. Anything else is not a scope: the lists say what is allowed, not what is not.
+    // - Subscription ID: a GUID in the form with hyphens.
+    // - Management group ID: 1 to 90 letters, digits, "-", "_", "(", ")" and ".", starting with a letter or digit, not ending in ".".
+    // - Provider namespace: words of letters and digits joined by single dots, starting with a letter (Microsoft.Compute).
+    // - Resource type: letters and digits, starting with a letter (virtualMachines).
+    // Each ends with \z: "$" would also match before a line feed at the end.
+    [GeneratedRegex(@"^[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\z")]
+    private static partial Regex ScopeSubscriptionId();
+    [GeneratedRegex(@"^[A-Za-z0-9](?:[A-Za-z0-9._()-]{0,88}[A-Za-z0-9_()-])?\z")]
+    private static partial Regex ScopeManagementGroupId();
+    [GeneratedRegex(@"^[A-Za-z][A-Za-z0-9]{0,63}(?:\.[A-Za-z0-9]{1,64}){0,7}\z")]
+    private static partial Regex ScopeNamespace();
+    [GeneratedRegex(@"^[A-Za-z][A-Za-z0-9]{0,99}\z")]
+    private static partial Regex ScopeType();
+
+    // A resource group name: 1 to 90 letters or digits of any script, "-", "_", "(", ")" and ".", not ending in ".".
+    private static bool IsGroupName(string name) =>
+        name.Length is >= 1 and <= 90 && name[^1] != '.' && name.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '(' or ')' or '.');
+
+    // A resource name. The rules differ by type, so this is what the types share: 1 to 260 letters or digits of any
+    // script, "-", "_", ".", "(", ")", "$", "@", "~", and spaces inside the name; not ending in ".". A name with any
+    // other character is not recognized, even where its own type would allow it.
+    private static bool IsResourceName(string name) =>
+        name.Length is >= 1 and <= 260 && name[0] != ' ' && name[^1] is not (' ' or '.') &&
+        name.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or '(' or ')' or '$' or '@' or '~' or ' ');
+
+    private const int MaxScopeLength = 2048;
+    private const int MaxScopeSegments = 32;
+
+    /// <summary>
+    /// The one reader of a scope. It takes these forms and no other, and checks every segment against what that
+    /// segment may be:
+    ///   /                                                          the root
+    ///   [base]/providers/{namespace}/{type}/{name}[/{type}/{name}]...   one or more times, for a resource and for
+    ///                                                              anything on it (a lock, a diagnostic setting)
+    /// where base is nothing (the tenant: a management group is /providers/Microsoft.Management/managementGroups/{id}),
+    /// /subscriptions/{GUID}, or /subscriptions/{GUID}/resourceGroups/{name}; a base alone is a scope too, but for the
+    /// tenant. Keywords are compared without regard to case. Null when the text is not such a scope.
+    /// </summary>
+    internal static ScopePath? ParseScope(string? scope)
+    {
+        if (scope is null || scope.Length == 0 || scope.Length > MaxScopeLength || scope[0] != '/')
+            return null;
+        if (scope.Length == 1)
+            return new([], 0, false);
+        var parts = scope[1..].Split('/');
+        if (parts.Length > MaxScopeSegments)
+            return null;
+        static bool Is(string part, string keyword) => part.Equals(keyword, StringComparison.OrdinalIgnoreCase);
+        var at = 0;
+        if (Is(parts[0], "subscriptions"))
+        {
+            if (parts.Length < 2 || !ScopeSubscriptionId().IsMatch(parts[1]))
+                return null;
+            at = 2;
+            if (parts.Length > 2 && Is(parts[2], "resourceGroups"))
+            {
+                if (parts.Length < 4 || !IsGroupName(parts[3]))
+                    return null;
+                at = 4;
+            }
+        }
+        var start = at;
+        var blocks = 0;
+        var managementGroup = false;
+        while (at < parts.Length)
+        {
+            // providers, a namespace, then one or more pairs of a type and a name.
+            if (!Is(parts[at], "providers") || at + 3 >= parts.Length || !ScopeNamespace().IsMatch(parts[at + 1]))
+                return null;
+            var first = at + 2;
+            at = first;
+            while (at < parts.Length && !Is(parts[at], "providers"))
+            {
+                if (at + 1 >= parts.Length || !ScopeType().IsMatch(parts[at]) || !IsResourceName(parts[at + 1]))
+                    return null;
+                at += 2;
+            }
+            if (at == first)
+                return null;
+            blocks++;
+            // A management group: the only block of a tenant scope, with one pair. Its ID has a rule of its own.
+            if (start == 0 && first == 2 && Is(parts[1], "Microsoft.Management") && Is(parts[2], "managementGroups"))
+            {
+                if (!ScopeManagementGroupId().IsMatch(parts[3]))
+                    return null;
+                managementGroup = at == 4 && at == parts.Length;
+            }
+        }
+        // The tenant alone has no scope but the root.
+        return start == 0 && blocks == 0 ? null : new(parts, start, managementGroup);
+    }
+
+    private static PlanName? ResourcePlan(string? type) => type?.ToLowerInvariant() switch
+    {
+        "microsoft.compute/virtualmachines" => PlanName.VirtualMachines,
+        "microsoft.storage/storageaccounts" => PlanName.StorageAccounts,
+        "microsoft.keyvault/vaults" => PlanName.KeyVaults,
+        "microsoft.sql/servers" or "microsoft.sql/servers/databases" => PlanName.SqlServers,
+        "microsoft.web/sites" => PlanName.AppServices,
+        "microsoft.documentdb/databaseaccounts" => PlanName.CosmosDbs,
+        "microsoft.containerservice/managedclusters" => PlanName.Containers,
+        _ => null
+    };
+}
+
+/// <summary>The text of the security part. Every line is built by SafeLine, which takes no plain string.</summary>
+internal static class SecurityOutput
+{
+    private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    public static string Json(SecurityReport report) => JsonSerializer.Serialize(report, Options);
+
+    private static Fixed S(int count) => count == 1 ? Fixed.Of("") : Fixed.Of("s");
+
+    private static string Reason(NotCheckedReason? reason) => reason switch
+    {
+        NotCheckedReason.ResourceNotConfirmed => Safe.L($"Security: NotChecked (the resource was not confirmed to exist)"),
+        NotCheckedReason.Timeout => Safe.L($"Security: NotChecked (Timeout: less than {(int)SecurityCheck.MinimumLeft.TotalSeconds} s of the time limit was left after the health check)"),
+        _ => Safe.L($"Security: NotChecked (internal error)")
+    };
+
+    /// <summary>The first line: how the reads went. It says nothing about what was found.</summary>
+    public static string Headline(SecurityReport r)
+    {
+        if (r.Status == SecurityStatus.NotChecked)
+            return Reason(r.Reason);
+        var parts = new List<string>();
+        void Count(SourceState state, Fixed one, Fixed many)
+        {
+            var n = r.Sources.Count(s => s.State == state);
+            if (n > 0)
+                parts.Add(Safe.L($"{n} {(n == 1 ? one : many)}"));
+        }
+        if (r.Status == SecurityStatus.Complete)
+            parts.Add(Safe.L($"reads finished"));
+        Count(SourceState.Denied, Fixed.Of("source denied"), Fixed.Of("sources denied"));
+        Count(SourceState.Timeout, Fixed.Of("source timed out"), Fixed.Of("sources timed out"));
+        Count(SourceState.Failed, Fixed.Of("source failed"), Fixed.Of("sources failed"));
+        Count(SourceState.PagingIncomplete, Fixed.Of("source not read to the end"), Fixed.Of("sources not read to the end"));
+        Count(SourceState.ScopePartial, Fixed.Of("source limited in scope"), Fixed.Of("sources limited in scope"));
+        Count(SourceState.ZeroRows, Fixed.Of("source returned no data"), Fixed.Of("sources returned no data"));
+        return $"Security: {r.Status} ({string.Join("; ", parts)})";
+    }
+
+    /// <summary>Two lines for the end of the conclusion. They are printed after it and are not part of the health report.</summary>
+    public static string[] Conclusion(SecurityReport r) =>
+    [
+        Safe.L($"This conclusion covers availability and operations only."),
+        r.Status == SecurityStatus.NotChecked
+            ? Safe.L($"Security was not checked; see Security.")
+            : Safe.L($"Security: confirmed risk items {r.Counts.ConfirmedRisk}; items that need confirmation {r.Counts.NeedsConfirmation}; entries under Not checked {r.NotChecked.Count}. See Security.")
+    ];
+
+    public static string[] NextSteps(SecurityReport r)
+    {
+        var steps = new List<string>();
+        if (r.Findings.Count > 0)
+            steps.Add(Safe.L($"Security: review the items under Security in Microsoft Defender for Cloud (Recommendations) and in Azure Policy (Compliance), filtered to this resource."));
+        // No alert for a resource is ordinary; no assessment, policy state, plan setting or role assignment at all is not.
+        if (r.Sources.Any(s => s.State == SourceState.Denied || (s.State == SourceState.ZeroRows && s.Source != SourceKind.DefenderAlerts)))
+            steps.Add(Safe.L($"Security: some sources were denied or returned no data. A subscription administrator can say whether this sign-in has Reader or Security Reader on the subscription; then run the check again."));
+        if (r.Sources.Any(s => s.State is SourceState.Timeout or SourceState.Failed or SourceState.PagingIncomplete or SourceState.ScopePartial))
+            steps.Add(Safe.L($"Security: some sources were not read to the end. Run the check again later; the items listed are only what was read."));
+        return steps.ToArray();
+    }
+
+    private static Fixed Label(SourceKind kind) => kind switch
+    {
+        SourceKind.DefenderPlans => Fixed.Of("Defender plan settings"),
+        SourceKind.DefenderAssessments => Fixed.Of("Defender assessments"),
+        SourceKind.DefenderAlerts => Fixed.Of("Defender alerts"),
+        SourceKind.PolicyStates => Fixed.Of("Policy states"),
+        _ => Fixed.Of("Role assignments at or above this scope")
+    };
+
+    private static Fixed Label(NotCheckedWhat what) => what switch
+    {
+        NotCheckedWhat.DefenderPlans => Fixed.Of("Defender plan settings"),
+        NotCheckedWhat.DefenderAssessments => Fixed.Of("Defender assessments"),
+        NotCheckedWhat.DefenderAlerts => Fixed.Of("Defender alerts"),
+        NotCheckedWhat.PolicyStates => Fixed.Of("Policy states"),
+        NotCheckedWhat.RoleAssignments => Fixed.Of("Role assignments at or above this scope"),
+        NotCheckedWhat.TypeSettings => Fixed.Of("Settings of this resource type (this version has no setting checks)"),
+        NotCheckedWhat.GroupMembersEligibleAndDenyAssignments => Fixed.Of("Group members, eligible (PIM) assignments and deny assignments"),
+        NotCheckedWhat.ResourceLevelDefenderPlan => Fixed.Of("A Defender plan set on the resource itself"),
+        _ => Fixed.Of("Setting")
+    };
+
+    private static Fixed Meaning(NotCheckedWhy why) => why switch
+    {
+        NotCheckedWhy.ZeroRows => Fixed.Of("No data was returned; the cause can be a missing permission, data that does not exist yet or data that was removed, and azops can't tell which."),
+        NotCheckedWhy.Denied => Fixed.Of("The service refused the read."),
+        NotCheckedWhy.PagingIncomplete => Fixed.Of("The source was not read to the end, so there can be more than what is listed."),
+        NotCheckedWhy.ScopePartial => Fixed.Of("The reply covers only part of the scope."),
+        NotCheckedWhy.Timeout => Fixed.Of("The time for security reads ran out."),
+        NotCheckedWhy.Failed => Fixed.Of("The read failed."),
+        NotCheckedWhy.NotSupported => Fixed.Of("azops has no check for this."),
+        NotCheckedWhy.NotRead => Fixed.Of("azops does not read this."),
+        NotCheckedWhy.FieldUnknown => Fixed.Of("A field was not returned or has a value azops does not know."),
+        NotCheckedWhy.Unrecognized => Fixed.Of("Rows came back with a status that is missing or that azops does not know; they are counted and not judged."),
+        _ => Fixed.Of("Every assessment that came back is NotApplicable, so nothing was assessed.")
+    };
+
+    private static string Error(int? status, ErrorCode? code) => (status, code) switch
+    {
+        ({ } s, { } c) => Safe.L($" (HTTP {s}, {c})"),
+        ({ } s, null) => Safe.L($" (HTTP {s})"),
+        _ => ""
+    };
+
+    private static string Rule(SettingRule rule) => Output.SafeText($"{rule.Id} \"{rule.Name}\"");
+
+    private static string Title(Finding f, int number)
+    {
+        var name = f.Kind switch
+        {
+            FindingKind.Setting when f.Rule is not null => $"Setting check {Rule(f.Rule)}",
+            FindingKind.Policy when f.NameSource == PolicyNameSource.Masked =>
+                Safe.L($"Policy state NonCompliant; the name of the definition is masked or can't be shown, and its display name was not read. It is item {number} of this report."),
+            FindingKind.Policy => Safe.L($"Policy state NonCompliant, definition \"{f.Name}\""),
+            _ => Safe.L($"\"{f.Name}\"")
+        };
+        return f.Severity == Severity.NotRated ? name + Safe.L($" [no severity]") : name + Safe.L($" [{f.Severity}]");
+    }
+
+    private static string Line(EvidenceLine e) => e.Kind switch
+    {
+        EvidenceKind.DefenderVerdict => Safe.L($"Defender verdict: {e.State ?? AssessmentState.Unrecognized}; status last changed {e.StatusChanged}; read {e.ReadAt}.") +
+            (e.Cause is { } cause && cause != AssessmentCause.NotGiven ? Safe.L($" Cause code {cause}.") : "") +
+            (e.Risk is { } risk && risk != RiskLevel.NotGiven ? Safe.L($" Risk level {risk}.") : ""),
+        EvidenceKind.DefenderNote => Safe.L($"Note: Defender's status for the same check is {e.State ?? AssessmentState.Unrecognized} (last changed {e.StatusChanged}). It is not a verdict of Unhealthy and does not change the severity."),
+        EvidenceKind.SettingHit => Safe.L($"Setting read this time ({e.ReadAt}): it meets the condition of the rule."),
+        EvidenceKind.SettingOpposite => "Setting read this time: the value is the opposite of what Defender reported for the same check" +
+            (e.Rule is null ? "" : $" ({Rule(e.Rule)})") + ". The two disagree; Defender's verdict can be older than the setting.",
+        EvidenceKind.SettingFieldUnknown => "Setting read this time: the field was not returned or has a value azops does not know" +
+            (e.Rule is null ? "" : $" ({Rule(e.Rule)})") + ", so azops can't judge it from the setting.",
+        _ => Safe.L($"Policy state: {e.Compliance ?? ComplianceState.Unrecognized}; assignment \"{e.Assignment}\"; evaluated {e.EvaluatedAt}; read {e.ReadAt}.")
+    };
+
+    public static IReadOnlyList<string> Lines(SecurityReport r)
+    {
+        var lines = new List<string> { Headline(r) };
+        if (r.Status == SecurityStatus.NotChecked)
+            return lines;
+        lines.Add(Safe.L($"Complete and Partial describe the reads only: what this sign-in could see was read to the end, or not. Neither says what was found."));
+
+        lines.Add("Coverage");
+        foreach (var s in r.Sources)
+            lines.Add(Safe.L($"- {Label(s.Source)}: {s.State}") + Error(s.HttpStatus, s.Code) + Safe.L($", {s.Rows} row{S(s.Rows)} in {s.Pages} page{S(s.Pages)}.") +
+                (s.State is SourceState.Complete ? "" : " " + Meaning(s.State switch
+                {
+                    SourceState.ZeroRows => NotCheckedWhy.ZeroRows, SourceState.PagingIncomplete => NotCheckedWhy.PagingIncomplete,
+                    SourceState.ScopePartial => NotCheckedWhy.ScopePartial, SourceState.Denied => NotCheckedWhy.Denied,
+                    SourceState.Timeout => NotCheckedWhy.Timeout, _ => NotCheckedWhy.Failed
+                }).Text));
+        if (r.Assessments is { } a)
+            lines.Add(Safe.L($"- Assessment rows by status: Unhealthy {a.Unhealthy}, Healthy {a.Healthy}, NotApplicable {a.NotApplicable}, Unrecognized {a.Unrecognized}."));
+        if (r.Policy is { } p)
+            lines.Add(Safe.L($"- Policy state rows by value: NonCompliant {p.NonCompliant}, Compliant {p.Compliant}, Conflict {p.Conflict}, Exempt {p.Exempt}, Unknown {p.Unknown}, Error {p.Error}, Protected {p.Protected}, Unrecognized {p.Unrecognized}. Only Compliant counts as compliant."));
+        if (r.PolicyDisplayNamesNotAsked is > 0 and var left)
+            lines.Add(left == 1
+                ? Safe.L($"- Policy display names: 1 more definition with a masked name was not asked for, because at most {SecurityCheck.NameLimit} are asked for in one run. Its item says that the name is masked.")
+                : Safe.L($"- Policy display names: {left} more definitions with a masked name were not asked for, because at most {SecurityCheck.NameLimit} are asked for in one run. Their items say that the name is masked."));
+        if (r.Plans is { } plans)
+            lines.Add(Safe.L($"- Subscription-level Defender plan settings that were read: {plans.Standard} Standard, {plans.Free} Free, {plans.Unrecognized} not recognized.") +
+                (plans is { ResourcePlan: { } plan, ResourcePlanTier: { } tier } ? Safe.L($" The plan for this resource type ({plan}) is {tier}.") : "") +
+                " A plan setting is not evidence that assessments or alerts exist or can be read, and a setting on the resource itself can differ.");
+        lines.Add(Safe.L($"- Defender and Policy data is not real time. Each item gives the time its status last changed; everything here was read at {r.ReadAt}."));
+
+        lines.Add("Defender alerts");
+        var alertSource = r.Sources.First(s => s.Source == SourceKind.DefenderAlerts);
+        if (r.Alerts.Count == 0)
+            lines.Add(Safe.L($"- No alert record was returned that matches this resource by Azure resource ID (period {r.AlertWindow ?? TimeSpan.Zero}). That does not mean there is no alert related to this resource.") +
+                (alertSource.State is SourceState.Complete or SourceState.ZeroRows ? "" : Safe.L($" The read ended as {alertSource.State}.")));
+        else
+        {
+            lines.Add(Safe.L($"- {r.Alerts.Count} alert{S(r.Alerts.Count)} matched this resource by Azure resource ID and started in the period ({r.AlertWindow ?? TimeSpan.Zero}). Alerts that name the resource in another way are not matched.") +
+                (alertSource.State == SourceState.Complete ? "" : Safe.L($" The read ended as {alertSource.State}, so there can be more.")));
+            foreach (var alert in r.Alerts)
+                lines.Add(Safe.L($"  - \"{alert.Name}\" [{alert.Severity}] status {alert.State}, started {alert.Started}"));
+        }
+
+        var number = 0;
+        foreach (var (group, title) in new[] { (FindingClass.ConfirmedRisk, Fixed.Of("Confirmed risk")), (FindingClass.NeedsConfirmation, Fixed.Of("Needs confirmation")) })
+        {
+            var items = r.Findings.Where(f => f.Class == group).ToArray();
+            var listed = items.Where(f => f.Listed).ToArray();
+            lines.Add(items.Length == 0 ? Safe.L($"{title}: no item to list. That is not a finding of no risk; see Coverage and Not checked.")
+                : listed.Length == items.Length ? Safe.L($"{title} ({items.Length} item{S(items.Length)}, all listed)")
+                : Safe.L($"{title} ({items.Length} item{S(items.Length)}, {listed.Length} listed)"));
+            foreach (var f in listed)
+            {
+                lines.Add(Safe.L($"{++number}. ") + Title(f, number));
+                foreach (var e in f.Evidence)
+                    lines.Add("   " + Line(e));
+                if (f.Contradiction)
+                    lines.Add("   The two lines disagree, so this item needs confirmation whatever its severity.");
+                if (f.SameDefinitionElsewhere)
+                    lines.Add("   A Defender assessment and a policy state name the same policy definition. They are listed as two items.");
+                if (f.SameNameUnconfirmed)
+                    lines.Add("   A setting check and a Defender assessment have the same name. It is not confirmed that they are the same check, so they are two items.");
+            }
+        }
+        if (r.Counts.NotListedTotal > 0)
+            lines.Add(Safe.L($"Not listed: {r.Counts.NotListedTotal} item{S(r.Counts.NotListedTotal)} (") +
+                string.Join(", ", r.Counts.NotListed.Select(n => n.Kind == FindingKind.Policy ? Safe.L($"policy state NonCompliant {n.Count}")
+                    : Safe.L($"{n.Kind} {n.Severity} {n.Count}"))) +
+                "). The JSON output has every item; in the portal, filter Defender for Cloud recommendations and Policy compliance to this resource.");
+        if (r.Findings.Any(f => f.Class == FindingClass.ConfirmedRisk))
+            lines.Add("Confirmed means the record or the setting is as stated and its severity is High or Critical. It does not mean an attack is possible.");
+
+        if (r.CheckedNoneFound.Count > 0)
+        {
+            lines.Add("Checked, none found");
+            foreach (var n in r.CheckedNoneFound)
+                lines.Add(n.Kind switch
+                {
+                    CheckedNoneKind.DefenderNoUnhealthy => Safe.L($"- Defender returned {n.Total} assessment{S(n.Total)} for this resource and none is unhealthy ({n.Healthy} healthy, {n.NotApplicable} not applicable)."),
+                    CheckedNoneKind.PolicyAllCompliant => Safe.L($"- All {n.Total} policy state{S(n.Total)} returned for this resource are Compliant."),
+                    _ => "- The setting read this time does not meet the condition of " + (n.Rule is null ? "the rule" : Rule(n.Rule)) + ". That is not Defender's verdict."
+                });
+        }
+
+        lines.Add("Not checked");
+        foreach (var n in r.NotChecked)
+            lines.Add(Safe.L($"- {Label(n.What)}") + (n.Rule is null ? "" : " " + Rule(n.Rule)) + Safe.L($": {n.Why}") + Error(n.HttpStatus, n.Code) +
+                (n.Count is { } count ? Safe.L($", {count} row{S(count)}") : "") + Safe.L($". {Meaning(n.Why)}"));
+
+        lines.Add("Role assignments at or above this scope");
+        if (r.RoleAssignments is { } roles)
+            lines.Add(Safe.L($"- {roles.Total} role assignment{S(roles.Total)}: root {roles.Root}, management group {roles.ManagementGroup}, subscription {roles.Subscription}, resource group {roles.ResourceGroup}, resource {roles.Resource}. ") +
+                Safe.L($"Principal types: User {roles.Users}, Group {roles.Groups}, ServicePrincipal {roles.ServicePrincipals}, other {roles.OtherPrincipals}, not recognized {roles.PrincipalUnrecognized}. ") +
+                Safe.L($"Built-in privileged roles: Owner {roles.Owner}, Contributor {roles.Contributor}, User Access Administrator {roles.UserAccessAdministrator}, Role Based Access Control Administrator {roles.RoleBasedAccessControlAdministrator}; role not identified {roles.RoleNotIdentified} (the row has no role definition ID that azops can read, so it is in none of the four numbers). ") +
+                Safe.L($"Rows of the reply that are in none of these numbers: {roles.ScopeElsewhere} with a scope that is not this resource or above it, {roles.ScopeUnrecognized} with a scope azops can't recognize. ") +
+                "This is not a list of who has access: group members, eligible (PIM) assignments, deny assignments, classic administrators and data-plane permissions were not read. azops does not judge these numbers.");
+        else
+            lines.Add("- Not read; see Not checked. No number is given, because none is known.");
+        return lines;
+    }
+}

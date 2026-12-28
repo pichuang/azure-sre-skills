@@ -9,7 +9,7 @@ The four preview commands are the quickest way in. `/az-conn`, `/az-check`, and 
 | Command | Use it to | Example |
 | --- | --- | --- |
 | `/az-conn <src> <dst> [port] [time range]` | Find out whether traffic between two ends was blocked and whether the two routes differ | `/az-conn 10.0.1.4 10.0.2.5 443 2h` |
-| `/az-check <resource-id or name> [time range]` | See the state of one resource: exists, health, recent changes and who changed it, alerts, diagnostic settings | `/az-check vm-app-01 7d` |
+| `/az-check <resource-id or name> [time range]` | See the state of one resource: exists, health, recent changes and who changed it, alerts, diagnostic settings, and a read-only security part | `/az-check vm-app-01 7d` |
 | `/az-run <VM or scope> <script>` | Preview a script for Azure VMs: targets, risk category, expected time. It never runs anything | `/az-run vm-app-01 systemctl status nginx` |
 | `/az-help [command]` | List the commands with usage and examples | `/az-help` |
 
@@ -160,8 +160,9 @@ Each answer of `/az-conn`, `/az-check`, and `/az-run` has five parts: conclusion
 What to expect:
 
 - Addresses, names, resource IDs, ports, and time ranges may use letters, digits, and `/ . _ - ( )` only. A value with any other character isn't run, and the skill asks for it again. Write IP addresses without leading zeros.
-- The `az-conn`, `az-check`, and `az-run` skills use a copy of `azops` only when `azops preview-capability` exits with code 0 and prints exactly `azure-sre-preview-6`. They try the plugin folder first and `PATH` second, and stop only if neither copy passes. They don't fall back to other queries. The first time, and after you update the plugin, run the build in step 1 or install the latest release with the [quick start](#quick-start).
+- The `az-conn`, `az-check`, and `az-run` skills use a copy of `azops` only when `azops preview-capability` exits with code 0 and prints exactly `azure-sre-preview-7`. They try the plugin folder first and `PATH` second, and stop only if neither copy passes. They don't fall back to other queries. The first time, and after you update the plugin, run the build in step 1 or install the latest release with the [quick start](#quick-start).
 - If you name a protocol (TCP, UDP, or ICMP), `/az-conn` answers from records of that protocol only.
+- `/az-check` ends with a security part: Defender for Cloud assessments and alerts, Azure Policy states, and counts of role assignments, read after the health result is final. It reports what was read and what wasn't; it never says a resource is secure or compliant, and it gives no score. A source that returned nothing is reported as not checked, because the cause can be a missing permission. It hasn't been tested with a sign-in that has less than Owner on the subscription; when sources return nothing, ask a subscription administrator whether the sign-in has Reader or Security Reader there.
 - `/az-check` reads the resource itself. Ask for its child resources too, such as VM extensions, and the skill adds `--children`. That reads the whole resource group, so the change period then covers one day at most.
 - `/az-check` reports the latest change record and the latest write in the Activity Log as two separate sentences. The account on a change record is where the record is filed; it doesn't show who made the change.
 - `/az-run` only supports Azure VMs. For another kind of resource, such as an Azure Arc machine, it says what it found, and it still reports the script's risk category.

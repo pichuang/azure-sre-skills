@@ -388,11 +388,11 @@ public partial class TriageTests
     [Fact]
     public async Task CapabilityIdIsFixedAndPrintedByItsOwnCommand()
     {
-        Assert.Equal("azure-sre-preview-6", TriageArgs.Capability);
+        Assert.Equal("azure-sre-preview-7", TriageArgs.Capability);
         Assert.True(TriageArgs.Handles([TriageArgs.CapabilityCommand]));
         using var writer = new StringWriter();
         Assert.Equal(0, await Triage.RunAsync(["preview-capability"], writer, CancellationToken.None));
-        Assert.Equal("azure-sre-preview-6", writer.ToString().Trim());
+        Assert.Equal("azure-sre-preview-7", writer.ToString().Trim());
         await Assert.ThrowsAsync<UsageException>(() => Triage.RunAsync(["preview-capability", "x"], writer, CancellationToken.None));
     }
 

@@ -7,6 +7,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <DefaultItemExcludes>$(DefaultItemExcludes);tests/**;out/**</DefaultItemExcludes>
+    <!-- CA1857: Fixed.Of takes a constant only, so text from Azure can't be passed off as text of the program. -->
+    <WarningsAsErrors>$(WarningsAsErrors);CA1857</WarningsAsErrors>
   </PropertyGroup>
   <!-- A Release build records no folder of the machine that built it: the path to the debug symbols and to each
        source file starts at /_/azops instead. scripts/package-azops.cs refuses a build that names a build folder.

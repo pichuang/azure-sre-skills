@@ -280,7 +280,7 @@ public partial class TriageTests
         Assert.DoesNotContain("Who has access changed", line);
         // What was not checked above the resource is part of the line about child resources, not a line of its own.
         Assert.Contains(report.Unknown, u => u == "Changes to child resources (for example VM extensions) were not checked. " +
-            "Role assignments made on the resource group, the subscription or a management group also apply to this resource, and they were not checked either.");
+            "Role assignments made on the resource group, the subscription or a management group also apply to this resource, and this part did not check changes to them either.");
         Assert.Single(report.Unknown, u => u.Contains("ole assignments", StringComparison.Ordinal));
         // They are child resources, so they stay out of the resource's own operation count.
         Assert.Contains("0 Activity Log operation(s) with an operation ID", ChangesLine(report));
@@ -307,7 +307,7 @@ public partial class TriageTests
         var report = ResourceCheck.Evaluate(Check() with { Children = true }, false);
         var line = Assert.Single(report.Unknown, u => u.Contains("ole assignments", StringComparison.Ordinal));
         Assert.StartsWith("With --children the change period is at most 1 day", line);
-        Assert.EndsWith("Role assignments made on the resource group, the subscription or a management group also apply to this resource, and they were not checked.", line);
+        Assert.EndsWith("Role assignments made on the resource group, the subscription or a management group also apply to this resource, and this part did not check changes to them.", line);
     }
 
     private static string[] RefusedByPolicy(int n) =>

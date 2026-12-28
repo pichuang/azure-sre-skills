@@ -121,7 +121,8 @@ internal static class Azops
     // Runs the whole command the way Main does. No profile exists unless a test passes one.
     public static async Task<RunOutput> RunAsync(string[] args, RecordingHandler handler, FakeCredential? credential = null,
         string? profile = null, TestClock? clock = null, int retries = 0, bool profileIsDirectory = false,
-        CancellationToken userCancel = default, CliSignInProbe? signIn = null)
+        CancellationToken userCancel = default, CliSignInProbe? signIn = null,
+        Action<CancellationTokenSource, TimeSpan>? securityBudget = null)
     {
         var folder = Path.Combine(Path.GetTempPath(), "azops-tests-" + Guid.NewGuid().ToString("N"));
         var path = Path.Combine(folder, "profile.json");
@@ -143,6 +144,7 @@ internal static class Azops
                 Out = stdout, Error = stderr, MaxRetries = retries, ProfileEnvPath = null, ProfileDefaultPath = path,
                 Now = clock is null ? real.Now : () => clock.Now, Delay = clock is null ? real.Delay : clock.Delay,
                 StartDeadline = clock is null ? real.StartDeadline : clock.Start,
+                StartSecurityBudget = securityBudget ?? real.StartSecurityBudget,
                 Elapsed = clock is null ? real.Elapsed : () => clock.Now - DateTimeOffset.UnixEpoch, UserCancel = userCancel, CliSignIn = signIn,
                 Transport = new HttpClientTransport(new HttpClient(handler)),
                 Authenticate = (cli, _) => Task.FromResult(new Authentication(token, cli.Auth == AuthMode.Sp
