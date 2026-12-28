@@ -1,0 +1,12 @@
+// Log Analytics. Threat intelligence and IDPS rows for the pair, both directions.
+// params: src, dst (string literals), port (int, -1 = any), start, end (datetime literals)
+union isfuzzy=true
+    (AZFWThreatIntel | extend Feed = 'ThreatIntel', Detail = tostring(ThreatDescription)),
+    (AZFWIdpsSignature | extend Feed = 'IDPS', Detail = strcat(tostring(SignatureId), ' ', tostring(Description)))
+| where TimeGenerated between ({{start}} .. {{end}})
+| where (SourceIp == {{src}} and DestinationIp == {{dst}} and ({{port}} < 0 or DestinationPort == {{port}}))
+     or (SourceIp == {{dst}} and DestinationIp == {{src}})
+| extend Direction = iff(SourceIp == {{src}}, 'forward', 'reverse')
+| summarize hits = count(), firstSeen = min(TimeGenerated), lastSeen = max(TimeGenerated)
+    by Direction, Feed, Action, Protocol, DestinationPort, Detail, ResourceId = tolower(_ResourceId)
+| order by lastSeen desc

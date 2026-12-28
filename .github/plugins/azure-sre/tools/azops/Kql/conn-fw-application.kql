@@ -1,0 +1,11 @@
+// Log Analytics. Application rule rows from the source. These rows carry an FQDN,
+// not the destination IP, so they are only possibly related.
+// params: src (string literal), port (int, -1 = any), start, end (datetime literals)
+AZFWApplicationRule
+| where TimeGenerated between ({{start}} .. {{end}})
+| where SourceIp == {{src}} and ({{port}} < 0 or DestinationPort == {{port}})
+| summarize hits = count(), firstSeen = min(TimeGenerated), lastSeen = max(TimeGenerated)
+    by Action, ActionReason, Fqdn, Protocol, DestinationPort, Policy, RuleCollectionGroup, RuleCollection, Rule,
+       ResourceId = tolower(_ResourceId)
+| order by lastSeen desc
+| take 50

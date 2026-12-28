@@ -19,11 +19,16 @@ internal sealed class Authentication(TokenCredential credential, Identity? princ
     public static async Task<Authentication> CreateAsync(Cli cli, CancellationToken ct)
     {
         if (cli.Auth == AuthMode.Cli)
-            return new(new AzureCliCredential(new AzureCliCredentialOptions { Subscription = cli.AuthSubscription }),
-                null, cli.AuthSubscription);
+        {
+            // conn, check and run can leave the subscription out and use the Azure CLI's current one. The option refuses null.
+            var options = new AzureCliCredentialOptions();
+            if (cli.AuthSubscription is not null)
+                options.Subscription = cli.AuthSubscription;
+            return new(new AzureCliCredential(options), null, cli.AuthSubscription);
+        }
 
         if (!OperatingSystem.IsMacOS())
-            throw new UsageException("SP authentication requires macOS Keychain. Use --auth cli on this platform.");
+            throw new UsageException(Platform.SpUnsupportedMessage(Platform.Name));
         var tenant = ReadGuidSetting("AZOPS_TENANT_ID");
         var appId = ReadGuidSetting("AZOPS_CLIENT_ID");
         var account = ReadSetting("AZOPS_KEYCHAIN_ACCOUNT");
@@ -76,7 +81,7 @@ internal sealed class Authentication(TokenCredential credential, Identity? princ
     {
         if (principal is not null)
             return principal;
-        var json = await ReadProcessAsync("az", ["account", "show", "--subscription", subscription!, "--output", "json"],
+        var json = await ReadProcessAsync(Platform.ResolveExecutable("az"), ["account", "show", "--subscription", subscription!, "--output", "json"],
             "Cannot read the Azure CLI account. Check that az is installed and signed in to the intended subscription.", ct);
         using var doc = JsonDocument.Parse(json);
         var account = doc.RootElement;

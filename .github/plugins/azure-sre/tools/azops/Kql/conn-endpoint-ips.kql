@@ -1,0 +1,10 @@
+// Resource Graph. Private IP addresses of one VM or one NIC.
+// params: id (lowercase string literal of a VM or NIC resource ID)
+resources
+| where type =~ 'microsoft.network/networkinterfaces'
+| where tolower(id) == {{id}} or tolower(tostring(properties.virtualMachine.id)) == {{id}}
+| mv-expand ipc = properties.ipConfigurations limit 2000
+| project nic = id, ip = tostring(ipc.properties.privateIPAddress),
+          subnet = tostring(ipc.properties.subnet.id), vm = tostring(properties.virtualMachine.id)
+| where isnotempty(ip)
+| order by nic asc, ip asc

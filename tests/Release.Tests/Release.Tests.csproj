@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Tests for the release tooling: scripts/package-azops.cs, scripts/install.sh, scripts/install.ps1,
+       the azops build scripts, and the skills symlink index. Run: dotnet test tests/Release.Tests -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <DefineConstants>$(DefineConstants);AZOPS_TESTS</DefineConstants>
+    <!-- Lets the compiler accept the #: directives at the top of the file-based packager. -->
+    <Features>$(Features);FileBasedProgram</Features>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../scripts/package-azops.cs" Link="package-azops.cs" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>

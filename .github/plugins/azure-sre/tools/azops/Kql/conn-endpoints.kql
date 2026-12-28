@@ -1,0 +1,17 @@
+// Resource Graph. NICs and public IP resources that hold either address.
+// params: src, dst (string literals)
+resources
+| where type =~ 'microsoft.network/networkinterfaces'
+| mv-expand ipc = properties.ipConfigurations limit 2000
+| extend ip = tostring(ipc.properties.privateIPAddress)
+| where ip in ({{src}}, {{dst}})
+| project entry = 'nic', id, ip, subscriptionId, location,
+          vm = tostring(properties.virtualMachine.id),
+          subnet = tostring(ipc.properties.subnet.id)
+| union (
+    resources
+    | where type =~ 'microsoft.network/publicipaddresses'
+    | where tostring(properties.ipAddress) in ({{src}}, {{dst}})
+    | project entry = 'publicIp', id, ip = tostring(properties.ipAddress), subscriptionId, location,
+              vm = '', subnet = '')
+| order by entry asc, id asc

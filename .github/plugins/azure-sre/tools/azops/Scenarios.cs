@@ -55,13 +55,15 @@ internal sealed class Scenario(Cli cli, OpsProfile profile, CancellationToken ct
 
 internal static class ScenarioOutput
 {
-    public static void Write(TextWriter writer, ScenarioResult result, bool json, Action details)
+    public static void Write(TextWriter writer, ScenarioResult result, bool json, Action details, string? headline = null)
     {
         if (json)
         {
             Output.Json(writer, result);
             return;
         }
+        if (headline is not null)
+            writer.WriteLine(Output.SafeText(headline));
         writer.WriteLine(FormattableString.Invariant($"{result.Command} | {result.TimeZone} | {result.EvidenceLevel} | {result.ElapsedSeconds:F3} s"));
         details();
         foreach (var issue in result.Issues)
@@ -99,6 +101,8 @@ internal sealed partial class AzureOperations
         object? result;
         Action render;
         string command;
+        string? headline = null;
+        var unreadable = false;
         switch (cli.Command)
         {
             case Command.FwDeny:
@@ -111,6 +115,8 @@ internal sealed partial class AzureOperations
                 command = "changes";
                 var changes = await context.CaptureAsync(command, () => ChangesAsync(context));
                 result = changes;
+                headline = changes?.Headline;
+                unreadable = changes?.Status is "NotFound" or "PermissionDenied";
                 render = () => { if (changes is not null) ActivityChanges.Write(writer, changes); };
                 break;
             default:
@@ -121,8 +127,9 @@ internal sealed partial class AzureOperations
                 break;
         }
         var envelope = new ScenarioResult(command, Seconds(watch), result, context.Issues, context.Evidence);
-        ScenarioOutput.Write(writer, envelope, cli.Json, render);
-        return envelope.Issues.Any(i => i.Incomplete) ? ExitCode.Failure : ExitCode.Success;
+        ScenarioOutput.Write(writer, envelope, cli.Json, render, headline);
+        // A main target that cannot be read is 2. A result with a failed source is 1.
+        return unreadable ? ExitCode.Validation : envelope.Issues.Any(i => i.Incomplete) ? ExitCode.Failure : ExitCode.Success;
     }
 
     private async Task<GraphResult> ScenarioGraphAsync(Scenario context, string item, string query, string[] subscriptions)
@@ -142,8 +149,15 @@ internal sealed partial class AzureOperations
             new { workspace.ResourceId, timespan = $"{Scenario.Utc(from)}/{Scenario.Utc(to)}" }, query);
         var result = await QueryLogsAsync(client, workspace.CustomerId, query, new QueryTimeRange(from, to),
             context.Cli.Timeout, Scenario.Taipei, context.Token);
-        if (result.Error is not null)
-            context.Issue(item, result.Error);
+        return CompleteRows(result);
+    }
+
+    // The rows of a log query, only when all of them are there.
+    // Part of the rows is not a result: an empty or short table would read as "nothing matched".
+    internal static IReadOnlyList<Dictionary<string, object?>> CompleteRows(LogsResult result)
+    {
+        if (result.Partial || result.Error is not null)
+            throw new OperationException(result.Error ?? "Log Analytics returned partial data.");
         if (result.Tables.Count == 0)
             throw new OperationException("Log Analytics didn't return a results table.");
         return result.Tables[0].Rows;
@@ -159,7 +173,12 @@ internal sealed partial class AzureOperations
         return location;
     }
 
-    private sealed record ApiReply(JsonElement Body, string? Location, bool Pending, TimeSpan RetryAfter);
+    private sealed record ApiReply(JsonElement Body, string? Location, bool Pending, TimeSpan RetryAfter, int Status = 200);
+
+    // For a read whose answer decides a verdict: only a complete 200 is an answer. A 202, 206 or any other 2xx is not,
+    // and no Location is followed.
+    private static ApiReply Complete(ApiReply reply, string what) => reply.Status == 200 ? reply :
+        throw new OperationException($"{what} returned HTTP {reply.Status} instead of a complete reply.");
 
     private static async Task<ApiReply> SendApiAsync(HttpPipeline pipeline, RequestMethod method,
         Uri uri, CancellationToken ct, object? body = null)
@@ -181,15 +200,22 @@ internal sealed partial class AzureOperations
             response.Headers.TryGetValue("Location", out var location);
             var seconds = response.Headers.TryGetValue("Retry-After", out var retry) &&
                 int.TryParse(retry, NumberStyles.None, CultureInfo.InvariantCulture, out var wait) ? Math.Clamp(wait, 1, 60) : 2;
-            return new(default, location, true, TimeSpan.FromSeconds(seconds));
+            return new(default, location, true, TimeSpan.FromSeconds(seconds), 202);
         }
+        // A 204 or another reply without a body has no JSON to read.
+        if (response.Status != 200 && response.Content.ToMemory().Length == 0)
+            return new(default, null, false, TimeSpan.Zero, response.Status);
         using var doc = JsonDocument.Parse(response.Content.ToMemory());
-        return new(doc.RootElement.Clone(), null, false, TimeSpan.Zero);
+        return new(doc.RootElement.Clone(), null, false, TimeSpan.Zero, response.Status);
     }
 
-    private async Task<JsonElement[]> ReadArmListAsync(RequestMethod method, Uri uri, CancellationToken ct)
+    // strict, for the Activity Log reads: every page must be a complete 200, so a 202 is not polled, and a next link
+    // must stay on the path of the first request, because the request limit is counted by path.
+    private async Task<JsonElement[]> ReadArmListAsync(RequestMethod method, Uri uri, CancellationToken ct, bool strict = false)
     {
         var reply = await SendApiAsync(management, method, uri, ct);
+        if (strict)
+            Complete(reply, "The list request");
         var page = uri;
         while (reply.Pending)
         {
@@ -208,12 +234,20 @@ internal sealed partial class AzureOperations
             if (value.ValueKind != JsonValueKind.Array)
                 throw new OperationException("The Azure list response didn't contain a value array.");
             rows.AddRange(value.Items());
+            var link = reply.Body.Field("nextLink");
+            // A next link in another form may still mean more pages, so the list is not complete.
+            if (link.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String))
+                throw new OperationException("The Azure list response held a nextLink that is not text, so the list may not be complete.");
             if (reply.Body.String("nextLink") is not { Length: > 0 } next)
                 return rows.ToArray();
             page = Continuation(page, next);
+            if (strict && !page.AbsolutePath.Equals(uri.AbsolutePath, StringComparison.OrdinalIgnoreCase))
+                throw new OperationException("Azure returned a pagination link to a different API path.");
             if (!seen.Add(page))
                 throw new OperationException("Azure returned the same pagination link more than once.");
             reply = await SendApiAsync(management, RequestMethod.Get, page, ct);
+            if (strict)
+                Complete(reply, "The list request");
         }
     }
 }

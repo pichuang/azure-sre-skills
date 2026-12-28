@@ -1,6 +1,66 @@
 # Azure SRE Skills
 
-Azure SRE Skills gives Azure operators five read-only skills for routine checks and incident triage in GitHub Copilot, plus an `update-skill` skill that turns lessons from a conversation into skill edits. Use them to route questions to the right diagnostic workflow and gather evidence. In a GitHub Copilot benchmark of eight Azure operations questions, adding skills, routing, and prewritten scenario commands raised `gpt-6.2-sol` accuracy from 0.59 to 0.66 and improved correct skill selection from 3/8 to 8/8.
+Azure SRE Skills gives Azure operators ten skills for GitHub Copilot CLI and Claude Code: four preview slash commands, five read-only diagnostic skills for routine checks and incident triage, and an `update-skill` skill that turns lessons from a conversation into skill edits. Use them to route questions to the right diagnostic workflow and gather evidence. In a GitHub Copilot benchmark of eight Azure operations questions, adding skills, routing, and prewritten scenario commands raised `gpt-6.2-sol` accuracy from 0.59 to 0.66 and improved correct skill selection from 3/8 to 8/8.
+
+## Commands
+
+The four preview commands are the quickest way in. They only read from Azure, use your current `az login`, and need no profile. To set them up, see [Try the preview commands](#try-the-preview-commands).
+
+| Command | Use it to | Example |
+| --- | --- | --- |
+| `/az-conn <src> <dst> [port] [time range]` | Find out whether traffic between two ends was blocked and whether the two routes differ | `/az-conn 10.0.1.4 10.0.2.5 443 2h` |
+| `/az-check <resource-id or name> [time range]` | See the state of one resource: exists, health, recent changes and who changed it, alerts, diagnostic settings | `/az-check vm-app-01 7d` |
+| `/az-run <VM or scope> <script>` | Preview a script for Azure VMs: targets, risk category, expected time. It never runs anything | `/az-run vm-app-01 systemctl status nginx` |
+| `/az-help [command]` | List the commands with usage and examples | `/az-help` |
+
+- For `/az-conn`, an IPv4 address is preferred for each end. A VM or NIC name or resource ID also works.
+- You can ask in your own words instead. When you do, say "Azure" in the question, for example 「這台 Azure VM 現在健康嗎」 or 「誰改過 Azure 上的 vm-app-01」. Without it, an assistant that has other tools installed may look somewhere else.
+- The other six skills are listed under [Skills](#skills).
+
+## Quick start
+
+Release 0.3.0 and earlier have no `azops` binaries, so until the next release the installer stops with `the latest release has no azops-<os>-<cpu>`. Until then, [build azops from source](#build-azops-from-source), then continue with step 2.
+
+The steps are the same on macOS, Linux, and Windows: install `azops`, sign in, and run a query. You don't need administrator rights, .NET, or PowerShell 7.
+
+1. Install `azops`.
+
+   On macOS or Linux:
+
+   ```bash
+   sh -c 'f="$(mktemp)" || exit; curl --proto "=https" --proto-redir "=https" -fsSLo "$f" https://raw.githubusercontent.com/pichuang/azure-sre-skills/main/scripts/install.sh && sh "$f" "$@"; s=$?; rm -f "$f"; exit "$s"' install.sh
+   ```
+
+   On Windows, in PowerShell:
+
+   ```powershell
+   irm https://raw.githubusercontent.com/pichuang/azure-sre-skills/main/scripts/install.ps1 | iex
+   ```
+
+   The macOS and Linux command downloads the installer to a new temporary file, runs it, and removes the file. It doesn't write to the current folder, and it stops if the download fails.
+
+   The installer downloads the release for your OS and CPU, stops if the SHA256 checksum doesn't match, and prints `Installed azops <version>`. It doesn't change your `PATH`. If `azops` isn't on your `PATH` yet, the installer prints one line to add. Add it, then open a new terminal.
+
+2. Sign in with [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli):
+
+   ```text
+   az login --tenant '<tenant-id>'
+   ```
+
+3. Run your first query. It prints the signed-in identity and the subscriptions you can read:
+
+   ```text
+   azops whoami --subscription '<subscription-id>'
+   ```
+
+4. Install the skills for GitHub Copilot CLI:
+
+   ```text
+   copilot plugin marketplace add pichuang/azure-sre-skills
+   copilot plugin install azure-sre@pichuang
+   ```
+
+For installer options, upgrades, and uninstalling, see [Install azops](#install-azops).
 
 ## Architecture
 
@@ -39,6 +99,117 @@ flowchart LR
     fork -.->|Copy routing changes| routing
 ```
 
+## Install azops
+
+`scripts/install.sh` (macOS, Linux) and `scripts/install.ps1` (Windows PowerShell 5.1 and PowerShell 7) take the same options, print the same messages apart from paths and option names, and use the same exit codes. Both install into your user profile.
+
+| `install.sh` | `install.ps1` | What it does |
+| --- | --- | --- |
+| `--version <x.y.z>` | `-Version <x.y.z>` | Installs that release. The default is `latest`. |
+| `--install-dir <dir>` | `-InstallDir <dir>` | Installs into that folder. The default is `~/.local/share/azops` or `%LOCALAPPDATA%\Programs\azops`. |
+| `--with-plugin` | `-WithPlugin` | Also installs or updates the `azure-sre` plugin with GitHub Copilot CLI. |
+| `--uninstall` | `-Uninstall` | Removes `azops`. |
+| `--help` | `-Help` | Lists the options. |
+
+On macOS or Linux, add the options to the end of the quick start command, after the last `install.sh`, so that it ends with `install.sh --version <x.y.z>`. On Windows, run the installer as a script block to pass options:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/pichuang/azure-sre-skills/main/scripts/install.ps1))) -Version <x.y.z>
+```
+
+- **Upgrade:** run the installer again. It replaces the installed version and prints `Upgraded azops <old> -> <new>`. If the upgrade fails or is interrupted, the previous version stays in place.
+- **Uninstall:** run the installer with `--uninstall` or `-Uninstall`. It removes the install folder, and on macOS and Linux the `azops` link it created.
+- **What the installer changes:** only the install folder and, on macOS and Linux, a link named `azops` in `~/.local/bin`. It leaves an existing file or link with that name alone. It never edits shell startup files or your `PATH`. On Windows there's no link, so the line it prints adds the install folder to your user `PATH`.
+- **Checksums:** each release has `<asset>.sha256` files and a `SHA256SUMS` file. The installer compares the download with its `.sha256` file and stops on a mismatch, without changing the installed version.
+- **Downloads:** the installer uses HTTPS only. On macOS and Linux it needs `curl`. It follows a redirect only to another HTTPS URL. To use a mirror, set `AZOPS_RELEASE_BASE_URL` to an `https://` URL. Each download stops after 600 seconds. On a slow connection, set `AZOPS_DOWNLOAD_TIMEOUT` to a larger number of seconds.
+
+The installer reports failures with these exit codes: 2 for an invalid option, 3 for an unsupported OS or CPU, 4 when the release doesn't have the asset, 5 for a checksum mismatch, and 1 for other failures. The macOS and Linux command and `powershell -File install.ps1` exit with the code. Through `irm | iex` or a script block, `install.ps1` throws an error instead, so your PowerShell session stays open, and sets `$LASTEXITCODE` to the code.
+
+Releases cover macOS, Linux (glibc), and Windows on x64 and Arm64.
+
+## Try the preview commands
+
+The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. They work as slash commands and as plain questions, need no profile, and only read from Azure. `/az-run` previews a script; it never runs one. It does write on your machine: it keeps the script in a temporary file while it runs and removes it afterwards.
+
+1. Sign in with `az login`, and build `azops` with the .NET 10 SDK. The skills use the copy this builds inside the plugin folder; you don't need to add it to `PATH`. On macOS or Linux:
+
+   ```bash
+   bash .github/plugins/azure-sre/tools/azops/build.sh
+   ```
+
+   On Windows, in PowerShell:
+
+   ```powershell
+   .\.github\plugins\azure-sre\tools\azops\build.ps1
+   ```
+
+   The skills have PowerShell steps for Windows, where the executable is `azops.exe`. Those steps and the preview commands haven't been run on a Windows machine yet.
+
+2. Start GitHub Copilot CLI with the plugin folder from your clone, without installing it. The same line works in PowerShell:
+
+   ```bash
+   copilot --plugin-dir "$PWD/.github/plugins/azure-sre"
+   ```
+
+   When Copilot asks for permission to run `azops`, allow it. `/az-conn`, `/az-check`, and `/az-help` run nothing else. `/az-run` also runs `mktemp`, `chmod`, `rm`, and `rmdir`, and writes one file, to keep the script in a private temporary folder while it previews it. To use Claude Code instead, see [Use the preview commands in Claude Code](#use-the-preview-commands-in-claude-code).
+
+3. Type one of the [commands](#commands), or ask in your own words.
+
+Each answer has five parts: conclusion, basis, what is still unknown, next steps, and total time. Total time is how long the `azops` command ran, not only the time Azure took; the assistant needs more time than that to answer. A source that wasn't logged, wasn't evaluated, was denied, or failed is reported as such and never as "not blocked" or "healthy".
+
+What to expect:
+
+- Addresses, names, resource IDs, ports, and time ranges may use letters, digits, and `/ . _ - ( )` only. A value with any other character isn't run, and the skill asks for it again. Write IP addresses without leading zeros.
+- The skills use `azops` only when it prints the capability ID they expect (`azops preview-capability`). The first time, and after you update the plugin, run the build in step 1; an older `azops` in the plugin folder or on `PATH` is refused. If no copy passes, the skill says so and stops. It doesn't fall back to other queries.
+- If you name a protocol (TCP, UDP, or ICMP), `/az-conn` answers from records of that protocol only.
+- `/az-check` reads the resource itself. Ask for its child resources too, such as VM extensions, and the skill adds `--children`. That reads the whole resource group, so the change period then covers one day at most.
+- `/az-check` reports the latest change record and the latest write in the Activity Log as two separate sentences. The account on a change record is where the record is filed; it doesn't show who made the change.
+- `/az-run` only supports Azure VMs. For another kind of resource, such as an Azure Arc machine, it says what it found, and it still reports the script's risk category.
+- Three sets of subscriptions aren't the same thing. The subscriptions your sign-in can read are the widest set. The subscriptions searched are the ones a name or an address was looked up in: all of the first set, or the one you named. The subscriptions an answer can name are those whose display names could be listed; when they couldn't, the answer gives the number only. The JSON output of `azops` has the subscription ID of each resource it names, not a list of every subscription searched.
+- If a source fails or the 150-second time limit passes, the answer starts by saying it isn't final. Ask again and allow up to 10 minutes, or use a shorter time range.
+- `/az-run` reports the script's line count, size, SHA-256, and risk categories. It never shows the script text. It keeps the script in a private temporary folder outside the repository and removes it afterwards; if it can't, it tells you where the file is.
+ See the [azops reference](.github/plugins/azure-sre/tools/azops/README.md#preview-commands-conn-check-run).
+
+### Use the preview commands in Claude Code
+
+The plugin has no Claude Code manifest, so load its folder for one session. Build `azops` first, as in step 1 above:
+
+```bash
+claude --plugin-dir "$PWD/.github/plugins/azure-sre"
+```
+
+Claude Code lists the commands with the plugin's name in front: `/azure-sre:az-conn`, `/azure-sre:az-check`, `/azure-sre:az-run`, and `/azure-sre:az-help`.
+
+Claude Code asks before it runs each shell command. To let `/az-conn` and `/az-check` run without a question, allow the three read-only subcommands they use, and not the whole executable. Put this in `.claude/settings.local.json` in the folder where you start Claude Code, and replace `<plugin-path>` with the absolute path of `.github/plugins/azure-sre` in your clone:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash('<plugin-path>/tools/azops/out/azops' preview-capability)",
+      "Bash('<plugin-path>/tools/azops/out/azops' conn *)",
+      "Bash('<plugin-path>/tools/azops/out/azops' check *)"
+    ]
+  }
+}
+```
+
+The skills call `azops` by that full path inside single quotes, so the rules have the quotes too. Each rule covers one subcommand of that one executable. They don't cover `az`, another copy of `azops`, a command joined with `&&` or `|`, or the other subcommands: `runcmd` and `net-path` send commands to VMs, so Claude Code still asks before it runs them.
+
+These rules were tried with Claude Code 2.1 on macOS, in `claude -p` with no other settings: `/az-check` and a plain-language `/az-conn` question ran with no command refused, and `azops runcmd --help` and `azops net-path --help` were refused. They haven't been tried on Linux or Windows, and on Windows the executable is `azops.exe`, so the rules need that name. If Claude Code still asks, approve each command as it comes; don't widen the rule to every argument.
+
+`/az-run` needs more than those rules, because it keeps the script in a private temporary folder while it previews it:
+
+| Step | What Claude Code asks to run |
+| --- | --- |
+| Make the folder | `mktemp` and `chmod`, in one command with `cd` and `pwd` |
+| Write the script | A file named `script.txt` in that folder, outside your project, written with the file tool |
+| Limit the file | `chmod` |
+| Preview | `azops run` |
+| Clean up | `rm` and `rmdir` |
+
+None of these is in the settings above, on purpose: a rule that allows `rm` or `chmod` for every path is wider than these commands need. With `claude -p` and only the settings above, `/az-run` stopped at the first step in our test, before the preview, and said so. `/az-run` hasn't been tried in an interactive session of Claude Code: we expect it to ask for each step in the table, and the skill tells it to report where the script file is when the cleanup is refused, but neither was observed.
+
 ## Install the plugin
 
 In the GitHub Copilot interactive interface, run:
@@ -72,22 +243,24 @@ gh release download --repo pichuang/azure-sre-skills \
   --pattern 'azure-sre-skills*.tar.gz' --pattern 'azure-sre-skills*.tar.gz.sha256'
 ```
 
-If there's no release archive, clone the repository and archive the checked-out commit:
+If there's no release archive, clone the repository and archive the checked-out commit into a new folder:
 
 ```bash
 git clone https://github.com/pichuang/azure-sre-skills.git
 cd azure-sre-skills
-git archive --format=tar.gz -o azure-sre-skills.tar.gz HEAD
+mkdir offline-archive && git archive --format=tar.gz -o offline-archive/azure-sre-skills.tar.gz HEAD
 ```
 
 To create the archive and its `.sha256` file together, run `bash scripts/package-offline.sh` from the checkout instead. Find both files in `dist/`.
 
-To include `azops`, build it on a machine that matches the target OS and CPU architecture. You need the .NET 10 SDK and access to NuGet. The build script picks `osx-arm64`, `osx-x64`, `linux-arm64`, or `linux-x64` based on the host.
+To include `azops`, build it with the .NET 10 SDK and access to NuGet. `dotnet publish` builds for the machine you run it on. To build for another target, add `-r` with `osx-arm64`, `osx-x64`, `linux-x64`, `linux-arm64`, `win-x64`, or `win-arm64`.
 
 ```bash
-bash .github/plugins/azure-sre/tools/azops/build.sh
+dotnet publish .github/plugins/azure-sre/tools/azops/AzOps.csproj -c Release -o .github/plugins/azure-sre/tools/azops/out
 bash scripts/package-offline.sh --with-azops
 ```
+
+You can also download `azops-<os>-<cpu>.tar.gz` or `.zip` and its `.sha256` file from the release, and extract it on the target machine.
 
 If you need the Azure CLI `resource-graph` or `log-analytics` extensions, download their `.whl` files from the [Azure CLI extension index](https://learn.microsoft.com/en-us/cli/azure/azure-cli-extensions-list).
 
@@ -95,11 +268,10 @@ If you need the Azure CLI `resource-graph` or `log-analytics` extensions, downlo
 
 If you don't have a `.sha256` file, record the checksum in one before you transfer the archive. On macOS, run `shasum -a 256 <archive>`. On Linux, run `sha256sum <archive>`. Replace `<archive>` with the archive filename.
 
-Copy the archive, `.sha256` file, and any wheels to the target machine. Run the checksum command for that OS and compare the hash with the `.sha256` file. If it matches, extract the archive into a new directory:
+Copy the archive, `.sha256` file, and any wheels to the target machine. Run the checksum command for that OS and compare the hash with the `.sha256` file. If it matches, extract the archive into a new directory. The command stops if `azure-sre-skills` already exists, so that it doesn't replace files in it:
 
 ```bash
-mkdir azure-sre-skills
-tar -xzf '<archive>' -C azure-sre-skills
+mkdir azure-sre-skills && tar -xzf '<archive>' -C azure-sre-skills
 ```
 
 For each wheel, run `az extension add --source '<path-to-whl>'`. If you packaged `azops`, add `.github/plugins/azure-sre/tools/azops/out` from the extracted directory to your `PATH`.
@@ -125,7 +297,7 @@ To load the plugin for one Copilot CLI session, run `copilot --plugin-dir '<extr
 
 ### Verify the offline installation
 
-In Copilot CLI, run `copilot plugin list` if you installed the plugin. Run `copilot skill list` and confirm that all six skills are available.
+In Copilot CLI, run `copilot plugin list` if you installed the plugin. Run `copilot skill list` and confirm that all ten skills are available.
 
 Offline installation covers the skill files. To use them for diagnostics, you still need access to the model endpoint and the relevant Azure management endpoints.
 
@@ -136,7 +308,7 @@ copilot plugin list
 copilot skill list
 ```
 
-Confirm that `azure-sre` is enabled in the plugin list. In the skill list, check that the six names below appear under the **Plugin** source. If you already have a personal skill with the same name, keep it and check which source Copilot displays.
+Confirm that `azure-sre` is enabled in the plugin list. In the skill list, check that the ten names under [Skills](#skills) appear under the **Plugin** source. If you already have a personal skill with the same name, keep it and check which source Copilot displays.
 
 ## Add the routing instructions
 
@@ -144,8 +316,10 @@ The plugin installs the skills but not the routing table. In the benchmark, the 
 
 ```bash
 mkdir -p .github/instructions
-curl -fsSL https://raw.githubusercontent.com/pichuang/azure-sre-skills/main/.github/plugins/azure-sre/instructions/azure-sre.instructions.md -o .github/instructions/azure-sre.instructions.md
+sh -c 'set -C; if [ -e "$2" ] || [ -L "$2" ]; then echo "$2 already exists; not replaced" >&2; exit 1; fi; f="$(mktemp "$2.XXXXXX")" || exit; curl --proto "=https" --proto-redir "=https" -fsSLo "$f" "$1" && chmod 644 "$f" && ln "$f" "$2"; s=$?; rm -f "$f"; exit "$s"' sh https://raw.githubusercontent.com/pichuang/azure-sre-skills/main/.github/plugins/azure-sre/instructions/azure-sre.instructions.md .github/instructions/azure-sre.instructions.md
 ```
+
+The command downloads to a new temporary file in the same folder, then gives it the final name only if nothing has that name. It stops without writing if `azure-sre.instructions.md` already exists as a file, a folder, a link, or anything else. If it reports that the file exists, compare your copy with the [published file](.github/plugins/azure-sre/instructions/azure-sre.instructions.md) and merge the changes yourself. To replace your copy instead, delete it, then run the command again.
 
 ## Prerequisites
 
@@ -162,27 +336,32 @@ Grant the read-only roles needed for each query. Manage Azure RBAC, Entra direct
 
 | Skill | Recommended roles and scopes |
 | --- | --- |
+| `az-conn`, `az-check`, `az-run` | Use `Reader` on the subscriptions that hold the resources; it covers Resource Graph, Resource Health, the Activity Log, alerts, and diagnostic settings. For `/az-conn`, add `Log Analytics Reader` on the workspaces that hold the firewall and Traffic Analytics logs. Effective routes and effective NSG rules need the `effectiveRouteTable/action` and `effectiveNetworkSecurityGroups/action` permissions on the NIC, which `Reader` doesn't include; without them `/az-conn` reports those two sources as denied and still answers from the logs. Names for the callers in `/az-check` come from Microsoft Graph, which needs a Microsoft Graph permission to read directory objects; that is granted apart from Azure roles, and `Reader` doesn't include it. Without it, IDs are shown and nothing else in the answer changes. |
 | `azops` | Use `Reader` on the target Azure resources. To query firewall or other logs, add `Log Analytics Reader` on the workspace. |
 | `azure-daily-ops` | Use `Reader` on the target subscription or resource group and `Log Analytics Reader` for logs. For costs, backups, or Key Vault metadata, use `Cost Management Reader`, `Backup Reader`, or `Key Vault Reader` at the appropriate scope. |
 | `azure-net-debug` | Use `Reader` on the target network resources and `Log Analytics Reader` on the workspace. Effective routes, effective NSGs, and Network Watcher may require additional permissions for specific diagnostic actions. |
 | `azure-resource-investigate` | Use `Reader` on the target resources and their dependencies. Use `Monitoring Reader` for the subscription Activity Log or `Log Analytics Reader` for workspace logs, according to scope. |
 | `entra-signin-debug` | Use `Log Analytics Reader` on the workspace for exported sign-in logs and Entra `Reports Reader` for tenant sign-in reports. For Conditional Access details, follow your organization's rules for using Entra `Security Reader` or work with someone who already has access. Microsoft Graph requires separate approved API permissions. |
 
-### Build azops (optional)
+### Build azops from source
 
-`azops` is a .NET 10 console application included in this repository. Installing the plugin doesn't build it. With the .NET 10 SDK installed, run these commands from the repository root:
+`azops` is a .NET 10 console application included in this repository. Installing the plugin doesn't install it. Use the [quick start](#quick-start) to install a release, or build it with the .NET 10 SDK. These commands are the same on macOS, Linux, and Windows. Run them from the repository root:
 
-```bash
-dotnet build .github/plugins/azure-sre/tools/azops/AzOps.csproj
-dotnet run --project .github/plugins/azure-sre/tools/azops -- whoami --subscription '<subscription-id>'
+```text
+dotnet test .github/plugins/azure-sre/tools/azops/tests/AzOps.Tests.csproj -c Release
+dotnet publish .github/plugins/azure-sre/tools/azops/AzOps.csproj -c Release -o .github/plugins/azure-sre/tools/azops/out
 ```
 
-To run `azops` directly on a supported macOS or Linux host, run `bash .github/plugins/azure-sre/tools/azops/build.sh` and add `.github/plugins/azure-sre/tools/azops/out` to `PATH`. See the [azops tool reference](.github/plugins/azure-sre/tools/azops/README.md). If you haven't installed the tool, use the [Azure CLI steps](.github/plugins/azure-sre/skills/azops/SKILL.md#use-azure-cli-without-azops).
+`dotnet publish` writes a self-contained `azops` (`azops.exe` on Windows) for your OS and CPU. Add `.github/plugins/azure-sre/tools/azops/out` to `PATH`. With PowerShell 7, `pwsh .github/plugins/azure-sre/tools/azops/build.ps1` runs both steps. See the [azops tool reference](.github/plugins/azure-sre/tools/azops/README.md). If you haven't installed the tool, use the [Azure CLI steps](.github/plugins/azure-sre/skills/azops/SKILL.md#use-azure-cli-without-azops).
 
 ## Skills
 
 | Skill | What it does | When to use it |
 | --- | --- | --- |
+| [`az-conn`](.github/plugins/azure-sre/skills/az-conn/SKILL.md) | Preview. Checks whether traffic between two addresses was blocked and whether the two routes differ | `/az-conn 10.0.1.4 10.0.2.5 443 2h` |
+| [`az-check`](.github/plugins/azure-sre/skills/az-check/SKILL.md) | Preview. Checks one resource: exists, health, recent changes, alerts, diagnostic settings | `/az-check vm-app-01 7d` |
+| [`az-run`](.github/plugins/azure-sre/skills/az-run/SKILL.md) | Preview. Shows the targets, risks, and expected time of a script for VMs. It never runs anything | `/az-run vm-app-01 systemctl status nginx` |
+| [`az-help`](.github/plugins/azure-sre/skills/az-help/SKILL.md) | Lists the slash commands with usage and examples | `/az-help` |
 | [`azops`](.github/plugins/azure-sre/skills/azops/SKILL.md) | Queries identity, resources, logs, VM status, firewall denials, and resource changes | `fw-deny`, `changes`, KQL, Resource Graph |
 | [`azure-daily-ops`](.github/plugins/azure-sre/skills/azure-daily-ops/SKILL.md) | Checks resource health, alerts, costs, expiration dates, and backups | Daily health checks, Heartbeat, cost spikes, failed backups |
 | [`azure-net-debug`](.github/plugins/azure-sre/skills/azure-net-debug/SKILL.md) | Traces connectivity through DNS, routes, NSGs, firewalls, and proxies | DNS, TLS, `HTTP 470`, private endpoints, VPN |
@@ -225,6 +404,14 @@ Keep tenant, subscription, and resource values in your private profile, not in s
 |   |       |   |-- azops.example.json
 |   |       |   `-- example.md
 |   |       |-- skills/
+|   |       |   |-- az-check/
+|   |       |   |   `-- SKILL.md
+|   |       |   |-- az-conn/
+|   |       |   |   `-- SKILL.md
+|   |       |   |-- az-help/
+|   |       |   |   `-- SKILL.md
+|   |       |   |-- az-run/
+|   |       |   |   `-- SKILL.md
 |   |       |   |-- azops/
 |   |       |   |   `-- SKILL.md
 |   |       |   |-- azure-daily-ops/
@@ -243,20 +430,32 @@ Keep tenant, subscription, and resource values in your private profile, not in s
 |   |       |       `-- SKILL.md
 |   |       `-- tools/
 |   |           `-- azops/
-|   `-- skills/
-|       |-- azops
-|       |-- azure-daily-ops
-|       |-- azure-net-debug
-|       |-- azure-resource-investigate
-|       |-- entra-signin-debug
-|       `-- update-skill
+|   |-- skills/
+|   |   |-- az-check
+|   |   |-- az-conn
+|   |   |-- az-help
+|   |   |-- az-run
+|   |   |-- azops
+|   |   |-- azure-daily-ops
+|   |   |-- azure-net-debug
+|   |   |-- azure-resource-investigate
+|   |   |-- entra-signin-debug
+|   |   `-- update-skill
+|   `-- workflows/
+|       |-- ci.yml
+|       `-- release.yml
 |-- .gitignore
 |-- Agents.md
+|-- global.json
 |-- LICENSE
 |-- README.md
 |-- scripts/
+|   |-- install.ps1
+|   |-- install.sh
+|   |-- package-azops.cs
 |   `-- package-offline.sh
 `-- tests/
+    |-- Release.Tests/
     `-- regressions.tsv
 ```
 
@@ -265,3 +464,8 @@ Keep tenant, subscription, and resource values in your private profile, not in s
 - The plugin's diagnostic workflows are read-only. `update-skill` edits only local files in your clone. The diagnostic workflows don't run VM Run Command. The bundled `azops` CLI also has commands that authorized operators can run separately, outside the plugin's read-only workflows.
 - When you bring your own key (BYOK) through `providers.json`, Copilot CLI can send more than the 128 tools the Azure Responses API accepts. Use `COPILOT_PROVIDER_*` environment variables instead, such as `COPILOT_PROVIDER_TYPE=openai`, `COPILOT_PROVIDER_BASE_URL`, and `COPILOT_PROVIDER_WIRE_API=responses`. Check that `COPILOT_PROVIDERS_CONFIG` doesn't point to another configuration file. If you still exceed the limit, disable tools or MCP servers you don't need for the session.
 - Accuracy in the benchmark was about 0.6 to 0.7. Review the evidence and verify the results before acting.
+- `azops` releases cover macOS, Linux, and Windows on x64 and Arm64. Linux builds need glibc, so musl-based distributions such as Alpine aren't supported. They also need the libraries that every self-contained .NET app needs, such as ICU, OpenSSL, `libgcc`, and `libstdc++`. See the [.NET dependencies on Linux](https://learn.microsoft.com/dotnet/core/install/linux-scripted-manual#dependencies). Release 0.3.0 and earlier have no `azops` binaries.
+- The `azops` installers don't change your `PATH` or shell startup files. They print the line to add.
+- `azops --auth sp` reads the certificate from macOS Keychain and works only on macOS. On Linux and Windows, it stops with a message that says to use `--auth cli` after `az login`.
+- The entries under `.github/skills/` are symbolic links. A Windows checkout can turn them into text files, depending on your Git for Windows symlink settings. Installing the plugin doesn't use these links. To copy skills by hand, copy from `.github/plugins/azure-sre/skills/`.
+- CI builds, tests, and installs `azops` on GitHub-hosted Linux, macOS, and Windows runners, one CPU architecture each. The release build for the other architecture of each OS is cross-compiled and isn't run before it's published.
