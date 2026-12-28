@@ -1,8 +1,8 @@
 name: Release
 
-# Build azops for every supported RID, package and check the assets, and install them from a local server.
-# A v* tag also attaches the archives, their .sha256 files, SHA256SUMS, and the offline package to a draft
-# GitHub release for that tag. scripts/install.sh and scripts/install.ps1 download these assets.
+# Build azops for every supported RID and test the online and offline installers using the finished assets.
+# A pushed v* tag attaches 27 files to a draft: six azops archives, six offline install archives, the
+# source archive, a .sha256 for each archive, and SHA256SUMS.
 #
 # Every other run is a rehearsal: the same jobs up to and including the install, with the assets kept as the
 # workflow artifact release-assets and nothing written to a tag or a release. A rehearsal runs for a pull
@@ -121,15 +121,18 @@ jobs:
           $capability = @(& $exe preview-capability)
           if ($LASTEXITCODE -ne 0 -or $capability.Count -ne 1 -or $capability[0] -cne 'azure-sre-preview-6') { Write-Host "::error::azops preview-capability printed '$capability' (exit $LASTEXITCODE)"; exit 1 }
       # The packager sets the Unix execute bits itself, so the archive is final on every runner.
-      - name: Package the release asset
+      - name: Package the release assets
         run: |
           dotnet run --file scripts/package-azops.cs -- --rid $env:RID --input (Join-Path $env:RUNNER_TEMP 'publish') --output (Join-Path $env:RUNNER_TEMP 'dist') --version $env:ASSET_VERSION
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          dotnet run --file scripts/package-azops.cs -- --offline --rid $env:RID --input (Join-Path $env:RUNNER_TEMP 'publish') --repo $env:GITHUB_WORKSPACE --output (Join-Path $env:RUNNER_TEMP 'dist') --version $env:ASSET_VERSION
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: azops-${{ matrix.rid }}
           path: |
             ${{ runner.temp }}/dist/azops-${{ matrix.rid }}.*
+            ${{ runner.temp }}/dist/azure-sre-offline-${{ matrix.rid }}.*
           if-no-files-found: error
           retention-days: 3
 
@@ -162,21 +165,26 @@ jobs:
       # A second opinion from tools the packager doesn't share any code with. unzip leaves with 1 for a warning,
       # which also stops the step.
       - name: Test every archive with unzip, gzip, and tar
-        shell: bash
         run: |
-          set -euo pipefail
-          for asset in dist/azops-*.zip; do
-            unzip -tq "$asset"
-          done
-          for asset in dist/azops-*.tar.gz; do
-            gzip -t "$asset"
-            tar -tzf "$asset" > /dev/null
-          done
+          foreach ($asset in Get-ChildItem dist -File -Filter '*.zip') {
+            unzip -tq $asset.FullName
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          foreach ($asset in Get-ChildItem dist -File -Filter '*.tar.gz') {
+            gzip -t $asset.FullName
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            tar -tzf $asset.FullName | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
       - name: Add the offline package
         run: |
           bash scripts/package-offline.sh
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-ChildItem dist | Format-Table Name, Length
+      - name: Count the release files
+        run: |
+          $count = @(Get-ChildItem dist -File).Count
+          if ($count -ne 27) { throw "Expected 27 release files, found $count." }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
@@ -184,8 +192,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Install the finished asset for the runner's own OS and CPU from a local server, with each installer that OS
-  # has, and start the installed azops.
+  # Install the native online asset from a local server and the native offline package with outbound access
+  # blocked. Use every installer on that runner and start the installed azops.
   install:
     needs: [test, assets]
     name: install (${{ matrix.os }})
@@ -197,9 +205,16 @@ jobs:
           - { os: ubuntu-latest, shells: 'sh', installs: 1 }
           - { os: windows-latest, shells: 'pwsh,powershell', installs: 2 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      COPILOT_CLI_VERSION: '1.0.129'
+      AZOPS_TEST_REQUIRE: ${{ matrix.shells }}
+      AZOPS_TEST_OFFLINE_DIR: ${{ github.workspace }}/dist
+      AZOPS_TEST_RELEASE_VERSION: ${{ needs.test.outputs.version }}
+      OFFLINE_TEST: FullyQualifiedName~OfflinePackageInstallsWithTheNetworkBlocked
+      AZOPS_OFFLINE_FIREWALL_PREFIX: azops-offline-${{ github.run_id }}-${{ github.run_attempt }}-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -226,6 +241,106 @@ jobs:
           $counters = ([xml](Get-Content -Raw (Join-Path $results 'install.trx'))).TestRun.ResultSummary.Counters
           Write-Host "passed $($counters.passed), failed $($counters.failed), executed $($counters.executed) of $($counters.total)"
           if ([int]$counters.passed -ne [int]$env:INSTALLS -or [int]$counters.failed -ne 0) { Write-Host "::error::expected $env:INSTALLS installs to run and pass"; exit 1 }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Prepare the offline tests while the network is up
+        run: |
+          npm install -g "@github/copilot@$env:COPILOT_CLI_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          dotnet build tests/Release.Tests -c Release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # Distinguish blocking from a runner that can't reach the control endpoint in the first place.
+          # -CommandType Application lists every curl on PATH, and a runner has more than one.
+          $curl = (Get-Command curl -CommandType Application | Select-Object -First 1).Source
+          & $curl --noproxy '*' --connect-timeout 5 --max-time 10 --silent --show-error --output (Join-Path $env:RUNNER_TEMP 'offline-network-control') https://github.com/
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "AZOPS_TEST_OFFLINE_WORK_DIR=$(Join-Path $env:RUNNER_TEMP 'offline-work')" >> $env:GITHUB_ENV
+          "OFFLINE_RESULTS=$(Join-Path $env:RUNNER_TEMP 'offline-results')" >> $env:GITHUB_ENV
+      - name: Install offline on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # The test launches its install process via sandbox-exec with (version 1)(allow default)(deny network*).
+          # VSTest itself needs loopback to report the result.
+          dotnet test tests/Release.Tests -c Release --no-build --filter $env:OFFLINE_TEST --logger 'trx;LogFileName=offline.trx' --results-directory $env:OFFLINE_RESULTS
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Install offline in a Linux network namespace
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo unshare -n -- bash -euc '
+            ip link set lo up
+            user=$1
+            shift
+            exec runuser -u "$user" -- env "$@"
+          ' bash "$(id -un)" \
+            "PATH=$PATH" "DOTNET_ROOT=$DOTNET_ROOT" "HOME=$HOME" \
+            "AZOPS_TEST_REQUIRE=$AZOPS_TEST_REQUIRE" "AZOPS_TEST_OFFLINE_DIR=$AZOPS_TEST_OFFLINE_DIR" \
+            "AZOPS_TEST_RELEASE_VERSION=$AZOPS_TEST_RELEASE_VERSION" "AZOPS_TEST_OFFLINE_WORK_DIR=$AZOPS_TEST_OFFLINE_WORK_DIR" \
+            dotnet test tests/Release.Tests -c Release --no-build --filter "$OFFLINE_TEST" \
+            --logger 'trx;LogFileName=offline.trx' --results-directory "$OFFLINE_RESULTS"
+      - name: Install offline with Windows outbound firewall rules
+        if: runner.os == 'Windows'
+        run: |
+          # Block application paths used by the tests. The runner service and its bundled action runtime
+          # use different binaries and keep their GitHub connection. Leave VSTest's loopback transport alone.
+          # A rule does nothing in a profile whose firewall is off, and the test would then only report that the
+          # network isn't blocked.
+          $off = @(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { -not $_.Enabled } | ForEach-Object Name)
+          if ($off.Count) { throw "Windows Firewall is off for the $($off -join ', ') profile, so outbound rules can't block the test." }
+          $programs = @(Get-Command dotnet.exe,pwsh.exe,powershell.exe,node.exe,curl.exe -CommandType Application | Select-Object -ExpandProperty Source)
+          $copilot = Get-Command copilot | Select-Object -First 1
+          if ($copilot.Source -like '*.exe') { $programs += $copilot.Source }
+          $npmRoot = npm root -g
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $native = @(Get-ChildItem (Join-Path $npmRoot '@github') -Directory -Filter 'copilot*' |
+            Get-ChildItem -Filter '*.exe' -Recurse -File)
+          if ($native.Count -eq 0) { throw 'No native Copilot CLI executable found in the global npm installation.' }
+          $programs += $native.FullName
+          # A DLL testhost runs under dotnet.exe (already listed); also cover any standalone testhost.
+          $programs += @(Get-ChildItem tests/Release.Tests/bin/Release -Recurse -File -Filter 'testhost*.exe' | Select-Object -ExpandProperty FullName)
+          $rid = "win-$($env:RUNNER_ARCH.ToLowerInvariant())"
+          $exe = '.github/plugins/azure-sre/tools/azops/out/azops.exe'
+          foreach ($installer in $env:AZOPS_TEST_REQUIRE.Split(',')) {
+            $work = Join-Path $env:AZOPS_TEST_OFFLINE_WORK_DIR $installer
+            foreach ($package in 'original', 'upgrade') {
+              $programs += [IO.Path]::GetFullPath((Join-Path $work "$package/azure-sre-offline-$rid/payload/$exe"))
+            }
+            $programs += [IO.Path]::GetFullPath((Join-Path $work "installed/$exe"))
+          }
+          # The two IPv4 ranges exclude 127/8, and the IPv6 range excludes ::1.
+          $remote = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+          $number = 0
+          $failed = $true
+          # The rules go when this step ends, however it ends. The step after the count removes any that are left.
+          try {
+            foreach ($program in $programs | Sort-Object -Unique) {
+              $name = $env:AZOPS_OFFLINE_FIREWALL_PREFIX + (++$number)
+              New-NetFirewallRule -Name $name -DisplayName $name -Direction Outbound -Action Block -Profile Any -Program $program -RemoteAddress $remote | Out-Null
+            }
+            # Copilot CLI starts through node, which the test's own controls don't use: node must not connect either.
+            node -e "const s = require('net').connect(443, 'github.com'); s.setTimeout(5000); s.on('connect', () => process.exit(0)); s.on('error', () => process.exit(10)); s.on('timeout', () => process.exit(10));"
+            if ($LASTEXITCODE -ne 10) { throw "node could reach github.com:443 or the check didn't run (exit $LASTEXITCODE): the network isn't blocked." }
+            dotnet test tests/Release.Tests -c Release --no-build --filter $env:OFFLINE_TEST --logger 'trx;LogFileName=offline.trx' --results-directory $env:OFFLINE_RESULTS
+            $failed = $LASTEXITCODE -ne 0
+          } finally {
+            Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object Name -like "$env:AZOPS_OFFLINE_FIREWALL_PREFIX*" |
+              Remove-NetFirewallRule
+          }
+          if ($failed) { exit 1 }
+      - name: Count the offline installs that ran
+        env:
+          INSTALLS: ${{ matrix.installs }}
+        run: |
+          $counters = ([xml](Get-Content -Raw (Join-Path $env:OFFLINE_RESULTS 'offline.trx'))).TestRun.ResultSummary.Counters
+          Write-Host "offline: passed $($counters.passed), failed $($counters.failed), executed $($counters.executed) of $($counters.total)"
+          if ([int]$counters.passed -ne [int]$env:INSTALLS -or [int]$counters.failed -ne 0) { Write-Host "::error::expected $env:INSTALLS offline installs to run and pass"; exit 1 }
+      - name: Remove the Windows test firewall rules
+        if: always() && runner.os == 'Windows'
+        run: |
+          Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object Name -like "$env:AZOPS_OFFLINE_FIREWALL_PREFIX*" |
+            Remove-NetFirewallRule
 
   publish:
     needs: [test, assets, install]

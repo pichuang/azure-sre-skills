@@ -153,9 +153,11 @@ public partial class RepoChecksTests
         Assert.NotEmpty(commands);
         // Every command in the skill is one of these shapes. None of them sends anything to a VM.
         string[] shapes = ["azops run ", "cd -P ", "'<full path to azops>' preview-capability", "d=\"$(mktemp -d)\" && chmod 700 ", "chmod 600 ", "rm -f '<that folder>/script.txt' && rmdir "];
-        Assert.All(commands, c => Assert.True(shapes.Any(shape => c.StartsWith(shape, StringComparison.Ordinal)), c));
+        // The one other command is the README's install command, whole. The skill gives it to the user and doesn't run it.
+        var (installSh, installPs) = ReadmeInstallCommands();
+        Assert.All(commands, c => Assert.True(c == installSh || shapes.Any(shape => c.StartsWith(shape, StringComparison.Ordinal)), c));
         // The PowerShell steps on Windows are compared whole, block by block: a block with anything added to it fails.
-        string[] shared = [FindOnWindows, PathOnWindows, CapabilityOnWindows];
+        string[] shared = [FindOnWindows, PathOnWindows, CapabilityOnWindows, installPs];
         Assert.Equal([TempOnWindows, RunOnWindows, CleanOnWindows, .. shared], PowerShellBlocks(run));
         Assert.Equal(shared, PowerShellBlocks(Skill("az-conn")));
         Assert.Equal(shared, PowerShellBlocks(Skill("az-check")));
@@ -250,7 +252,63 @@ public partial class RepoChecksTests
         Assert.DoesNotContain(tracked, f => f.EndsWith(".sh", StringComparison.Ordinal) || f.EndsWith(".jq", StringComparison.Ordinal) ||
             f.EndsWith(".ps1", StringComparison.Ordinal) || (f.EndsWith(".kql", StringComparison.Ordinal) && f.Contains("/az-", StringComparison.Ordinal)));
         foreach (var name in SlashSkills)
-            Assert.DoesNotMatch(@"\.(sh|jq|ps1)\b", Skill(name).Replace("build.sh", "").Replace("build.ps1", ""));
+            Assert.DoesNotMatch(@"\.(sh|jq|ps1)\b", Skill(name).Replace("build.sh", "").Replace("build.ps1", "").Replace("install.sh", "").Replace("install.ps1", ""));
+    }
+
+    private const string BuildFromSource =
+        "2. Or build from source: `bash tools/azops/build.sh` in the plugin folder builds azops with the .NET 10 SDK and PowerShell 7 (the first build downloads packages and takes a few minutes). " +
+        "On Windows, `.\\tools\\azops\\build.ps1` run from PowerShell in the plugin folder does the same.";
+
+    private static (string Sh, string PowerShell) ReadmeInstallCommands()
+    {
+        var readme = File.ReadAllText(Path.Combine(Root!, "README.md")).Split('\n').Select(l => l.Trim()).ToArray();
+        return (Assert.Single(readme, l => l.StartsWith("sh -c ", StringComparison.Ordinal) && l.Contains("/scripts/install.sh", StringComparison.Ordinal)),
+            Assert.Single(readme, l => l.StartsWith("irm ", StringComparison.Ordinal) && l.Contains("/scripts/install.ps1", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void SkillsGiveTheReadmeInstallCommandsBeforeTheBuild()
+    {
+        if (Root is null) return;
+        // The two quick start commands, as the README has them.
+        var (sh, ps) = ReadmeInstallCommands();
+        foreach (var name in SlashSkills)
+        {
+            var text = Skill(name);
+            var lines = text.Split('\n').Select(l => l.Trim()).ToArray();
+            // Each command is a whole line of the skill, so a changed README command fails here until the skills follow.
+            Assert.Single(lines, l => l == sh);
+            Assert.Single(lines, l => l == ps);
+            Assert.Single(lines, l => l.Contains("install.sh", StringComparison.Ordinal));
+            Assert.Single(lines, l => l.Contains("install.ps1", StringComparison.Ordinal));
+            // The release comes first and the build second, and the skill only gives the commands.
+            var install = text.IndexOf(sh, StringComparison.Ordinal);
+            Assert.True(install < text.IndexOf(ps, StringComparison.Ordinal));
+            Assert.True(text.IndexOf(ps, StringComparison.Ordinal) < text.IndexOf("tools/azops/build.sh", StringComparison.Ordinal));
+            Assert.Equal(text.IndexOf("build.sh", StringComparison.Ordinal), text.LastIndexOf("build.sh", StringComparison.Ordinal));
+            Assert.Contains("Give the commands only: don't run them yourself.", text);
+            Assert.Contains("A copy in the plugin folder is tried first, and when it is missing or fails the check the copy on `PATH` is tried next", text);
+            Assert.Contains("1. Install the release. It needs no .NET SDK", text);
+            // The build line is the same whole line in every skill, for bash and for Windows, and names files that exist.
+            Assert.Single(lines, l => l == BuildFromSource);
+            Assert.Single(lines, l => l.Contains("build.ps1", StringComparison.Ordinal));
+            Assert.True(File.Exists(Path.Combine(Plugin, "tools", "azops", "build.sh")));
+            Assert.True(File.Exists(Path.Combine(Plugin, "tools", "azops", "build.ps1")));
+            // The release isn't promised to match the plugin: before a release is published, the build is the way.
+            Assert.DoesNotContain("matches the plugin", text);
+            Assert.Contains("If no release with `azops` is published yet, or the installed copy still fails the capability check, use the build from source below.", text);
+        }
+        // The three commands that run azops stop after giving the commands.
+        foreach (var name in SlashSkills.Where(n => n != "az-help"))
+        {
+            var text = Skill(name);
+            var stop = text.IndexOf("Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.", StringComparison.Ordinal);
+            Assert.True(stop > text.IndexOf("tools/azops/build.sh", StringComparison.Ordinal));
+            Assert.Contains("If no candidate passes, tell the user which copies you tried and what each printed.", text);
+            // A missing copy or a wrong capability ID leads to the next candidate, on Windows too.
+            Assert.Contains("When the plugin has no copy, or its copy prints another capability ID or exits with another code, try the copy on `PATH` next.", text);
+            Assert.Contains("A copy that isn't there, or a copy that fails the capability check, isn't a failed step: go on to the next candidate.", text);
+        }
     }
 
     [Fact]

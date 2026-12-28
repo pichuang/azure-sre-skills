@@ -118,9 +118,9 @@ Do this for every value that goes on the command line. Check the user's own text
 
 ## Find azops
 
-Use the bash steps on macOS and Linux. On Windows, use the PowerShell steps, in Windows PowerShell 5.1 or PowerShell 7, where the executable is `azops.exe`. The PowerShell steps haven't been run on a Windows machine yet. If one of them fails, quote the error, say that the Windows steps of this preview are untested, and stop. Don't try another way.
+Use the bash steps on macOS and Linux. On Windows, use the PowerShell steps, in Windows PowerShell 5.1 or PowerShell 7, where the executable is `azops.exe`. The PowerShell steps haven't been run on a Windows machine yet. If one of them fails, quote the error, say that the Windows steps of this preview are untested, and stop. Don't try another way. A copy that isn't there, or a copy that fails the capability check, isn't a failed step: go on to the next candidate.
 
-Use the first copy that passes the capability check. Don't build or install anything without being asked.
+Use the first copy that passes the capability check. When the plugin has no copy, or its copy prints another capability ID or exits with another code, try the copy on `PATH` next. Don't build or install anything without being asked.
 
 1. The copy in this plugin. Don't run a command to find it. This file is `<plugin folder>/skills/<skill name>/SKILL.md`, so the plugin's copy is `<plugin folder>/tools/azops/out/azops`: take the folder your tool gave you for this skill, drop its last two parts, and add `tools/azops/out/azops`. Write it as one absolute path with no `..` in it, and go straight to the capability check below with that path. Don't run `cd`, `ls`, `command -v`, or `which` first: the capability check is also the test that the file is there, and each extra command is one more thing the user has to approve.
 
@@ -157,7 +157,24 @@ In PowerShell, print the exit code on the next line:
 
 Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-6`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
 
-If no candidate passes, tell the user which copies you tried and what each printed, and that `bash tools/azops/build.sh` in the plugin folder rebuilds azops with the .NET 10 SDK (the first build downloads packages and takes a few minutes). On Windows, `.\tools\azops\build.ps1` run from PowerShell in the plugin folder does the same. Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.
+If no candidate passes, tell the user which copies you tried and what each printed. A copy in the plugin folder is tried first, and when it is missing or fails the check the copy on `PATH` is tried next, so an older build in the plugin folder doesn't hide a newer installed copy. Then give the user these two ways to get azops, in this order. Give the commands only: don't run them yourself.
+
+1. Install the release. It needs no .NET SDK and no administrator rights. On macOS or Linux:
+
+   ```bash
+   sh -c 'f="$(mktemp)" || exit; curl --proto "=https" --proto-redir "=https" -fsSLo "$f" https://raw.githubusercontent.com/pichuang/azure-sre-skills/main/scripts/install.sh && sh "$f" "$@"; s=$?; rm -f "$f"; exit "$s"' install.sh
+   ```
+
+   On Windows, in PowerShell:
+
+   ```powershell
+   irm https://raw.githubusercontent.com/pichuang/azure-sre-skills/main/scripts/install.ps1 | iex
+   ```
+
+   The installer installs the latest published release. If no release with `azops` is published yet, or the installed copy still fails the capability check, use the build from source below. The installer doesn't change `PATH`: when its folder isn't on `PATH`, it prints the line to add. Start a new terminal after adding it.
+2. Or build from source: `bash tools/azops/build.sh` in the plugin folder builds azops with the .NET 10 SDK and PowerShell 7 (the first build downloads packages and takes a few minutes). On Windows, `.\tools\azops\build.ps1` run from PowerShell in the plugin folder does the same.
+
+Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.
 
 ## Read the result
 

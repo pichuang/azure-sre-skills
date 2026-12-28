@@ -1,5 +1,7 @@
 using System.Formats.Tar;
 using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace Release.Tests;
 
@@ -103,8 +105,14 @@ public class PackagerTests : IDisposable
     public void CheckNeedsEveryRidAndMatchingChecksums()
     {
         var dist = Path.Combine(work, "all");
-        foreach (var rid in AzOpsPackager.Rids.Skip(1))
-            AzOpsPackager.Package(rid, Publish(rid, rid), dist, "1.0.0");
+        var repo = PluginRepo();
+        foreach (var rid in AzOpsPackager.Rids)
+        {
+            var input = Publish(rid, rid);
+            AzOpsPackager.PackageOffline(rid, input, repo, dist, "1.0.0");
+            if (rid != AzOpsPackager.Rids[0])
+                AzOpsPackager.Package(rid, input, dist, "1.0.0");
+        }
         var output = new StringWriter();
         Assert.Equal(1, AzOpsPackager.Run(["--check", dist], output));
         Assert.Equal("azops-osx-arm64.tar.gz: the asset or its .sha256 file is missing", output.ToString().Trim());
@@ -114,7 +122,7 @@ public class PackagerTests : IDisposable
         output = new StringWriter();
         Assert.Equal(0, AzOpsPackager.Run(["--check", dist], output));
         Assert.Equal(Path.Combine(dist, "SHA256SUMS"), output.ToString().Trim());
-        Assert.Equal(6, File.ReadAllLines(Path.Combine(dist, "SHA256SUMS")).Length);
+        Assert.Equal(12, File.ReadAllLines(Path.Combine(dist, "SHA256SUMS")).Length);
 
         File.AppendAllText(first, "tampered");
         Assert.Equal(Lines("azops-osx-arm64.tar.gz: .sha256 doesn't match the asset", "azops-osx-arm64.tar.gz: the gzip file doesn't end after its one member: it is cut short or has more data"), AzOpsPackager.Check(dist));
@@ -125,17 +133,22 @@ public class PackagerTests : IDisposable
     private string Dist(string name)
     {
         var dist = Path.Combine(work, name);
+        var repo = PluginRepo();
         foreach (var rid in AzOpsPackager.Rids)
-            AzOpsPackager.Package(rid, Publish(name + "-" + rid, rid), dist, "1.0.0");
+        {
+            var input = Publish(name + "-" + rid, rid);
+            AzOpsPackager.Package(rid, input, dist, "1.0.0");
+            AzOpsPackager.PackageOffline(rid, input, repo, dist, "1.0.0");
+        }
         return dist;
     }
 
     // Replace one asset and write the .sha256 that matches the new file, as a packager with a fault would.
-    private static void Replace(string dist, string rid, byte[] content)
+    private static void Replace(string dist, string rid, byte[] content, bool offline = false)
     {
-        var asset = Path.Combine(dist, AzOpsPackager.AssetName(rid));
+        var asset = Path.Combine(dist, AzOpsPackager.AssetName(rid, offline));
         File.WriteAllBytes(asset, content);
-        File.WriteAllText(asset + ".sha256", $"{AzOpsPackager.Sha256(asset)}  {AzOpsPackager.AssetName(rid)}\n");
+        File.WriteAllText(asset + ".sha256", $"{AzOpsPackager.Sha256(asset)}  {Path.GetFileName(asset)}\n");
     }
 
     private static string[] Lines(params string[] lines) => lines;
@@ -333,9 +346,304 @@ public class PackagerTests : IDisposable
         Assert.Equal(Path.Combine(dist, "azops-osx-arm64.tar.gz"), output.ToString().Trim());
     }
 
+    private string PluginRepo(string version = "1.0.0")
+    {
+        var repo = Directory.CreateDirectory(Path.Combine(work, "fixture-repo-" + version)).FullName;
+        Write(repo, OfflinePackage.Marketplace, $$"""{"plugins":[{"name":"other","version":"0.0.1"},{"name":"azure-sre","version":"{{version}}"}]}""");
+        Write(repo, OfflinePackage.Plugin, $$"""{"name":"azure-sre","version":"{{version}}"}""");
+        Write(repo, ".github/plugins/azure-sre/skills/example/with space.txt", "tracked skill");
+        // The installers of the checkout: --check compares what an archive carries with them.
+        foreach (var name in new[] { "install.sh", "install.ps1" })
+            Write(repo, "scripts/" + name, File.ReadAllText(Repo.Path("scripts", name)));
+        Git(repo, "init", "-q");
+        Git(repo, "add", "--", ".");
+        foreach (var dir in new[] { "bin", "obj", "out", "TestResults" })
+            Write(repo, $".github/plugins/azure-sre/tools/azops/{dir}/stale.txt", "untracked output");
+        Write(repo, "unrelated.txt", "untracked");
+        return repo;
+    }
+
+    private static void Git(string repo, params string[] args)
+    {
+        var r = Proc.Run(Tools.Find("git") ?? "git", ["-c", "core.autocrlf=false", .. args], workDir: repo);
+        Assert.True(r.ExitCode == 0, r.ToString());
+    }
+
+    private static void Write(string root, string name, string text)
+    {
+        var path = Path.Combine(root, name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
+    }
+
+    [Theory]
+    [InlineData("osx-arm64")]
+    [InlineData("win-arm64")]
+    public void OfflineArchiveContainsOnlyTheTrackedPluginInstallersAndPublishOutput(string rid)
+    {
+        var repo = PluginRepo();
+        var input = Publish("offline-publish", rid);
+        var dist = Path.Combine(work, "offline-dist");
+        var output = new StringWriter();
+        Assert.Equal(0, AzOpsPackager.Run(["--offline", "--rid", rid, "--input", input, "--repo", repo, "--output", dist, "--version", "v1.0.0"], output));
+        var asset = Path.Combine(dist, AzOpsPackager.AssetName(rid, offline: true));
+        Assert.Equal(asset, output.ToString().Trim());
+        Assert.Empty(AzOpsPackager.CheckAsset(asset, "1.0.0"));
+
+        var contents = new Dictionary<string, byte[]>();
+        var modes = new Dictionary<string, UnixFileMode>();
+        static byte[] Read(Stream stream)
+        {
+            using var memory = new MemoryStream();
+            stream.CopyTo(memory);
+            return memory.ToArray();
+        }
+
+        if (asset.EndsWith(".zip", StringComparison.Ordinal))
+        {
+            using var zip = ZipFile.OpenRead(asset);
+            foreach (var entry in zip.Entries)
+            {
+                Assert.True(((entry.ExternalAttributes >> 16) & 0xF000) is 0 or 0x8000);
+                using var content = entry.Open();
+                contents.Add(entry.FullName, Read(content));
+            }
+        }
+        else
+        {
+            using var gzip = new GZipStream(File.OpenRead(asset), CompressionMode.Decompress);
+            using var tar = new TarReader(gzip);
+            while (tar.GetNextEntry() is { } entry)
+            {
+                Assert.Equal(TarEntryType.RegularFile, entry.EntryType);
+                contents.Add(entry.Name, Read(entry.DataStream!));
+                modes.Add(entry.Name, entry.Mode);
+            }
+        }
+
+        var root = $"azure-sre-offline-{rid}/";
+        var payload = root + "payload/";
+        var exe = rid.StartsWith("win-", StringComparison.Ordinal) ? "azops.exe" : "azops";
+        string[] names =
+        [
+            root + "install.sh", root + "install.ps1", root + "README.txt",
+            payload + OfflinePackage.Marketplace, payload + OfflinePackage.Plugin, payload + OfflinePackage.Manifest,
+            payload + "RID", payload + "VERSION", payload + ".github/plugins/azure-sre/skills/example/with space.txt",
+            .. new[] { "VERSION", exe, "azops.dll", "createdump", "sub/data.json" }.Select(name => $"{payload}{OfflinePackage.Out}/{name}")
+        ];
+        Assert.Equal(names.Order(StringComparer.Ordinal), contents.Keys.Order(StringComparer.Ordinal));
+        // Each installer is the repository's with one line changed, from online to offline.
+        foreach (var (name, online, offline) in new[] { ("install.sh", "mode=online", "mode=offline"), ("install.ps1", "$script:AzOpsInstallMode = 'online'", "$script:AzOpsInstallMode = 'offline'") })
+        {
+            var source = File.ReadAllText(Repo.Path("scripts", name)).Split('\n');
+            var packaged = Encoding.UTF8.GetString(contents[root + name]).Split('\n');
+            Assert.Equal(source.Length, packaged.Length);
+            var changed = Enumerable.Range(0, source.Length).Where(n => source[n] != packaged[n]).ToArray();
+            var line = Assert.Single(changed);
+            Assert.Equal((online, offline), (source[line], packaged[line]));
+        }
+        Assert.Equal("1.0.0\n", Encoding.UTF8.GetString(contents[payload + "VERSION"]));
+        Assert.Equal(rid + "\n", Encoding.UTF8.GetString(contents[payload + "RID"]));
+        var expected = contents.Where(f => f.Key.StartsWith(payload, StringComparison.Ordinal) && f.Key != payload + OfflinePackage.Manifest)
+            .OrderBy(f => f.Key, StringComparer.Ordinal)
+            .Select(f => $"{Convert.ToHexStringLower(SHA256.HashData(f.Value))}  {f.Key[payload.Length..]}\n");
+        Assert.Equal(string.Concat(expected), Encoding.UTF8.GetString(contents[payload + OfflinePackage.Manifest]));
+        if (modes.Count != 0)
+        {
+            foreach (var name in new[] { root + "install.sh", $"{payload}{OfflinePackage.Out}/{exe}", $"{payload}{OfflinePackage.Out}/createdump" })
+                Assert.Equal((UnixFileMode)0b111_101_101, modes[name]);
+            Assert.Equal((UnixFileMode)0b110_100_100, modes[root + "install.ps1"]);
+        }
+    }
+
+    // The mode line must be there exactly once, or the archive would carry an installer that downloads.
+    [Theory]
+    [InlineData("install.sh", "mode=online\n", "")]
+    [InlineData("install.sh", "mode=online\n", "mode=online\nmode=online\n")]
+    [InlineData("install.sh", "mode=online\n", "mode=online\nmode=offline\n")]
+    [InlineData("install.sh", "mode=online\n", "mode=online\r\n")]
+    [InlineData("install.ps1", "$script:AzOpsInstallMode = 'online'\n", "")]
+    [InlineData("install.ps1", "$script:AzOpsInstallMode = 'online'\n", "    $script:AzOpsInstallMode = 'online'\n")]
+    public void OfflinePackagingStopsUnlessAnInstallerHasItsModeLineOnce(string name, string line, string replacement)
+    {
+        var repo = PluginRepo();
+        var script = Path.Combine(repo, "scripts", name);
+        var text = File.ReadAllText(script);
+        Assert.Contains(line, text);
+        File.WriteAllText(script, text.Replace(line, replacement));
+        Assert.Contains($"scripts/{name} must have the line", Assert.Throws<AzOpsPackager.UsageError>(() =>
+            AzOpsPackager.PackageOffline("linux-x64", Publish("mode-line", "linux-x64"), repo, Path.Combine(work, "mode-line-dist"), "1.0.0")).Message);
+        Assert.False(File.Exists(Path.Combine(work, "mode-line-dist", "azure-sre-offline-linux-x64.tar.gz")));
+    }
+
+    // --check compares the installers of an archive with the ones next to the packager.
+    [Theory]
+    [InlineData("install.sh", "online")]
+    [InlineData("install.ps1", "online")]
+    [InlineData("install.sh", "edited")]
+    [InlineData("install.ps1", "edited")]
+    public void CheckRejectsAnOfflineArchiveWhoseInstallerIsNotTheOfflineCopy(string name, string change)
+    {
+        const string rid = "win-x64";
+        var dist = Dist("installer-" + name + "-" + change);
+        var asset = Path.Combine(dist, AzOpsPackager.AssetName(rid, offline: true));
+        using var buffer = new MemoryStream();
+        using (var source = ZipFile.OpenRead(asset))
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+            foreach (var entry in source.Entries)
+            {
+                using var from = entry.Open();
+                using var to = zip.CreateEntry(entry.FullName).Open();
+                if (entry.FullName != $"azure-sre-offline-{rid}/{name}")
+                    from.CopyTo(to);
+                else if (change == "online")
+                    to.Write(File.ReadAllBytes(Repo.Path("scripts", name)));
+                else
+                {
+                    from.CopyTo(to);
+                    to.Write("# one more line\n"u8);
+                }
+            }
+        Replace(dist, rid, buffer.ToArray(), offline: true);
+        Assert.Equal(Lines($"azure-sre-offline-{rid}.zip: {name} isn't scripts/{name} with only its mode line changed to offline"), AzOpsPackager.Check(dist, "1.0.0"));
+    }
+
+    [Theory]
+    [InlineData(OfflinePackage.Plugin)]
+    [InlineData(OfflinePackage.Marketplace)]
+    public void OfflinePackagingRejectsVersionDisagreement(string file)
+    {
+        var repo = PluginRepo();
+        var path = Path.Combine(repo, file);
+        File.WriteAllText(path, File.ReadAllText(path).Replace("1.0.0", "1.0.1", StringComparison.Ordinal));
+        Assert.Contains(file + ": azure-sre version must match --version", Assert.Throws<AzOpsPackager.UsageError>(() =>
+            AzOpsPackager.PackageOffline("linux-x64", Publish("version", "linux-x64"), repo, work, "1.0.0")).Message);
+    }
+
+    [NeedsFact("sh")]
+    public void OfflinePackagingRejectsTrackedLinksAndPathsWithLineBreaks()
+    {
+        var repo = PluginRepo();
+        var plugin = Path.Combine(repo, ".github/plugins/azure-sre");
+        var input = Publish("unsafe", "osx-arm64");
+        var link = Path.Combine(plugin, "link");
+        File.CreateSymbolicLink(link, "plugin.json");
+        Git(repo, "add", "--", link);
+        Assert.Contains("no links", Assert.Throws<AzOpsPackager.UsageError>(() =>
+            AzOpsPackager.PackageOffline("osx-arm64", input, repo, work, "1.0.0")).Message);
+        File.Delete(link);
+        Git(repo, "add", "--", link);
+        var withLineBreak = Path.Combine(plugin, "two\nlines.txt");
+        File.WriteAllText(withLineBreak, "tracked");
+        Git(repo, "add", "--", withLineBreak);
+        Assert.Contains("Unsupported tracked plugin path", Assert.Throws<AzOpsPackager.UsageError>(() =>
+            AzOpsPackager.PackageOffline("osx-arm64", input, repo, work, "1.0.0")).Message);
+    }
+
+    [Fact]
+    public void CheckRequiresAllSixOfflineAssetsAndListsTwelveArchives()
+    {
+        var dist = Path.Combine(work, "all-offline");
+        var repo = PluginRepo();
+        foreach (var rid in AzOpsPackager.Rids)
+            AzOpsPackager.Package(rid, Publish(rid, rid), dist, "1.0.0");
+        Assert.Equal(AzOpsPackager.Rids.Select(rid => $"{AzOpsPackager.AssetName(rid, offline: true)}: the asset or its .sha256 file is missing"), AzOpsPackager.Check(dist));
+        var assets = AzOpsPackager.Rids.Select(rid => AzOpsPackager.PackageOffline(rid, Path.Combine(work, rid), repo, dist, "1.0.0")).ToArray();
+        var sidecar = assets[0] + ".sha256";
+        var checksum = File.ReadAllText(sidecar);
+        File.Delete(sidecar);
+        Assert.Contains($"{Path.GetFileName(assets[0])}: the asset or its .sha256 file is missing", AzOpsPackager.Check(dist));
+        File.WriteAllText(sidecar, checksum);
+        Assert.Empty(AzOpsPackager.Check(dist));
+        Assert.Equal(Directory.GetFiles(dist, "*.sha256").Order(StringComparer.Ordinal).Select(f => File.ReadAllText(f).TrimEnd()),
+            File.ReadAllLines(Path.Combine(dist, "SHA256SUMS")));
+
+        File.AppendAllText(assets[0], "trailing data");
+        Assert.Equal(Lines($"{Path.GetFileName(assets[0])}: .sha256 doesn't match the asset",
+            $"{Path.GetFileName(assets[0])}: the gzip file doesn't end after its one member: it is cut short or has more data"), AzOpsPackager.Check(dist));
+    }
+
+    [Theory]
+    [InlineData("root", "isn't a path inside the install folder")]
+    [InlineData("install.sh", "install.sh is missing")]
+    [InlineData("install.ps1", "install.ps1 is missing")]
+    [InlineData("README.txt", "README.txt is missing")]
+    [InlineData("VERSION", "payload/VERSION is 1.0.1, not 1.0.0")]
+    [InlineData("RID", "payload/RID doesn't match win-x64")]
+    [InlineData("manifest", "MANIFEST.sha256 is missing")]
+    [InlineData("hash", "MANIFEST.sha256 doesn't match")]
+    [InlineData("unlisted", "MANIFEST.sha256 doesn't match")]
+    [InlineData("carriage return", "MANIFEST.sha256 doesn't match")]
+    [InlineData("unsorted", "MANIFEST.sha256 doesn't match")]
+    [InlineData("exe", "is built for win-arm64, not win-x64")]
+    [InlineData("marker", "is the installers' marker")]
+    [InlineData("link", "isn't a regular file")]
+    [InlineData("duplicate", "is there more than once")]
+    [InlineData("traversal", "isn't a path inside the install folder")]
+    public void CheckRejectsDamagedOfflineAssetsEvenWithAMatchingArchiveChecksum(string damage, string error)
+    {
+        const string rid = "win-x64";
+        const string root = "azure-sre-offline-win-x64/";
+        const string payload = root + "payload/";
+        const string manifest = payload + OfflinePackage.Manifest;
+        const string exe = payload + OfflinePackage.Out + "/azops.exe";
+        var dist = Dist("offline-damage");
+        var asset = Path.Combine(dist, AzOpsPackager.AssetName(rid, offline: true));
+        var files = new List<(string Name, byte[] Content)>();
+        using (var zip = ZipFile.OpenRead(asset))
+            foreach (var entry in zip.Entries)
+            {
+                using var stream = entry.Open();
+                using var bytes = new MemoryStream();
+                stream.CopyTo(bytes);
+                files.Add((entry.FullName, bytes.ToArray()));
+            }
+        void Set(string name, byte[] bytes) => files[files.FindIndex(f => f.Name == name)] = (name, bytes);
+        var lines = Encoding.UTF8.GetString(files.Single(f => f.Name == manifest).Content).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        switch (damage)
+        {
+            case "root": files = files.Select(f => ("wrong-root/" + f.Name[root.Length..], f.Content)).ToList(); break;
+            case "VERSION": Set(payload + "VERSION", "1.0.1\n"u8.ToArray()); break;
+            case "RID": Set(payload + "RID", "win-arm64\n"u8.ToArray()); break;
+            case "manifest": files.RemoveAll(f => f.Name == manifest); break;
+            case "hash": Set(payload + OfflinePackage.Plugin, "{}"u8.ToArray()); break;
+            case "unlisted": files.Add((payload + "extra", [])); break;
+            case "carriage return": Set(manifest, Encoding.UTF8.GetBytes(string.Join("\r\n", lines) + "\r\n")); break;
+            case "unsorted": Set(manifest, Encoding.UTF8.GetBytes(string.Join('\n', lines.Reverse()) + "\n")); break;
+            case "exe": Set(exe, Executable("win-arm64")); break;
+            case "marker": files.Add((payload + "sub/.azops-install", [])); break;
+            case "link": files.Add((payload + "link", "VERSION"u8.ToArray())); break;
+            case "duplicate": files.Add((payload + "version", [])); break;
+            case "traversal": files.Add((payload + "../..\\outside", [])); break;
+            default: files.RemoveAll(f => f.Name == root + damage); break;
+        }
+        using var buffer = new MemoryStream();
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+            foreach (var (name, content) in files)
+            {
+                var entry = zip.CreateEntry(name);
+                if (name == payload + "link") entry.ExternalAttributes = 0xA000 << 16;
+                using var stream = entry.Open();
+                stream.Write(content);
+            }
+        Replace(dist, rid, buffer.ToArray(), offline: true);
+        var result = AzOpsPackager.Check(dist, "1.0.0");
+        Assert.Contains(result, p => p.StartsWith(Path.GetFileName(asset) + ": ", StringComparison.Ordinal) && p.Contains(error, StringComparison.Ordinal));
+        Assert.DoesNotContain(result, p => p.Contains(".sha256 doesn't match the asset", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CheckRequiresOnlineAndOfflineVersionsToAgree()
+    {
+        var dist = Dist("offline-version-agreement");
+        var repo = PluginRepo("1.0.1");
+        AzOpsPackager.PackageOffline("win-x64", Publish("offline-new-version", "win-x64"), repo, dist, "1.0.1");
+        Assert.Equal(Lines("the assets have different versions: 1.0.0, 1.0.1"), AzOpsPackager.Check(dist));
+    }
+
     public void Dispose()
     {
-        try { Directory.Delete(work, true); }
+        try { TestFolders.Delete(work); }
         catch (IOException) { }
     }
 

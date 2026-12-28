@@ -43,7 +43,9 @@ public static class Tools
     }
 }
 
-public sealed record RunResult(int ExitCode, string Output)
+// Output holds both streams in the order their lines were read, which isn't always the order they were written
+// in: a line of standard error can come before or after a line of standard output. Stdout holds only the latter.
+public sealed record RunResult(int ExitCode, string Output, string Stdout = "")
 {
     public string[] Lines => Output.Replace("\r\n", "\n").Split('\n');
     public bool Has(string text) => Output.Replace("\r\n", "\n").Contains(text, StringComparison.Ordinal);
@@ -77,8 +79,9 @@ public static class Proc
                 info.Environment[key] = value;
         }
         var output = new StringBuilder();
+        var stdout = new StringBuilder();
         using var process = new Process { StartInfo = info };
-        process.OutputDataReceived += (_, e) => { if (e.Data is not null) lock (output) output.AppendLine(e.Data); };
+        process.OutputDataReceived += (_, e) => { if (e.Data is not null) lock (output) { output.AppendLine(e.Data); stdout.AppendLine(e.Data); } };
         process.ErrorDataReceived += (_, e) => { if (e.Data is not null) lock (output) output.AppendLine(e.Data); };
         process.Start();
         process.StandardInput.Close();
@@ -91,7 +94,57 @@ public static class Proc
         }
         process.WaitForExit();
         lock (output)
-            return new RunResult(process.ExitCode, output.ToString());
+            return new RunResult(process.ExitCode, output.ToString(), stdout.ToString());
+    }
+}
+
+public static class TestFolders
+{
+    // Delete a folder and everything in it. Git marks the objects it writes read-only and hides .git on
+    // Windows, and Windows doesn't delete a read-only file, so those files are made writable first.
+    // A root that is a link is refused: the files behind it belong to whatever it points to.
+    // A link below the root is removed by itself first and never entered. Directory.Delete would not follow it
+    // either, but on Windows it treats a junction as a mounted volume and throws when it can't unmount it.
+    public static void Delete(string dir)
+    {
+        dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
+        if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))
+            throw new InvalidOperationException($"{dir} is a link, so it wasn't removed and nothing behind it was changed.");
+        Prepare(new DirectoryInfo(dir));
+        Directory.Delete(dir, recursive: true);
+
+        static void Prepare(DirectoryInfo folder)
+        {
+            // AttributesToSkip = 0: hidden and system entries are listed too.
+            foreach (var entry in folder.EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0 }))
+            {
+                if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    // On Windows a link to a folder is removed as a folder, and that removes only the link.
+                    if (OperatingSystem.IsWindows() && entry is DirectoryInfo)
+                        Directory.Delete(entry.FullName, recursive: false);
+                    else
+                        File.Delete(entry.FullName);
+                }
+                else if (entry is DirectoryInfo inner)
+                    Prepare(inner);
+                else if (entry.Attributes.HasFlag(FileAttributes.ReadOnly))
+                    entry.Attributes = FileAttributes.Normal;
+            }
+        }
+    }
+
+    // Delete a test's work folder after its body ran. A cleanup that fails doesn't replace the failure of the
+    // body: both are reported. A cleanup that fails alone still fails the test.
+    public static void DeleteAfter(Exception? failure, string dir)
+    {
+        try { Delete(dir); }
+        catch (Exception cleanup) when (failure is not null)
+        {
+            throw new AggregateException("The test failed, and then its work folder couldn't be removed.", failure, cleanup);
+        }
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 }
 
@@ -99,9 +152,12 @@ public static class Proc
 internal sealed class FileServer : IDisposable
 {
     private readonly HttpListener listener = new();
+    private readonly CancellationTokenSource stopping = new();
     private readonly string root;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> requestHits = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> flakyHits = new();
     public string BaseUrl { get; }
+    public int RequestsFor(string prefix) => requestHits.Where(hit => hit.Key.StartsWith(prefix, StringComparison.Ordinal)).Sum(hit => hit.Value);
     // Requests received so far for one path under /flaky/.
     public int FlakyHits(string relative) => flakyHits.GetValueOrDefault("flaky/" + relative);
 
@@ -140,11 +196,12 @@ internal sealed class FileServer : IDisposable
             HttpListenerContext context;
             try { context = await listener.GetContextAsync(); }
             catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException or InvalidOperationException) { return; }
+            requestHits.AddOrUpdate(context.Request.Url!.AbsolutePath, 1, (_, n) => n + 1);
             _ = Task.Run(() => Serve(context));
         }
     }
 
-    private void Serve(HttpListenerContext context)
+    private async Task Serve(HttpListenerContext context)
     {
         try
         {
@@ -170,7 +227,9 @@ internal sealed class FileServer : IDisposable
                     context.Response.OutputStream.Write("partial"u8);
                     context.Response.OutputStream.Flush();
                 }
-                Thread.Sleep(TimeSpan.FromSeconds(90));
+                // The wait holds no thread, so many stalled downloads don't keep other requests from being served.
+                try { await Task.Delay(TimeSpan.FromSeconds(90), stopping.Token); }
+                catch (OperationCanceledException) { }
                 context.Response.Abort();
                 return;
             }
@@ -204,6 +263,7 @@ internal sealed class FileServer : IDisposable
 
     public void Dispose()
     {
+        stopping.Cancel();
         try { listener.Stop(); listener.Close(); }
         catch (ObjectDisposedException) { }
     }
@@ -220,7 +280,19 @@ public sealed class ReleaseFixture : IDisposable
     });
     public static ReleaseFixture Shared => shared.Value;
 
-    public string Work { get; } = Directory.CreateTempSubdirectory("azops-release-tests-").FullName;
+    public string Work { get; } = PhysicalPath(Directory.CreateTempSubdirectory("azops-release-tests-"));
+
+    // The folder with every link above it followed, as the installers print it.
+    internal static string PhysicalPath(DirectoryInfo dir)
+    {
+        // A root is never a link, and Windows throws when a drive root such as C:\ is asked for its target.
+        if (dir.Parent is not { } parent)
+            return dir.FullName;
+        if (dir.ResolveLinkTarget(returnFinalTarget: true) is DirectoryInfo resolved)
+            return PhysicalPath(resolved);
+        return System.IO.Path.Combine(PhysicalPath(parent), dir.Name);
+    }
+
     internal FileServer Server { get; }
     public string Releases => Server.BaseUrl + "/releases";
     public string FlakyReleases => Server.BaseUrl + "/flaky";
@@ -319,7 +391,7 @@ public sealed class ReleaseFixture : IDisposable
     public void Dispose()
     {
         Server.Dispose();
-        try { Directory.Delete(Work, recursive: true); }
+        try { TestFolders.Delete(Work); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 }

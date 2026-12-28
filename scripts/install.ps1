@@ -7,7 +7,9 @@ Downloads the azops release for this CPU (win-x64 or win-arm64) from GitHub Rele
 and installs it in %LOCALAPPDATA%\Programs\azops. Run it again to upgrade. It writes only to the install
 folder and never changes PATH. scripts/install.sh does the same on macOS and Linux with the same options,
 messages, and exit codes: 1 failed, 2 invalid option, 3 unsupported platform, 4 release asset missing,
-5 checksum. Works in Windows PowerShell 5.1 and PowerShell 7.
+5 checksum. The copy in an azure-sre-offline-<rid> package installs from that package instead: 4 then means
+an incomplete package, and it can exit 1 after installing azops if the plugin isn't installed.
+Works in Windows PowerShell 5.1 and PowerShell 7.
 
 Run as a file, a failure ends the process with that exit code. Run through "irm | iex" or a script block,
 a failure is thrown so that the caller's shell stays open, and $LASTEXITCODE holds the code.
@@ -28,6 +30,8 @@ $script:AzOpsInstallUsage = @'
 Usage: install.ps1 [options]
 
 Installs the azops release for this OS and CPU, or upgrades it if it's already installed.
+The installer in an azure-sre-offline-<rid> package installs from that package and never downloads.
+It can exit 1 after installing azops if the plugin isn't installed.
 
 Options:
   -Version <x.y.z|latest>  Release to install. Default: latest.
@@ -40,13 +44,20 @@ Environment: AZOPS_VERSION, AZOPS_INSTALL_DIR, AZOPS_REPO, AZOPS_RELEASE_BASE_UR
 AZOPS_DOWNLOAD_TIMEOUT (seconds for each download, default 600).
 '@
 
+# online downloads a release. The packager changes this one line to offline in the copy that goes into an
+# azure-sre-offline-<rid> package: that copy installs from the payload folder next to it and never downloads.
+$script:AzOpsInstallMode = 'online'
+
 function Install-AzOps {
-    param([object[]]$Arguments)
+    param([object[]]$Arguments, [string]$ScriptPath)
 
     Set-StrictMode -Version 2.0
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
     $marker = '.azops-install'
+    $offlineExe = '.github/plugins/azure-sre/tools/azops/out/azops.exe'
+    $onWindows = [IO.Path]::DirectorySeparatorChar -eq '\'
+    $offline = $script:AzOpsInstallMode -eq 'offline'
 
     function Fail([int]$Code, [string]$Message) {
         $script:AzOpsInstallExitCode = $Code
@@ -101,12 +112,22 @@ function Install-AzOps {
     # hyphens, starting with a letter or a digit.
     $versionRule = '[0-9A-Za-z][0-9A-Za-z.+-]*'
 
+    # An install folder that is itself a link or junction isn't uninstalled: what it points to is someone else's
+    # to name. A folder above it may be a link, and a folder that a cloud provider syncs isn't one.
+    if ($Uninstall) {
+        $named = Get-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+        if ($named -and $named.LinkType) {
+            Fail 1 "$InstallDir is a link, so nothing was removed. Pass the folder it points to as -InstallDir, or remove the link yourself."
+        }
+    }
+
     # This installer created the folder only if the marker in it is a regular file, not a link or a folder,
     # with the three lines the installer writes. If that can't be confirmed, the folder isn't touched.
     $owned = $false
+    $folder = Get-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
     try {
         $markerItem = Get-Item -LiteralPath (Join-Path $InstallDir $marker) -Force -ErrorAction Stop
-        if (-not $markerItem.PSIsContainer -and -not ($markerItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        if (-not $markerItem.PSIsContainer -and -not ($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             $markerLines = @(Get-Content -LiteralPath $markerItem.FullName -ErrorAction Stop)
             $owned = $markerLines.Count -eq 3 -and $markerLines[0] -cmatch "\Aversion=$versionRule\z" -and
                 $markerLines[1] -cmatch '^rid=.' -and $markerLines[2] -cmatch '^source=.'
@@ -115,7 +136,7 @@ function Install-AzOps {
 
     # Refuse to replace or delete a directory that this script didn't create.
     function Assert-Owned {
-        if ($owned -or -not (Test-Path -LiteralPath $InstallDir)) { return }
+        if ($owned -or -not $folder) { return }
         $empty = $false
         try {
             $folder = Get-Item -LiteralPath $InstallDir -Force -ErrorAction Stop
@@ -127,29 +148,167 @@ function Install-AzOps {
         }
     }
 
+    # Resolve each ancestor as Resolve-Path alone leaves junctions and symbolic links in the path.
+    function Get-PhysicalPath([string]$Path) {
+        $parentPath = [IO.Path]::GetDirectoryName($Path)
+        if (-not $parentPath) { return $Path }
+        $resolvedParent = Get-PhysicalPath $parentPath
+        $candidate = Join-Path $resolvedParent ([IO.Path]::GetFileName($Path))
+        $item = Get-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+        if (-not $item) { return $candidate }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $destination = [string]($item.Target | Select-Object -First 1)
+            # OneDrive and similar providers mark what they sync as a reparse point that has no target.
+            if (-not $destination) { return $item.FullName }
+            if (-not [IO.Path]::IsPathRooted($destination)) { $destination = Join-Path $resolvedParent $destination }
+            return (Get-PhysicalPath ([IO.Path]::GetFullPath($destination)))
+        }
+        return $item.FullName
+    }
+
+    # Remove a folder of this installer. A link or junction that someone put in it is removed by itself first and
+    # never entered: Windows PowerShell 5.1 can go into a junction and delete what it points to. The folder
+    # itself must not be a link either.
+    function Remove-Folder([string]$Path) {
+        if ((Get-Item -LiteralPath $Path -Force).LinkType) { throw "$Path is a link" }
+        foreach ($entry in Get-ChildItem -LiteralPath $Path -Force) {
+            if ($entry.LinkType) { $entry.Delete() }
+            elseif ($entry.PSIsContainer) { Remove-Folder $entry.FullName }
+        }
+        Remove-Item -LiteralPath $Path -Recurse -Force
+    }
+
+    function Quote-Argument([string]$Text) {
+        return "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Text) + "'"
+    }
+    function Invoke-Copilot([string[]]$Command) {
+        # Windows PowerShell 5.1 turns redirected native stderr into errors.
+        $ErrorActionPreference = 'Continue'
+        $PSNativeCommandUseErrorActionPreference = $false
+        $global:LASTEXITCODE = 1
+        # Copilot CLI writes UTF-8 even when Windows PowerShell uses a legacy console code page.
+        # Without a console, as in some remote sessions, the encoding can't be read or set: keep what is there.
+        $encoding = $null
+        try {
+            $encoding = [Console]::OutputEncoding
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        } catch { $encoding = $null }
+        try {
+            $output = & copilot @Command 2>&1
+        } finally {
+            if ($encoding) { try { [Console]::OutputEncoding = $encoding } catch { } }
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Warn "copilot $($Command -join ' ') failed: $($output -join "`n")"
+            return $null
+        }
+        return @{ Text = $output -join "`n" }
+    }
+    function Get-Marketplace {
+        $result = Invoke-Copilot @('plugin', 'marketplace', 'list')
+        if ($null -eq $result) { return $null }
+        $source = [regex]::Match($result.Text, '(?m)^[ \t]*\u2022 pichuang \((.*)\)\r?$').Groups[1].Value
+        return @{ Source = $source }
+    }
+    function Test-LocalMarketplace([string]$Source, [string]$PhysicalDir) {
+        if ($onWindows) { return $Source -ieq "Local: $PhysicalDir" }
+        return $Source -ceq "Local: $PhysicalDir"
+    }
+    function Show-RemovePluginCommands {
+        Say '  copilot plugin uninstall azure-sre@pichuang'
+        Say '  copilot plugin marketplace remove pichuang'
+    }
+    # What to run when the registration of an offline install is left behind. --force is needed once the
+    # folder it points to is gone or replaced, because Copilot CLI can't read the marketplace there any more.
+    # It removes whatever marketplace has the name, so the user checks first that it is this install's.
+    function Show-ForceRemoveCommands {
+        Say 'When copilot works, check where the pichuang marketplace comes from:'
+        Say '  copilot plugin marketplace list'
+        Say "Only if it shows pichuang (Local: $physicalDir), remove it and its plugin with:"
+        Say '  copilot plugin marketplace remove --force pichuang'
+        Say "If it shows another source or no pichuang marketplace, or you can't check, don't use --force."
+    }
+    # Remove the marketplace and plugin that the offline install in $physicalDir registered. Afterwards
+    # $script:AzOpsRegistration is removed; partial when the removal started and didn't finish; left when it may
+    # all still be there because copilot is missing or failed; or empty when the pichuang marketplace isn't this
+    # install's. Returns $false when copilot failed.
+    $script:AzOpsRegistration = ''
+    function Remove-LocalPlugin {
+        $script:AzOpsRegistration = 'left'
+        if (-not (Get-Command copilot -ErrorAction SilentlyContinue)) {
+            Warn "GitHub Copilot CLI (copilot) isn't on PATH, so the local plugin registration couldn't be removed."
+            return $true
+        }
+        $marketplace = Get-Marketplace
+        if ($null -eq $marketplace) { return $false }
+        if (-not (Test-LocalMarketplace $marketplace.Source $physicalDir)) {
+            $script:AzOpsRegistration = ''
+            return $true
+        }
+        $plugins = Invoke-Copilot @('plugin', 'list')
+        if ($null -eq $plugins) { return $false }
+        if ($plugins.Text -cmatch '(?m)^[ \t]*\u2022 azure-sre@pichuang[ \t]') {
+            $script:AzOpsRegistration = 'partial'
+            if ($null -eq (Invoke-Copilot @('plugin', 'uninstall', 'azure-sre@pichuang'))) { return $false }
+            Say 'Removed the azure-sre plugin from GitHub Copilot CLI'
+        }
+        $script:AzOpsRegistration = 'partial'
+        if ($null -eq (Invoke-Copilot @('plugin', 'marketplace', 'remove', 'pichuang'))) { return $false }
+        Say 'Removed the pichuang marketplace from GitHub Copilot CLI'
+        $script:AzOpsRegistration = 'removed'
+        return $true
+    }
+
+    $previousOffline = $owned -and $markerLines[2].StartsWith('source=offline:', [StringComparison]::Ordinal)
     if ($Uninstall) {
         Assert-Owned
+        $copilotFailed = $false
         if ($owned) {
-            Remove-Item -LiteralPath $InstallDir -Recurse -Force
+            # Only an offline install registered a marketplace, so only then is Copilot CLI called. It needs the
+            # live marketplace files to remove the registration, so this comes before the folder. A Copilot CLI
+            # that fails doesn't keep azops installed: the folder is removed, and the run ends with 1 and the
+            # commands to finish.
+            if ($previousOffline) {
+                $physicalDir = Get-PhysicalPath $InstallDir
+                $copilotFailed = -not (Remove-LocalPlugin)
+            }
+            Remove-Folder $InstallDir
             Say "Removed $InstallDir"
         } else {
             Say "azops isn't installed in $InstallDir"
         }
         Say 'The installer never changes PATH. If you added azops to PATH, remove that entry yourself.'
-        Say 'To remove the plugin too, run: copilot plugin uninstall azure-sre@pichuang'
+        if ($script:AzOpsRegistration -eq 'left' -or $script:AzOpsRegistration -eq 'partial') {
+            Warn "azops was removed, but its plugin registration in GitHub Copilot CLI wasn't."
+            Show-ForceRemoveCommands
+            if ($copilotFailed) { $script:AzOpsInstallExitCode = 1 }
+        } elseif ($script:AzOpsRegistration -ne 'removed') {
+            Say 'To remove the plugin too, run: copilot plugin uninstall azure-sre@pichuang'
+        }
         return
+    }
+
+    # The offline copy installs from the payload folder next to it. Without a script file, as under
+    # "irm | iex", there is no package, and the run ends as for an incomplete one.
+    $packageDir = ''
+    $payload = $null
+    if ($offline -and $ScriptPath) {
+        $packageDir = Get-PhysicalPath (Split-Path -Parent $ScriptPath)
+        $payload = Get-Item -LiteralPath (Join-Path $packageDir 'payload') -Force -ErrorAction SilentlyContinue
     }
 
     # A release to install: x.y.z, then a prerelease part, then build metadata. The whole value is checked, with
     # upper and lower case told apart: \z, unlike $, doesn't match before a line break at the end.
+    $releaseRule = '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?\z'
     if ($Version -ceq 'latest') {
         $tag = 'latest'
     } else {
         $plain = $Version -creplace '\Av', ''
-        if ($plain -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?\z') { Fail 2 "invalid -Version $Version; use x.y.z or latest" }
+        if ($plain -cnotmatch $releaseRule) { Fail 2 "invalid -Version $Version; use x.y.z or latest" }
         $tag = "v$plain"
     }
 
+    if (-not $offline) {
     # Seconds allowed for each download, redirects included.
     $timeoutText = Get-Setting '' 'AZOPS_DOWNLOAD_TIMEOUT' '600'
     $timeout = 0
@@ -166,6 +325,7 @@ function Install-AzOps {
             [Uri]::TryCreate($baseUrl, [UriKind]::Absolute, [ref]$local) -and $local.Scheme -eq 'http' -and
             ($local.Host -eq '127.0.0.1' -or $local.Host -eq 'localhost') -and -not $local.UserInfo
         if (-not $isLocal) { Fail 2 'AZOPS_RELEASE_BASE_URL must start with https://' }
+    }
     }
 
     $os = $env:AZOPS_INSTALL_OS
@@ -196,6 +356,89 @@ function Install-AzOps {
     $rid = "win-$arch"
     $asset = "azops-$rid.zip"
     if ($tag -eq 'latest') { $url = "$baseUrl/latest/download/$asset" } else { $url = "$baseUrl/download/$tag/$asset" }
+
+    function Get-Sha256([string]$Path) {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $content = [IO.File]::OpenRead($Path)
+            try { return ([BitConverter]::ToString($sha256.ComputeHash($content)) -replace '-', '').ToLowerInvariant() }
+            finally { $content.Dispose() }
+        } finally { $sha256.Dispose() }
+    }
+    function Fail-IncompletePackage {
+        Fail 4 "the offline package next to this installer is incomplete. Download and extract azure-sre-offline-$rid again. Nothing was downloaded or installed."
+    }
+    function Fail-BadManifest {
+        Fail 5 "the offline payload doesn't match its MANIFEST.sha256 or contains an unsafe entry. Not installing. Extract the archive again into a new folder and run the installer from there."
+    }
+    # The entries of a folder, all the way down. In the copy that gets installed, nothing may be a reparse point.
+    # In the extracted package only a link is refused (-AllowCloudFiles): OneDrive and similar providers mark
+    # what they sync as a reparse point that isn't a link, and copying such a file gives an ordinary one.
+    function Get-PayloadEntries([string]$Path, [switch]$AllowCloudFiles) {
+        foreach ($entry in Get-ChildItem -LiteralPath $Path -Force) {
+            if ($entry.Attributes -band [IO.FileAttributes]::Device) { Fail-BadManifest }
+            if ($AllowCloudFiles) { if ($entry.LinkType) { Fail-BadManifest } }
+            elseif ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { Fail-BadManifest }
+            $entry
+            if ($entry.PSIsContainer) { Get-PayloadEntries $entry.FullName -AllowCloudFiles:$AllowCloudFiles }
+        }
+    }
+    function Get-PackageLine([string]$Path) {
+        $lines = [IO.File]::ReadAllLines($Path)
+        if ($lines.Count -eq 1) { return $lines[0] }
+        return ''
+    }
+    function Test-PayloadComplete([string]$Path) {
+        foreach ($required in @('VERSION', 'RID', 'MANIFEST.sha256', '.github/plugin/marketplace.json', '.github/plugins/azure-sre/plugin.json', $offlineExe)) {
+            if (-not (Test-Path -LiteralPath (Join-Path $Path $required) -PathType Leaf)) { return $false }
+        }
+        return $true
+    }
+    function Confirm-Payload {
+        $files = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        $dirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        try {
+            $bytes = [IO.File]::ReadAllBytes((Join-Path $stage 'MANIFEST.sha256'))
+            $manifest = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+        } catch { Fail-BadManifest }
+        if (-not $manifest.EndsWith("`n", [StringComparison]::Ordinal)) { Fail-BadManifest }
+        foreach ($line in $manifest.Substring(0, $manifest.Length - 1).Split("`n")) {
+            if ($line -cnotmatch '\A([0-9a-fA-F]{64})  ([^\\\r]+)\z') { Fail-BadManifest }
+            $hash = $Matches[1]
+            $relative = $Matches[2]
+            if ($relative -match '(^|/)(\.|\.\.|\.azops-install)(/|$)|^/|//|/$' -or
+                $relative -ceq 'MANIFEST.sha256' -or $files.ContainsKey($relative)) { Fail-BadManifest }
+            $files.Add($relative, $hash)
+            $part = $relative
+            while (($slash = $part.LastIndexOf('/')) -ge 0) {
+                $part = $part.Substring(0, $slash)
+                if (-not $dirs.Add($part)) { break }
+            }
+        }
+        foreach ($entry in Get-PayloadEntries $stage) {
+            $relative = $entry.FullName.Substring($stage.Length + 1).Replace([IO.Path]::DirectorySeparatorChar, '/')
+            if ($entry.PSIsContainer) {
+                if (-not $dirs.Remove($relative)) { Fail-BadManifest }
+            } elseif ($relative -cne 'MANIFEST.sha256') {
+                if (-not $files.ContainsKey($relative) -or $files[$relative] -ine (Get-Sha256 $entry.FullName)) { Fail-BadManifest }
+                $null = $files.Remove($relative)
+            }
+        }
+        if ($dirs.Count -or $files.Count) { Fail-BadManifest }
+    }
+
+    if ($offline) {
+        if ($null -eq $payload) { Fail-IncompletePackage }
+        if ($payload.LinkType) { Fail-BadManifest }
+        if (-not $payload.PSIsContainer) { Fail-IncompletePackage }
+        $null = Get-PayloadEntries $payload.FullName -AllowCloudFiles
+        if (-not (Test-PayloadComplete $payload.FullName)) { Fail-IncompletePackage }
+        $packageRid = Get-PackageLine (Join-Path $payload.FullName 'RID')
+        $newVersion = Get-PackageLine (Join-Path $payload.FullName 'VERSION')
+        if ($packageRid -cnotmatch '\A(osx|linux|win)-(x64|arm64)\z' -or $newVersion -cnotmatch $releaseRule) { Fail-IncompletePackage }
+        if ($packageRid -cne $rid) { Fail 3 "this offline package is for $packageRid, but this machine is $rid. Download azure-sre-offline-$rid." }
+        if ($tag -cne 'latest' -and $tag -cne "v$newVersion") { Fail 2 "requested -Version $Version, but this offline package contains $newVersion." }
+    }
 
     # Download one file. A redirect is followed only from HTTPS to HTTPS, one step at a time and at most
     # 10 times. Invoke-WebRequest isn't used, because Windows PowerShell lets it follow a redirect to HTTP.
@@ -303,19 +546,43 @@ function Install-AzOps {
         } finally { $file.Dispose() }
     }
 
-    if ($PSVersionTable.PSVersion.Major -lt 6) {
+    if (-not $offline -and $PSVersionTable.PSVersion.Major -lt 6) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         Add-Type -AssemblyName System.IO.Compression.FileSystem
     }
 
     Assert-Owned
+    if ($offline) {
+        $InstallDir = Get-PhysicalPath $InstallDir
+        $separator = [IO.Path]::DirectorySeparatorChar
+        $comparison = if ($onWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+        if ("$InstallDir$separator".StartsWith("$packageDir$separator", $comparison) -or
+            "$packageDir$separator".StartsWith("$InstallDir$separator", $comparison)) {
+            Fail 1 'choose an install directory outside the extracted offline package.'
+        }
+    }
     $parent = Split-Path -Parent $InstallDir
     New-Item -ItemType Directory -Force -Path $parent | Out-Null
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('azops-install-' + [guid]::NewGuid().ToString('N'))
+    $tmp = ''
     $stage = Join-Path $parent ('.azops-stage-' + [guid]::NewGuid().ToString('N'))
     $backup = ''
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     try {
+        if ($offline) {
+            try { Copy-Item -LiteralPath $payload.FullName -Destination $stage -Recurse -Force }
+            catch { Fail 1 "couldn't copy the offline payload to the staging directory." }
+            if (-not (Test-PayloadComplete $stage)) { Fail-BadManifest }
+            Confirm-Payload
+            if ((Get-PackageLine (Join-Path $stage 'RID')) -cne $rid -or
+                (Get-PackageLine (Join-Path $stage 'VERSION')) -cne $newVersion) { Fail-BadManifest }
+            Say 'Verified the offline payload (SHA256)'
+            if ($onWindows) {
+                try { Get-ChildItem -LiteralPath $stage -Recurse -Force -File | Unblock-File }
+                catch { Fail 1 "couldn't clear download marks from the offline payload." }
+            }
+            [IO.File]::WriteAllLines((Join-Path $stage $marker), @("version=$newVersion", "rid=$rid", "source=offline:$packageDir"))
+        } else {
+        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('azops-install-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
         Say "Downloading $asset ($tag)"
         $zip = Join-Path $tmp $asset
         Get-Download $url $zip $asset
@@ -326,12 +593,7 @@ function Install-AzOps {
         if ($expected -notmatch '^[0-9a-f]{64}$') { Fail 5 "$asset.sha256 doesn't contain a SHA256 hash; not installing" }
         # .NET computes the hash and extracts the archive. Get-FileHash and Expand-Archive are loaded from modules,
         # and Windows PowerShell can't load them when it inherits PSModulePath from PowerShell 7.
-        $sha256 = [System.Security.Cryptography.SHA256]::Create()
-        try {
-            $content = [System.IO.File]::OpenRead($zip)
-            try { $actual = ([System.BitConverter]::ToString($sha256.ComputeHash($content)) -replace '-', '').ToLowerInvariant() }
-            finally { $content.Dispose() }
-        } finally { $sha256.Dispose() }
+        $actual = Get-Sha256 $zip
         if ($expected -ne $actual) { Fail 5 "SHA256 mismatch for ${asset}: expected $expected, got $actual. Not installing." }
         Say "Verified SHA256 $actual"
 
@@ -375,53 +637,131 @@ function Install-AzOps {
         if ($newVersion -cnotmatch "\A$versionRule\z") { Fail 1 "$asset has a VERSION file that isn't a version; not installing" }
         Set-Content -LiteralPath (Join-Path $stage $marker) -Value @("version=$newVersion", "rid=$rid", "source=$url")
         if ($env:OS -eq 'Windows_NT') { Get-ChildItem -LiteralPath $stage -Recurse -File | Unblock-File }
+        }
 
         $oldVersion = ''
         if ($owned) {
             $info = Get-Content -LiteralPath (Join-Path $InstallDir $marker) | Where-Object { $_ -like 'version=*' } | Select-Object -First 1
             if ($info) { $oldVersion = $info.Substring(8) }
         }
+        # Copilot needs the old live marketplace files to uninstall the plugin and remove the marketplace.
+        if (-not $offline -and $previousOffline) {
+            $physicalDir = Get-PhysicalPath $InstallDir
+            if (-not (Remove-LocalPlugin)) {
+                Fail 1 "couldn't remove the local plugin registration, so the offline install in $InstallDir wasn't replaced. Fix copilot and run this again, or remove the offline install first with -Uninstall."
+            }
+        }
         if (Test-Path -LiteralPath $InstallDir) {
             # Keep the previous version in a new folder of its own until the new one is in place.
             $backup = Join-Path $parent ('.azops-old-' + [guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $backup | Out-Null
-            try { Move-Item -LiteralPath $InstallDir -Destination (Join-Path $backup 'azops') }
-            catch { Fail 1 "couldn't replace $InstallDir. Close any running azops and try again." }
-            try { Move-Item -LiteralPath $stage -Destination $InstallDir }
-            catch { Fail 1 "couldn't replace $InstallDir. Close any running azops and try again." }
+            try {
+                Move-Item -LiteralPath $InstallDir -Destination (Join-Path $backup 'azops')
+                Move-Item -LiteralPath $stage -Destination $InstallDir
+            } catch { Fail 1 "couldn't replace $InstallDir. Close any running azops and try again." }
         } else {
             Move-Item -LiteralPath $stage -Destination $InstallDir
         }
     } finally {
-        # Put the previous version back if the new one isn't in place, then remove the work folders.
+        # On any exit, also after Ctrl+C: put the previous version back if the new one isn't in place, then
+        # remove the work folders.
         if ($backup) {
             $kept = Join-Path $backup 'azops'
             if ((Test-Path -LiteralPath $kept) -and -not (Test-Path -LiteralPath $InstallDir)) {
                 try { Move-Item -LiteralPath $kept -Destination $InstallDir }
                 catch { Warn "the previous version is in $kept; move it back to $InstallDir" }
             }
-            if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $InstallDir) {
+                try { Remove-Folder $backup }
+                catch { Warn "couldn't remove the previous version in $backup. Remove that folder yourself." }
+            }
         }
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        # The registration is removed before the folders are swapped, so an offline install that is still here,
+        # or back, may be without it.
+        if ($script:AzOpsRegistration -eq 'partial' -or $script:AzOpsRegistration -eq 'removed') {
+            $current = @(Get-Content -LiteralPath (Join-Path $InstallDir $marker) -ErrorAction SilentlyContinue)
+            if ($current.Count -eq 3 -and $current[2].StartsWith('source=offline:', [StringComparison]::Ordinal)) {
+                Say "The offline install is still in $InstallDir, but its plugin registration in GitHub Copilot CLI may be gone. To register it again, run:"
+                Say "  copilot plugin marketplace add $(Quote-Argument $InstallDir)"
+                Say '  copilot plugin install azure-sre@pichuang'
+                Say "If copilot plugin marketplace list already shows pichuang (Local: $physicalDir), run only the second command."
+            }
+        }
+        if ($tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
     if ($oldVersion) { Say "Upgraded azops $oldVersion -> $newVersion ($rid) in $InstallDir" }
     else { Say "Installed azops $newVersion ($rid) in $InstallDir" }
 
-    if (Test-PathEntry $env:Path $InstallDir) {
+    $target = Join-Path $InstallDir 'azops.exe'
+    if ($offline) { $target = Join-Path $InstallDir $offlineExe }
+    $commandDir = Split-Path -Parent $target
+    if (Test-PathEntry $env:Path $commandDir) {
         $found = Get-Command azops -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($found -and ($found.Source -ine (Join-Path $InstallDir 'azops.exe'))) { Warn "another azops comes first on PATH: $($found.Source)" }
-    } elseif ($InstallDir.Contains(';')) {
+        if ($found -and ($found.Source -ine $target)) { Warn "another azops comes first on PATH: $($found.Source)" }
+    } elseif ($commandDir.Contains(';')) {
         # Windows splits PATH at every semicolon, so this folder can't be one entry.
-        Say "$InstallDir contains a semicolon, so it can't be added to PATH. Run $(Join-Path $InstallDir 'azops.exe') directly, or install into another folder with -InstallDir."
+        Say "$commandDir contains a semicolon, so it can't be added to PATH. Run $target directly, or install into another folder with -InstallDir."
     } else {
         # PATH belongs to the user, so print the command instead of changing it. PowerShell reads curly
         # quotes as quotes too, so let it escape the folder name.
-        $quoted = "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($InstallDir) + "'"
-        Say "$InstallDir isn't on PATH. To use azops in new terminals, run this command:"
+        $quoted = Quote-Argument $commandDir
+        Say "$commandDir isn't on PATH. To use azops in new terminals, run this command:"
         Say "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $quoted, 'User')"
         Say 'Then open a new terminal.'
+    }
+
+    function Show-NextSteps {
+        Say ''
+        Say 'Next steps:'
+        Say "  az login --tenant '<tenant-id>'"
+        Say "  azops whoami --subscription '<subscription-id>'"
+    }
+    if ($offline) {
+        $retry = "powershell -ExecutionPolicy Bypass -File $(Quote-Argument (Join-Path $packageDir ([IO.Path]::GetFileName($ScriptPath)))) -InstallDir $(Quote-Argument $InstallDir)"
+        $pluginStatus = 1
+        $copilotFound = Get-Command copilot -ErrorAction SilentlyContinue
+        if (-not $copilotFound) {
+            $pluginStatus = 0
+            $cliCheck = "NOT FOUND. azops is installed; the plugin isn't. This installer doesn't download it."
+        } else {
+            $cliCheck = 'found'
+            $marketplace = Get-Marketplace
+            if ($null -ne $marketplace) {
+                if ($marketplace.Source -and -not (Test-LocalMarketplace $marketplace.Source $InstallDir)) {
+                    Warn "azops $newVersion is installed in $InstallDir; the plugin was NOT installed from this package because a marketplace named pichuang is already registered from $($marketplace.Source)."
+                    Say "To use this package's plugin, run:"
+                    Show-RemovePluginCommands
+                    Say "  $retry"
+                    $pluginStatus = 2
+                } elseif (($marketplace.Source -or $null -ne (Invoke-Copilot @('plugin', 'marketplace', 'add', $InstallDir))) -and
+                    $null -ne (Invoke-Copilot @('plugin', 'install', 'azure-sre@pichuang'))) {
+                    $plugins = Invoke-Copilot @('plugin', 'list')
+                    if ($null -ne $plugins -and $plugins.Text -cmatch '(?m)^[ \t]*\u2022 azure-sre@pichuang[ \t].*[ \t]\(enabled\)[ \t]*\r?$') {
+                        Say "Installed the azure-sre plugin for GitHub Copilot CLI, loaded from $InstallDir"
+                        $pluginStatus = 0
+                    }
+                }
+            }
+            if ($pluginStatus -eq 1) {
+                Warn "azops $newVersion is installed in $InstallDir; couldn't confirm that the azure-sre plugin was installed from this package. Run this installer again:"
+                Say "  $retry"
+            }
+        }
+        Say ''
+        Say 'Checked what the skills need:'
+        Say "  GitHub Copilot CLI (copilot): $cliCheck"
+        if (-not $copilotFound) {
+            Say '    After you install Copilot CLI, run this installer again, or run:'
+            Say "      copilot plugin marketplace add $(Quote-Argument $InstallDir)"
+            Say '      copilot plugin install azure-sre@pichuang'
+        }
+        if (Get-Command az -ErrorAction SilentlyContinue) { Say '  Azure CLI (az): found' }
+        else { Say "  Azure CLI (az): NOT FOUND. azops and the skills need Azure CLI to sign in. This installer doesn't download it." }
+        Show-NextSteps
+        if ($pluginStatus -ne 0) { $script:AzOpsInstallExitCode = 1 }
+        return
     }
 
     $pluginOk = $false
@@ -447,26 +787,32 @@ function Install-AzOps {
         }
     }
 
-    Say ''
-    Say 'Next steps:'
-    Say "  az login --tenant '<tenant-id>'"
-    Say "  azops whoami --subscription '<subscription-id>'"
+    Show-NextSteps
     if (-not $pluginOk) {
         Say 'Install the skills for GitHub Copilot CLI:'
         Say '  copilot plugin marketplace add pichuang/azure-sre-skills'
         Say '  copilot plugin install azure-sre@pichuang'
     }
+    if ($script:AzOpsRegistration -eq 'left') {
+        Warn 'the plugin registration of the offline install that was replaced is still in GitHub Copilot CLI.'
+        Show-ForceRemoveCommands
+    }
 }
 
 $script:AzOpsInstallExitCode = 0
 try {
-    Install-AzOps -Arguments $args
+    Install-AzOps -Arguments $args -ScriptPath $PSCommandPath
     $global:LASTEXITCODE = 0
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)
     if (-not $script:AzOpsInstallExitCode) { $script:AzOpsInstallExitCode = 1 }
     # Run as a file, end the process with the code. Under "irm | iex" or a script block there's no
     # script to exit from, and exit would close the caller's shell, so throw instead.
+    if ($PSCommandPath) { exit $script:AzOpsInstallExitCode }
+    $global:LASTEXITCODE = $script:AzOpsInstallExitCode
+    throw "azops-install failed with exit code $($script:AzOpsInstallExitCode)"
+}
+if ($script:AzOpsInstallExitCode) {
     if ($PSCommandPath) { exit $script:AzOpsInstallExitCode }
     $global:LASTEXITCODE = $script:AzOpsInstallExitCode
     throw "azops-install failed with exit code $($script:AzOpsInstallExitCode)"

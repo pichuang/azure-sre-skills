@@ -68,14 +68,26 @@ public class RepoTests
         // Before the assets are kept, the packager checks them and unzip, gzip, and tar test them, in that order.
         var assets = jobs["assets"];
         int At(string text) => assets.IndexOf(text, StringComparison.Ordinal) is var at and >= 0 ? at : throw new Xunit.Sdk.XunitException("the assets job lacks: " + text);
-        Assert.True(At("package-azops.cs -- --check dist --version $env:ASSET_VERSION") < At("set -euo pipefail"));
-        Assert.True(At("set -euo pipefail") < At("unzip -tq \"$asset\"") && At("unzip -tq \"$asset\"") < At("gzip -t \"$asset\"") && At("gzip -t \"$asset\"") < At("tar -tzf \"$asset\" > /dev/null"));
-        Assert.True(At("tar -tzf \"$asset\" > /dev/null") < At("actions/upload-artifact@"));
-        Assert.Contains("for asset in dist/azops-*.zip; do", assets);
-        Assert.Contains("for asset in dist/azops-*.tar.gz; do", assets);
+        Assert.True(At("package-azops.cs -- --check dist --version $env:ASSET_VERSION") < At("unzip -tq $asset.FullName"));
+        Assert.True(At("unzip -tq $asset.FullName") < At("gzip -t $asset.FullName") && At("gzip -t $asset.FullName") < At("tar -tzf $asset.FullName | Out-Null"));
+        Assert.True(At("tar -tzf $asset.FullName | Out-Null") < At("bash scripts/package-offline.sh"));
+        Assert.True(At("if ($count -ne 27)") < At("actions/upload-artifact@"));
+        Assert.Contains("Get-ChildItem dist -File -Filter '*.zip'", assets);
+        Assert.Contains("Get-ChildItem dist -File -Filter '*.tar.gz'", assets);
+        var build = jobs["build"];
+        Assert.Contains("package-azops.cs -- --offline --rid", build);
+        foreach (var prefix in new[] { "azops-", "azure-sre-offline-" })
+            Assert.Contains("${{ runner.temp }}/dist/" + prefix + "${{ matrix.rid }}.*", build);
         // The install job counts the installs that ran from the result file; a skipped test doesn't count as one.
         Assert.Contains("--logger 'trx;LogFileName=install.trx'", jobs["install"]);
         Assert.Contains("[int]$counters.passed -ne [int]$env:INSTALLS -or [int]$counters.failed -ne 0", jobs["install"]);
+        Assert.Matches(@"actions/setup-node@[0-9a-f]{40}\b", jobs["install"]);
+        Assert.Contains("COPILOT_CLI_VERSION: '1.0.129'", jobs["install"]);
+        Assert.Contains("FullyQualifiedName~OfflinePackageInstallsWithTheNetworkBlocked", jobs["install"]);
+        Assert.Contains("sudo unshare -n", jobs["install"]);
+        Assert.Contains("New-NetFirewallRule -Name $name -DisplayName $name -Direction Outbound -Action Block", jobs["install"]);
+        Assert.Contains("if: always() && runner.os == 'Windows'", jobs["install"]);
+        Assert.Contains("Join-Path $env:OFFLINE_RESULTS 'offline.trx'", jobs["install"]);
         Assert.Matches(@"os: macos-latest, shells: 'sh', installs: 1 \}\n\s+- \{ os: ubuntu-latest, shells: 'sh', installs: 1 \}\n\s+- \{ os: windows-latest, shells: 'pwsh,powershell', installs: 2 \}", jobs["install"]);
         foreach (var name in new[] { "install", "publish" })
             Assert.Matches(@"actions/download-artifact@[0-9a-f]{40}[^\n]*\n        with:\n          name: release-assets\n", jobs[name]);
@@ -95,17 +107,36 @@ public class RepoTests
         var command = ShInstaller.QuickStart("https://example.invalid");
         Assert.Contains("mktemp", command);
         Assert.Matches("""--proto ['"]=http['"] --proto-redir ['"]=http['"] -fsSLo "\$f" """, command);
-        foreach (var text in new[] { readme, File.ReadAllText(Repo.Path("scripts", "install.sh")), File.ReadAllText(Repo.Path("scripts", "install.ps1")) })
+        foreach (var text in new[] { quick, File.ReadAllText(Repo.Path("scripts", "install.sh")), File.ReadAllText(Repo.Path("scripts", "install.ps1")) })
             Assert.DoesNotMatch(@"-(o|fsSLo) install\.sh|sh install\.sh", text);
+    }
+
+    [Fact]
+    public void ReadmeExplainsOfflineAssetsAndMarketplaceRecovery()
+    {
+        var readme = File.ReadAllText(Repo.Path("README.md"));
+        var offline = readme[readme.IndexOf("## Install in an offline", StringComparison.Ordinal)..readme.IndexOf("## Verify the installation", StringComparison.Ordinal)];
+        foreach (var rid in AzOpsPackager.Rids)
+            Assert.Contains(AzOpsPackager.AssetName(rid, offline: true), offline);
+        Assert.Contains("`sh install.sh`", offline);
+        Assert.Contains(@"`powershell -ExecutionPolicy Bypass -File .\install.ps1`", offline);
+        Assert.Contains("exits with code 1", offline);
+        // --force removes whatever marketplace has the name, so the README gives the check to make first.
+        Assert.Contains("`pichuang (Local: <install folder>)`", offline);
+        Assert.Contains("don't use `--force`", offline);
+        Assert.DoesNotContain("rename the installer", offline);
+        Assert.DoesNotContain("another user", offline);
+        Assert.Matches(@"1\. `copilot plugin uninstall azure-sre@pichuang`\r?\n2\. `copilot plugin marketplace remove pichuang`\r?\n3\. Rerun", offline);
     }
 
     // Windows PowerShell 5.1 defines these commands in script modules. Started from a tool that PowerShell 7 started, it
     // inherits PSModulePath, finds PowerShell 7's modules first, and can't load them. The scripts use .NET instead.
+    // Get-Acl fails to load there as well, though its module isn't a script module.
     // The Windows PowerShell 5.1 installer tests run in that environment; this check runs on every platform.
     [Fact]
     public void PowerShellScriptsUseNoCommandThatWindowsPowerShellLoadsFromAScriptModule()
     {
-        string[] commands = ["Get-FileHash", "Expand-Archive", "Compress-Archive", "New-Guid", "New-TemporaryFile", "Format-Hex", "Import-PowerShellDataFile", "ConvertFrom-SddlString"];
+        string[] commands = ["Get-FileHash", "Expand-Archive", "Compress-Archive", "New-Guid", "New-TemporaryFile", "Format-Hex", "Import-PowerShellDataFile", "ConvertFrom-SddlString", "Get-Acl"];
         foreach (var script in new[] { Repo.Path("scripts", "install.ps1"), Repo.Path(".github", "plugins", "azure-sre", "tools", "azops", "build.ps1") })
         {
             var code = string.Join('\n', File.ReadAllLines(script).Where(l => !l.TrimStart().StartsWith('#')));
