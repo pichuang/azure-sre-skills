@@ -406,7 +406,8 @@ To promote a lesson upstream, use a checkout you own, such as a fork:
 
 1. Fork this repository and clone it, or use an existing checkout. Set `AZURE_SRE_SKILLS_DIR` to the checkout path.
 2. Ask Copilot to "promote this lesson." It edits one skill or the routing table, adds a line to `tests/regressions.tsv`, and shows you the diff. Approve the changes before Copilot commits.
-3. Test the change with `copilot --plugin-dir "$AZURE_SRE_SKILLS_DIR/.github/plugins/azure-sre"`. To use the change from your fork, push it and add the fork with `copilot plugin marketplace add <owner>/azure-sre-skills`. Pick up later changes with `copilot plugin update`.
+3. [Test the checkout's skills and routing](.github/plugins/azure-sre/skills/update-skill/SKILL.md#promote-a-lesson-upstream-1) in a separate terminal, without loading your local lessons or a workspace routing copy.
+4. To use the change from your fork, push it and add the fork with `copilot plugin marketplace add <owner>/azure-sre-skills`. Pick up later changes with `copilot plugin update`; if you copied the routing file, update that copy separately. Keep the local lesson until you've confirmed that your normal Copilot session loads the promoted change, then review and approve its removal separately.
 
 Keep tenant, subscription, and resource values in your private profile, not in skills.
 

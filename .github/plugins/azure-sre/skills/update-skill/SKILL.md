@@ -92,7 +92,7 @@ Write the question in general terms, without environment values. Describe the ex
 
 ### Save a local lesson
 
-Show the lesson summary and the proposed diff. Write only the displayed change after the user explicitly approves it. If the draft changes, show the new diff and get approval again. Don't commit the local lessons file.
+Show the lesson summary, the resolved absolute file path, and the proposed diff. Confirm that the resolved file is inside `<copilot-home>/azure-sre/learned/`; stop without writing if it isn't. Write only the displayed change after the user explicitly approves it. If the draft changes, show the new diff and get approval again. Don't commit the local lessons file.
 
 After saving, check whether `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` includes the resolved lessons directory as a comma-separated entry. If it doesn't, tell the user that new Copilot CLI sessions won't load the lesson until they configure that directory, even if they copied routing into `.github/instructions/`. Show the line for their shell (show both if unknown), preserving existing entries. If the current terminal isn't the one they use for Copilot, tell them to check there. Don't edit shell startup files.
 
@@ -112,14 +112,28 @@ Tell the user to run `copilot instruction list` from the configured shell and lo
 
 ### Promote a lesson upstream
 
-1. Show `git diff` and the lesson summary to the user. If the lesson is in the local file, show the proposed removal too.
-2. Commit only after the user approves the diff. Use a message that says which skill or routing rule changed and why. After the commit succeeds, remove the promoted entry from the local file only if the user approved the shown removal.
-3. Tell the user how to test the change before they rely on it:
+1. Show `git diff` and the lesson summary to the user. Commit only after they approve the diff. Use a message that says which skill or routing rule changed and why. Leave the local lesson in place.
+2. Test the checkout in a separate terminal, from an empty directory outside any repository or workspace. Set `AZURE_SRE_SKILLS_DIR` to the absolute checkout path. For this test, replace `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` rather than appending to it, so it doesn't include the local lessons or an older routing copy. Close the terminal when done.
+
+   Bash or Zsh:
 
    ```bash
-   copilot --plugin-dir '<checkout-path>/.github/plugins/azure-sre'
+   plugin_dir="$AZURE_SRE_SKILLS_DIR/.github/plugins/azure-sre"
+   export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="$plugin_dir/instructions"
+   copilot instruction list
+   copilot --plugin-dir "$plugin_dir"
    ```
 
-   Ask the same question again and compare the result with the regression case.
+   PowerShell:
+
+   ```powershell
+   $pluginDir = Join-Path $env:AZURE_SRE_SKILLS_DIR '.github/plugins/azure-sre'
+   $env:COPILOT_CUSTOM_INSTRUCTIONS_DIRS = Join-Path $pluginDir 'instructions'
+   copilot instruction list
+   copilot --plugin-dir $pluginDir
+   ```
+
+   Before asking the question again, confirm that `azure-sre.instructions.md` is listed from the checkout and that no other copy or `azure-sre-learned.instructions.md` is listed. If any of those checks fails, don't use the session to verify the change. Compare the result with the regression case.
+3. Keep the local lesson until the user confirms that their normal Copilot session loads the promoted change. For routing, use `copilot instruction list` there and check that the active routing file contains the new rule; update a copied routing file separately if needed. For a skill, check `copilot skill list` and verify that the active plugin copy of `SKILL.md` contains the change. Only then show a separate diff removing the local entry, and apply it only after the user approves that diff.
 
 Don't push, open a pull request, or update installed plugins unless the user asks.
