@@ -43,6 +43,124 @@ public abstract class OfflineReviewScenarios(string installer) : ScenarioBase(in
         }
     }
 
+    // A link or junction that someone put inside the install folder goes with the folder, on an upgrade and on
+    // an uninstall. What it points to is never entered.
+    [ScenarioFact]
+    public void ALinkInsideTheInstallFolderIsRemovedWithoutTouchingItsTarget()
+    {
+        var i = Need();
+        var c = i.NewCase(release, "link-inside");
+        var outside = Directory.CreateDirectory(Path.Combine(c.Dir, "outside")).FullName;
+        var kept = Path.Combine(outside, "kept.txt");
+        File.WriteAllText(kept, "mine");
+        void AddLink()
+        {
+            var link = Path.Combine(Directory.CreateDirectory(Path.Combine(c.InstallDir, "nested")).FullName, "link");
+            if (OperatingSystem.IsWindows())
+            {
+                // A junction needs no elevation or Developer Mode.
+                var made = ((PsInstaller)i).Command(c, $"New-Item -ItemType Junction -Path '{link}' -Target '{outside}' | Out-Null");
+                Assert.True(made.ExitCode == 0, made.ToString());
+            }
+            else
+                Directory.CreateSymbolicLink(link, outside);
+            Assert.True(File.Exists(Path.Combine(link, "kept.txt")));
+        }
+
+        Expect(i.Run(c), i, c, 0, "Installed azops 0.5.0");
+        AddLink();
+        Expect(i.Run(c, "--version", "0.4.0"), i, c, 0, "Upgraded azops 0.5.0 -> 0.4.0");
+        Assert.Equal("mine", File.ReadAllText(kept));
+        Assert.False(Directory.Exists(Path.Combine(c.InstallDir, "nested")));
+        Assert.Empty(Directory.GetFileSystemEntries(Path.GetDirectoryName(c.InstallDir)!, ".azops-*"));
+
+        AddLink();
+        Expect(i.Run(c, "--uninstall"), i, c, 0, "Removed {dir}");
+        Assert.False(Directory.Exists(c.InstallDir));
+        Assert.Equal("mine", File.ReadAllText(kept));
+    }
+
+    // An install folder that is itself a link or junction is never uninstalled through: nothing in the folder it
+    // points to is removed, the Copilot CLI registration stays, and the run ends with 1.
+    [ScenarioFact]
+    public void UninstallRefusesAnInstallFolderThatIsALink()
+    {
+        var i = Need();
+        foreach (var offline in new[] { false, true })
+        {
+            var c = i.NewCase(release, "uninstall-root-link");
+            var tools = new OfflineTools(i, c);
+            if (offline)
+                _ = new OfflinePackage(i, c);
+            Expect(i.Run(c), i, c, 0, offline ? "Installed azops 0.4.0" : "Installed azops 0.5.0");
+            var kept = Path.Combine(Directory.CreateDirectory(Path.Combine(c.InstallDir, "keep[dir]")).FullName, ".kept");
+            File.WriteAllText(kept, "mine");
+            var alias = Path.Combine(c.Dir, "alias");
+            if (OperatingSystem.IsWindows())
+            {
+                // A junction needs no elevation or Developer Mode.
+                var made = ((PsInstaller)i).Command(c, $"New-Item -ItemType Junction -Path '{alias}' -Target '{c.InstallDir}' | Out-Null");
+                Assert.True(made.ExitCode == 0, made.ToString());
+            }
+            else
+                Directory.CreateSymbolicLink(alias, c.InstallDir);
+            var marker = File.ReadAllText(Marker(c));
+            var exe = offline ? OfflineExe(i, c) : InstalledExe(i, c);
+            var calls = tools.Calls;
+            var commandLink = new FileInfo(Path.Combine(c.CommandDir, i.ExeName)).LinkTarget;
+
+            foreach (var named in new[] { alias, alias + Path.DirectorySeparatorChar })
+            {
+                var r = i.Run(c, "--uninstall", "--install-dir", named);
+                Assert.True(r.ExitCode == 1, r.ToString());
+                Assert.Contains(i.Expand(c, $"azops-install: error: {alias} is a link, so nothing was removed. Pass the folder it points to as {{opt:install-dir}}, or remove the link yourself."), r.Lines);
+                Assert.DoesNotContain("Removed", r.Output);
+                Assert.Equal("mine", File.ReadAllText(kept));
+                Assert.Equal(marker, File.ReadAllText(Marker(c)));
+                Assert.True(File.Exists(exe));
+                Assert.True(File.Exists(Path.Combine(alias, ".azops-install")));
+                Assert.Equal(commandLink, new FileInfo(Path.Combine(c.CommandDir, i.ExeName)).LinkTarget);
+                Assert.Equal(calls, tools.Calls);
+                Assert.Equal(offline, File.Exists(tools.Plugin));
+                if (offline)
+                    Assert.Equal($"Local: {c.InstallDir}", tools.Source);
+            }
+
+            // Named by the folder itself, the install is removed as usual.
+            Expect(i.Run(c, "--uninstall"), i, c, 0, "Removed {dir}");
+            Assert.False(Directory.Exists(c.InstallDir));
+        }
+    }
+
+    // The upgrade is done when the new version is in place. A previous version that then can't be removed is
+    // named, so that the folder isn't left behind unnoticed.
+    [ScenarioFact]
+    public void AnUpgradeSaysWhereThePreviousVersionIsWhenItCannotBeRemoved()
+    {
+        var i = Need();
+        var c = i.NewCase(release, "backup-stays");
+        Expect(i.Run(c, "--version", "0.4.0"), i, c, 0, "Installed azops 0.4.0");
+        RunResult r;
+        if (i is ShInstaller)
+        {
+            var bin = Directory.CreateDirectory(Path.Combine(c.Dir, "rmbin")).FullName;
+            OfflinePackage.WriteShell(Path.Combine(bin, "rm"), "case \"$*\" in *.azops-old*) echo 'rm: Permission denied' >&2; exit 1 ;; esac\nexec /bin/rm \"$@\"");
+            c.PathPrefix.Insert(0, bin);
+            r = i.Run(c);
+        }
+        else
+            r = ((PsInstaller)i).RunWithPrelude(c, """
+                function Remove-Item {
+                    if ("$args" -like '*.azops-old*') { throw 'Access is denied' }
+                    Microsoft.PowerShell.Management\Remove-Item @args
+                }
+                """);
+        Expect(r, i, c, 0, "Upgraded azops 0.4.0 -> 0.5.0");
+        var left = Assert.Single(Directory.GetFileSystemEntries(Path.GetDirectoryName(c.InstallDir)!, ".azops-old*"));
+        Assert.Single(r.Lines, l => l == $"azops-install: warning: couldn't remove the previous version in {left}. Remove that folder yourself.");
+        Assert.Equal("0.5.0", MarkerVersion(c));
+    }
+
     // Removing an online install never needed Copilot CLI, so a broken one doesn't stop it.
     [ScenarioFact]
     public void OnlineUninstallDoesNotCallCopilot()

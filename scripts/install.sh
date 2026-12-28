@@ -70,8 +70,10 @@ while [ $# -gt 0 ]; do
 done
 
 case "$install_dir" in /*) ;; *) install_dir="$PWD/$install_dir" ;; esac
-install_dir="${install_dir%/}"
-install_dir="${install_dir:-/}"
+# Without the slashes at the end: a link named with one would be read as the folder it points to.
+while :; do
+  case "$install_dir" in ?*/) install_dir="${install_dir%/}" ;; *) break ;; esac
+done
 link="$bin_dir/azops"
 target="$install_dir/azops"
 
@@ -213,6 +215,11 @@ original_dir="$install_dir"
 registration=''
 previous_offline=0
 if [ "$action" = uninstall ]; then
+  # An install folder that is itself a link isn't uninstalled: what it points to is someone else's to name.
+  # A folder above it may be a link.
+  if [ -L "$install_dir" ]; then
+    die 1 "$install_dir is a link, so nothing was removed. Pass the folder it points to as --install-dir, or remove the link yourself."
+  fi
   check_owned
   # Only an offline install registered a marketplace, so only then is Copilot CLI called. It needs the live
   # marketplace files to remove the registration, so this comes before the folder. A Copilot CLI that fails
@@ -506,7 +513,7 @@ cleanup() {
   fi
   [ -z "$tmp" ] || rm -rf "$tmp"
   [ -z "$stage" ] || rm -rf "$stage"
-  [ -z "$backup" ] || rm -rf "$backup"
+  [ -z "$backup" ] || rm -rf "$backup" || warn "couldn't remove the previous version in $backup. Remove that folder yourself."
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -597,7 +604,10 @@ if ! link_command; then
   die 1 "couldn't write $link."
 fi
 finished=1
-[ -z "$backup" ] || rm -rf "$backup"
+if [ -n "$backup" ] && ! rm -rf "$backup"; then
+  warn "couldn't remove the previous version in $backup. Remove that folder yourself."
+  backup=''
+fi
 
 if [ -n "$old_version" ]; then
   say "Upgraded azops $old_version -> $new_version ($rid) in $install_dir"

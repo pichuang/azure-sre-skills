@@ -103,16 +103,35 @@ public static class TestFolders
     // Delete a folder and everything in it. Git marks the objects it writes read-only and hides .git on
     // Windows, and Windows doesn't delete a read-only file, so those files are made writable first.
     // A root that is a link is refused: the files behind it belong to whatever it points to.
+    // A link below the root is removed by itself first and never entered. Directory.Delete would not follow it
+    // either, but on Windows it treats a junction as a mounted volume and throws when it can't unmount it.
     public static void Delete(string dir)
     {
         dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
         if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))
             throw new InvalidOperationException($"{dir} is a link, so it wasn't removed and nothing behind it was changed.");
-        var all = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
-        foreach (var file in Directory.EnumerateFiles(dir, "*", all))
-            if (File.GetAttributes(file).HasFlag(FileAttributes.ReadOnly))
-                File.SetAttributes(file, FileAttributes.Normal);
+        Prepare(new DirectoryInfo(dir));
         Directory.Delete(dir, recursive: true);
+
+        static void Prepare(DirectoryInfo folder)
+        {
+            // AttributesToSkip = 0: hidden and system entries are listed too.
+            foreach (var entry in folder.EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0 }))
+            {
+                if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    // On Windows a link to a folder is removed as a folder, and that removes only the link.
+                    if (OperatingSystem.IsWindows() && entry is DirectoryInfo)
+                        Directory.Delete(entry.FullName, recursive: false);
+                    else
+                        File.Delete(entry.FullName);
+                }
+                else if (entry is DirectoryInfo inner)
+                    Prepare(inner);
+                else if (entry.Attributes.HasFlag(FileAttributes.ReadOnly))
+                    entry.Attributes = FileAttributes.Normal;
+            }
+        }
     }
 
     // Delete a test's work folder after its body ran. A cleanup that fails doesn't replace the failure of the
@@ -372,7 +391,7 @@ public sealed class ReleaseFixture : IDisposable
     public void Dispose()
     {
         Server.Dispose();
-        try { Directory.Delete(Work, recursive: true); }
+        try { TestFolders.Delete(Work); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 }

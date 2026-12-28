@@ -112,6 +112,15 @@ function Install-AzOps {
     # hyphens, starting with a letter or a digit.
     $versionRule = '[0-9A-Za-z][0-9A-Za-z.+-]*'
 
+    # An install folder that is itself a link or junction isn't uninstalled: what it points to is someone else's
+    # to name. A folder above it may be a link, and a folder that a cloud provider syncs isn't one.
+    if ($Uninstall) {
+        $named = Get-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+        if ($named -and $named.LinkType) {
+            Fail 1 "$InstallDir is a link, so nothing was removed. Pass the folder it points to as -InstallDir, or remove the link yourself."
+        }
+    }
+
     # This installer created the folder only if the marker in it is a regular file, not a link or a folder,
     # with the three lines the installer writes. If that can't be confirmed, the folder isn't touched.
     $owned = $false
@@ -155,6 +164,18 @@ function Install-AzOps {
             return (Get-PhysicalPath ([IO.Path]::GetFullPath($destination)))
         }
         return $item.FullName
+    }
+
+    # Remove a folder of this installer. A link or junction that someone put in it is removed by itself first and
+    # never entered: Windows PowerShell 5.1 can go into a junction and delete what it points to. The folder
+    # itself must not be a link either.
+    function Remove-Folder([string]$Path) {
+        if ((Get-Item -LiteralPath $Path -Force).LinkType) { throw "$Path is a link" }
+        foreach ($entry in Get-ChildItem -LiteralPath $Path -Force) {
+            if ($entry.LinkType) { $entry.Delete() }
+            elseif ($entry.PSIsContainer) { Remove-Folder $entry.FullName }
+        }
+        Remove-Item -LiteralPath $Path -Recurse -Force
     }
 
     function Quote-Argument([string]$Text) {
@@ -251,7 +272,7 @@ function Install-AzOps {
                 $physicalDir = Get-PhysicalPath $InstallDir
                 $copilotFailed = -not (Remove-LocalPlugin)
             }
-            Remove-Item -LiteralPath $InstallDir -Recurse -Force
+            Remove-Folder $InstallDir
             Say "Removed $InstallDir"
         } else {
             Say "azops isn't installed in $InstallDir"
@@ -650,7 +671,10 @@ function Install-AzOps {
                 try { Move-Item -LiteralPath $kept -Destination $InstallDir }
                 catch { Warn "the previous version is in $kept; move it back to $InstallDir" }
             }
-            if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $InstallDir) {
+                try { Remove-Folder $backup }
+                catch { Warn "couldn't remove the previous version in $backup. Remove that folder yourself." }
+            }
         }
         # The registration is removed before the folders are swapped, so an offline install that is still here,
         # or back, may be without it.

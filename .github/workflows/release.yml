@@ -252,7 +252,8 @@ jobs:
           dotnet build tests/Release.Tests -c Release
           if ($LASTEXITCODE -ne 0) { exit 1 }
           # Distinguish blocking from a runner that can't reach the control endpoint in the first place.
-          $curl = (Get-Command curl -CommandType Application).Source
+          # -CommandType Application lists every curl on PATH, and a runner has more than one.
+          $curl = (Get-Command curl -CommandType Application | Select-Object -First 1).Source
           & $curl --noproxy '*' --connect-timeout 5 --max-time 10 --silent --show-error --output (Join-Path $env:RUNNER_TEMP 'offline-network-control') https://github.com/
           if ($LASTEXITCODE -ne 0) { exit 1 }
           "AZOPS_TEST_OFFLINE_WORK_DIR=$(Join-Path $env:RUNNER_TEMP 'offline-work')" >> $env:GITHUB_ENV
@@ -289,7 +290,7 @@ jobs:
           $off = @(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { -not $_.Enabled } | ForEach-Object Name)
           if ($off.Count) { throw "Windows Firewall is off for the $($off -join ', ') profile, so outbound rules can't block the test." }
           $programs = @(Get-Command dotnet.exe,pwsh.exe,powershell.exe,node.exe,curl.exe -CommandType Application | Select-Object -ExpandProperty Source)
-          $copilot = Get-Command copilot
+          $copilot = Get-Command copilot | Select-Object -First 1
           if ($copilot.Source -like '*.exe') { $programs += $copilot.Source }
           $npmRoot = npm root -g
           if ($LASTEXITCODE -ne 0) { exit 1 }
