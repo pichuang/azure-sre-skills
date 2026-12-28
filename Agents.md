@@ -100,7 +100,7 @@ dotnet test tests/Release.Tests -c Release --filter FullyQualifiedName~InstallsA
 1. Merge the pull request. Check that the rehearsal for the merged commit passed, or start one by hand and wait for it.
 2. Tag that commit on `main` as `v<version>` and push the tag. The workflow checks that the tag matches both version fields, then runs the same jobs as the rehearsal and attaches the archives, their `.sha256` files, `SHA256SUMS`, and the offline package to a draft release.
 3. Check the draft: it has an archive and a `.sha256` file for each of the six runtime identifiers, `SHA256SUMS`, and the offline package with its `.sha256` file, and the workflow run is green.
-4. Replace the draft's notes with the changelog entry and publish the release. `scripts/install.sh` and `scripts/install.ps1` install the latest published release.
+4. Wait until every job of the workflow run has finished, and of any second run for the tag: a run replaces the draft's assets one at a time. Then replace the draft's notes with the changelog entry and publish the release by hand. `scripts/install.sh` and `scripts/install.ps1` install the latest published release.
 5. Install from the published release on one machine with the command in `README.md`, and run `azops --help`.
 
 ### When a release fails

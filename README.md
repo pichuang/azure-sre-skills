@@ -4,7 +4,7 @@ Azure SRE Skills gives Azure operators ten skills for GitHub Copilot CLI and Cla
 
 ## Commands
 
-The four preview commands are the quickest way in. They only read from Azure, use your current `az login`, and need no profile. To set them up, see [Try the preview commands](#try-the-preview-commands).
+The four preview commands are the quickest way in. `/az-conn`, `/az-check`, and `/az-run` only read from Azure, use your current `az login`, and need no profile; `/az-help` lists the commands and needs neither a sign-in nor `azops`. To set them up, see [Try the preview commands](#try-the-preview-commands).
 
 | Command | Use it to | Example |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ The four preview commands are the quickest way in. They only read from Azure, us
 
 ## Quick start
 
-Release 0.3.0 and earlier have no `azops` binaries, so until the next release the installer stops with `the latest release has no azops-<os>-<cpu>`. Until then, [build azops from source](#build-azops-from-source), then continue with step 2.
+The installer downloads `azops` from the latest published release, and 0.4.0 is the first release that has it. Release 0.3.0 and earlier have no `azops` binaries. If 0.4.0 isn't published yet, the installer stops with `the latest release has no azops-<os>-<cpu>`; in that case, [build azops from source](#build-azops-from-source) and continue with step 2.
 
 The steps are the same on macOS, Linux, and Windows: install `azops`, sign in, and run a query. You don't need administrator rights, .NET, or PowerShell 7.
 
@@ -129,9 +129,9 @@ Releases cover macOS, Linux (glibc), and Windows on x64 and Arm64.
 
 ## Try the preview commands
 
-The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. They work as slash commands and as plain questions, need no profile, and only read from Azure. `/az-run` previews a script; it never runs one. It does write on your machine: it keeps the script in a temporary file while it runs and removes it afterwards.
+The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. They work as slash commands and as plain questions. `/az-conn`, `/az-check`, and `/az-run` need no profile and only read from Azure; `/az-help` answers from its own page and runs no command. `/az-run` previews a script; it never runs one. It does write on your machine: it keeps the script in a temporary file while it runs and removes it afterwards.
 
-1. Sign in with `az login`, and build `azops` with the .NET 10 SDK. The skills use the copy this builds inside the plugin folder; you don't need to add it to `PATH`. On macOS or Linux:
+1. Sign in with `az login`. If you installed `azops` 0.4.0 or later with the [quick start](#quick-start) and it's on your `PATH`, go to step 2: the skills use that copy when the plugin folder has none. Otherwise build `azops`. The build needs the .NET 10 SDK, and on macOS or Linux also PowerShell 7 (`pwsh`), because `build.sh` runs `build.ps1`; without PowerShell 7, use the two `dotnet` commands in [Build azops from source](#build-azops-from-source). The skills use the copy this builds inside the plugin folder; you don't need to add it to `PATH`. On macOS or Linux:
 
    ```bash
    bash .github/plugins/azure-sre/tools/azops/build.sh
@@ -143,7 +143,7 @@ The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. T
    .\.github\plugins\azure-sre\tools\azops\build.ps1
    ```
 
-   The skills have PowerShell steps for Windows, where the executable is `azops.exe`. Those steps and the preview commands haven't been run on a Windows machine yet.
+   The `az-conn`, `az-check`, and `az-run` skills have PowerShell steps for Windows, where the executable is `azops.exe`. Those steps and the preview commands haven't been run on a Windows machine yet.
 
 2. Start GitHub Copilot CLI with the plugin folder from your clone, without installing it. The same line works in PowerShell:
 
@@ -151,16 +151,16 @@ The `az-conn`, `az-check`, `az-run`, and `az-help` skills are a trial version. T
    copilot --plugin-dir "$PWD/.github/plugins/azure-sre"
    ```
 
-   When Copilot asks for permission to run `azops`, allow it. `/az-conn`, `/az-check`, and `/az-help` run nothing else. `/az-run` also runs `mktemp`, `chmod`, `rm`, and `rmdir`, and writes one file, to keep the script in a private temporary folder while it previews it. To use Claude Code instead, see [Use the preview commands in Claude Code](#use-the-preview-commands-in-claude-code).
+   When Copilot asks for permission to run `azops`, allow it. `/az-conn` and `/az-check` run nothing else, and `/az-help` runs no command. `/az-run` also runs `mktemp`, `chmod`, `rm`, and `rmdir`, and writes one file, to keep the script in a private temporary folder while it previews it. To use Claude Code instead, see [Use the preview commands in Claude Code](#use-the-preview-commands-in-claude-code).
 
 3. Type one of the [commands](#commands), or ask in your own words.
 
-Each answer has five parts: conclusion, basis, what is still unknown, next steps, and total time. Total time is how long the `azops` command ran, not only the time Azure took; the assistant needs more time than that to answer. A source that wasn't logged, wasn't evaluated, was denied, or failed is reported as such and never as "not blocked" or "healthy".
+Each answer of `/az-conn`, `/az-check`, and `/az-run` has five parts: conclusion, basis, what is still unknown, next steps, and total time. Total time is how long the `azops` command ran, not only the time Azure took; the assistant needs more time than that to answer. A source that wasn't logged, wasn't evaluated, was denied, or failed is reported as such and never as "not blocked" or "healthy".
 
 What to expect:
 
 - Addresses, names, resource IDs, ports, and time ranges may use letters, digits, and `/ . _ - ( )` only. A value with any other character isn't run, and the skill asks for it again. Write IP addresses without leading zeros.
-- The skills use `azops` only when it prints the capability ID they expect (`azops preview-capability`). The first time, and after you update the plugin, run the build in step 1; an older `azops` in the plugin folder or on `PATH` is refused. If no copy passes, the skill says so and stops. It doesn't fall back to other queries.
+- The `az-conn`, `az-check`, and `az-run` skills use `azops` only when it prints the capability ID they expect (`azops preview-capability`). The first time, and after you update the plugin, run the build in step 1 or install the latest release with the [quick start](#quick-start); a copy in the plugin folder or on `PATH` is refused only when its capability ID doesn't match. If no copy passes, the skill says so and stops. It doesn't fall back to other queries.
 - If you name a protocol (TCP, UDP, or ICMP), `/az-conn` answers from records of that protocol only.
 - `/az-check` reads the resource itself. Ask for its child resources too, such as VM extensions, and the skill adds `--children`. That reads the whole resource group, so the change period then covers one day at most.
 - `/az-check` reports the latest change record and the latest write in the Activity Log as two separate sentences. The account on a change record is where the record is filed; it doesn't show who made the change.
