@@ -1,0 +1,7 @@
+// Resource Graph. The Defender for Cloud plan settings of the subscription: plan name and tier only.
+// A plan setting is a fact about the subscription. It is not evidence that assessments or alerts can be read.
+// params: none
+securityresources
+| where type =~ 'microsoft.security/pricings'
+| project id, plan = name, tier = tostring(properties.pricingTier)
+| order by id asc

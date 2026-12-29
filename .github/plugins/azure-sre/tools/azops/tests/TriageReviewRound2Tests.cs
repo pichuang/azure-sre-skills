@@ -68,7 +68,7 @@ public partial class TriageTests
     public void R2FailureAndGap()
     {
         var report = ResourceCheck.Evaluate(Check(activity: Activity("Failed"), healthOutcome: new(SourceWords.QueryFailed, null, "HTTP 409")), false);
-        Assert.DoesNotContain("No problem found", report.Answer);
+        Assert.DoesNotContain("No availability or operations problem found", report.Answer);
         Assert.Equal("FindingsFound (partial coverage)", report.Verdict);
         Assert.True(report.Answer.IndexOf("1 operation(s) failed", StringComparison.Ordinal) < report.Answer.IndexOf("Resource Health could not be read", StringComparison.Ordinal));
         Assert.DoesNotContain("Available", report.Answer);
@@ -388,11 +388,11 @@ public partial class TriageTests
     [Fact]
     public async Task CapabilityIdIsFixedAndPrintedByItsOwnCommand()
     {
-        Assert.Equal("azure-sre-preview-6", TriageArgs.Capability);
+        Assert.Equal("azure-sre-preview-7", TriageArgs.Capability);
         Assert.True(TriageArgs.Handles([TriageArgs.CapabilityCommand]));
         using var writer = new StringWriter();
         Assert.Equal(0, await Triage.RunAsync(["preview-capability"], writer, CancellationToken.None));
-        Assert.Equal("azure-sre-preview-6", writer.ToString().Trim());
+        Assert.Equal("azure-sre-preview-7", writer.ToString().Trim());
         await Assert.ThrowsAsync<UsageException>(() => Triage.RunAsync(["preview-capability", "x"], writer, CancellationToken.None));
     }
 

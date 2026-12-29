@@ -179,7 +179,7 @@ public partial class IntegrationTests
         Assert.Equal("azops check | Partial | Taiwan time (UTC+8)", run.Lines[0]);
         Assert.Contains(run.Lines, l => l.Trim() == "- Activity Log: QueryFailed. Azure returned a pagination link to a different API path.");
         Assert.DoesNotContain(run.Requests, r => r.Path.Equals(other, StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(run.Lines, l => l.Contains("No problem found with vm-app-01: it exists"));
+        Assert.DoesNotContain(run.Lines, l => l.Contains("No availability or operations problem found with vm-app-01: it exists"));
     }
 
     // A 202 is not a complete answer and is not polled: a poll on another path would not be counted either.
@@ -318,7 +318,7 @@ public partial class TriageTests
         Assert.Equal(0, details.FailedOperations);
         Assert.Equal(1, details.ActivityRecordsWithoutResourceId);
         Assert.Contains(report.Unknown, u => u.StartsWith("1 Activity Log record(s) have no resource ID, so it is not known whether they belong to this resource", StringComparison.Ordinal));
-        Assert.DoesNotContain("every source was read", report.Answer);
+        Assert.DoesNotContain("every source needed to judge health was read", report.Answer);
         Assert.Contains("\"activityRecordsWithoutResourceId\":1", TriageOutput.Json(report));
 
         var clean = ResourceCheck.Evaluate(Check(activity: Activity("Succeeded")), false);

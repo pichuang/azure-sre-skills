@@ -160,7 +160,7 @@ internal static class ResourceCheck
 
         // Resource Health failed: one more read says whether the provider is registered. Without it only the code is reported.
         var healthResult = await health;
-        var provider = healthResult.Ok || healthResult.Error == SourceWords.DeadlineReason ? null
+        var provider = healthResult.Ok || healthResult.Error == SourceWords.DeadlineReason || NoHealthFor(healthResult) ? null
             : await context.CaptureAsync(async t => new[] { await azure.ArmGetAsync(ArmRead.Get(
                 $"/subscriptions/{subscription}/providers/Microsoft.ResourceHealth?api-version={ProviderApiVersion}"), t) });
         var activityResult = await activity;
@@ -175,8 +175,30 @@ internal static class ResourceCheck
             AlertWindow = alertWindow, HealthProvider = provider, Directory = directory, HealthHistory = await healthHistory,
             SubscriptionName = (await subscriptionName).Value?.Rows.Select(r => Connectivity.Text(r, "name")).FirstOrDefault(n => n.Length > 0)
         };
-        return Evaluate(evidence, context.DeadlineHit) with { Resolved = [resolution] };
+        // The health report is final here: every health read returned, with its pages and retries, and the status,
+        // the verdict and the exit code are set. Only now is the first security request sent, so it can't take any
+        // request quota a health read needed, and its result is attached without changing anything above.
+        var report = Evaluate(evidence, context.DeadlineHit) with { Resolved = [resolution] };
+        var details = report.Details as CheckDetails;
+        var security = await SecurityCheck.RunAsync(context, id, details?.Type, details?.Exists == true, alertWindow);
+        // One sentence of the health part is about something the security part also looks at. With a security part, it
+        // says where, in words that hold whether that read worked or not; nothing else of the health report is touched.
+        return security is null ? report : report with
+        {
+            Security = security,
+            Unknown = report.Unknown.Select(u => u.Contains(RolesAbove, StringComparison.Ordinal) ? $"{u} {RolesAboveSeeSecurity}" : u).ToArray()
+        };
     }
+
+    /// <summary>
+    /// The service's own answer that the resource type has no Resource Health. Only HTTP 422 with this code is that
+    /// answer; any other status or code is a failed read. It is not a gap, and it is never read as "available".
+    /// </summary>
+    internal static bool NoHealthFor(Outcome<JsonElement[]> health) =>
+        !health.Ok && health.HttpStatus == 422 && string.Equals(health.Code, "UnsupportedResourceType", StringComparison.OrdinalIgnoreCase);
+
+    internal const string RolesAbove = "Role assignments made on the resource group, the subscription or a management group also apply to this resource, and this part did not check changes to them";
+    internal const string RolesAboveSeeSecurity = "Whether the current role assignments were read, and their numbers if they were, is under Security.";
 
     private static string? AsGuid(string? value) => Guid.TryParse(value, out var guid) && guid != Guid.Empty ? guid.ToString() : null;
 
@@ -331,10 +353,15 @@ internal static class ResourceCheck
         if (e.HealthProvider is not null)
             sources.Add(new("Resource provider registration (Microsoft.ResourceHealth)", e.HealthProvider.Ok ? SourceWords.Queried : SourceWords.NotEvaluated,
                 e.HealthProvider.Ok ? $"Registration state {registration ?? "not reported"}." : $"Could not be read, so the cause of the Resource Health failure is not known. {e.HealthProvider.Error}"));
+        var noHealth = NoHealthFor(e.Health);
+        if (noHealth)
+            sources.Add(new("Resource Health", SourceWords.NotApplicable, "Not applicable: Azure has no Resource Health for this resource type (the service answered HTTP 422, UnsupportedResourceType)."));
+        else
         Source("Resource Health", e.Health, current is null ? "Resource Health returned no current status for this resource." :
             $"State when read {current.State}" + (history.Ok ? $"; {recent.Length} status record(s) started in the last {healthText}, up to {Triage.Tw(e.Now)}." : "."));
         // The list is read for the history only. When it fails, the current state above still stands and no count is given.
-        if (e.HealthHistory is { Ok: false } failedHistory)
+        // The list of a type without Resource Health gives the same answer; that one is said once, above.
+        if (e.HealthHistory is { Ok: false } failedHistory && !(noHealth && NoHealthFor(failedHistory)))
             Source("Resource Health history", failedHistory, "");
         // Resource Health can give the time of the read as the time of the status (a deallocated VM, for example), so the
         // time is a start time only when it is clearly before this check began. Otherwise it is given as the read time.
@@ -499,10 +526,17 @@ internal static class ResourceCheck
         var transitional = state is not null && !Is(state, "Succeeded") && !Is(state, "Failed") && !Is(state, "Canceled");
         if (deadlineHit)
             gaps.Add("the time limit passed before every source returned");
-        if (e.Health.Ok && !history.Ok)
+        // The list of status records is a read of its own. Its failure is a gap whenever the current state is not one:
+        // the current state was read, or the type has none and the list failed for any other reason than that. Only
+        // the same answer from both (HTTP 422, UnsupportedResourceType) means there is nothing to read.
+        if (e.Health.Ok ? !history.Ok : noHealth && e.HealthHistory is { Ok: false } list && !NoHealthFor(list))
             gaps.Add("the Resource Health status records for the period could not be read");
         if (notRegistered)
             gaps.Add("Resource Health could not be read, because the subscription has not registered the Microsoft.ResourceHealth resource provider");
+        else if (noHealth)
+        {
+            // Not a gap: there is nothing to read. The answer says so and never says "available".
+        }
         else if (!e.Health.Ok)
             gaps.Add("Resource Health could not be read");
         else if (current is null)
@@ -568,10 +602,17 @@ internal static class ResourceCheck
             findings.Add($"{stateless.Length} alert(s) fired in the last {alertCover} from a rule that keeps no state, the latest {stateless[0].Name} at {stateless[0].StartedAt}; " +
                 "such an alert stays marked Fired, so it does not show that the condition still holds");
 
+        // "Every source was read" is taken from the list of sources itself, the one the status and the exit code are
+        // taken from, and not worked out a second time: a source in it that failed or was denied is a gap, whatever
+        // the lines above made of it.
+        var unread = sources.Where(s => s.Status is SourceWords.QueryFailed or SourceWords.PermissionDenied).Select(s => s.Source).ToArray();
+        if (gaps.Count == 0 && (unread.Length > 0 || unattributed > 0))
+            gaps.Add(unread.Length > 0 ? $"not every source needed to judge health was read ({string.Join(", ", unread)})" : "not every record could be used");
         // Known failures come before gaps: with both, the answer names the failures first and never says "no problem found".
         var verdict = !e.Resource.Ok ? "Unknown" : row is null ? "NotFound" : problems.Count > 0 ? "Unhealthy" :
             warnings.Count > 0 ? "Degraded" : byUser ? "UnavailableByUserAction" : gaps.Count > 0 && findings.Count > 0 ? "FindingsFound (partial coverage)" :
             gaps.Count > 0 ? "NoIssueFound (partial coverage)" :
+            noHealth ? findings.Count > 0 ? "FindingsFound (no Resource Health for this type)" : "NoIssueFound (no Resource Health for this type)" :
             findings.Count > 0 ? "AvailableWithFindings" : "Healthy";
         var name = Triage.Last(e.Id);
         // Only the two final states are "stopped". Stopping, deallocating and starting are still changing, and are said as they are.
@@ -579,6 +620,9 @@ internal static class ResourceCheck
         var userAction = !byUser ? "" : (stopped ? $"its power state is {power}, and " : "") +
             $"Resource Health reports Unavailable with reason type {current!.ReasonType} when read{since}{readAt}" +
             (stopped || power is null ? "" : $"; its power state when read is {power}, which is not a stopped state");
+        // Said in every answer about a type without Resource Health, so that no answer reads as "available".
+        var noHealthLead = $"Azure has no Resource Health for the type of {name}, so azops can't say that it is available.";
+        var noHealthNote = noHealth ? " Azure has no Resource Health for this resource type, so that source says nothing here." : "";
         var resolvedNote = resolved.Length > 0 ? $" {resolved.Length} alert(s) started in the last {alertText} and are resolved." : "";
         var answer = verdict switch
         {
@@ -588,19 +632,25 @@ internal static class ResourceCheck
                 "a child resource that Resource Graph does not list as its own row (a subnet, for example). " +
                 "An empty change list below does not mean that nobody changed it.",
             "Unhealthy" => $"Yes, {name} has a problem now: {string.Join("; ", problems.Concat(warnings).Concat(findings))}." +
-                (byUser ? $" Separately, {userAction}." : "") + GapNote(gaps),
+                (byUser ? $" Separately, {userAction}." : "") + GapNote(gaps) + noHealthNote,
             // A user's action is not a platform fault, and a stopped resource is not healthy: the answer says neither.
             "UnavailableByUserAction" => $"{name} is {(stopped ? "stopped" : "unavailable")}, and a user's action caused it: {userAction}. " +
                 "Resource Health does not report this as a platform fault. It is not a healthy state either: the resource is not available." +
                 (findings.Count == 0 ? "" : $" Also recorded: {string.Join("; ", findings)}.") + GapNote(gaps),
             "Degraded" => $"{name} is degraded: {string.Join("; ", warnings.Concat(findings))}." + GapNote(gaps),
             // With a gap, the first words are always that the state is not known yet. Findings still come before what was not read.
-            "FindingsFound (partial coverage)" => $"Can't yet tell whether {name} is healthy: findings were recorded, and not everything was read. " +
-                $"Findings: {string.Join("; ", findings)}. Not read: {string.Join("; ", gaps)}.",
-            "Healthy" => $"No problem found with {name}: it exists" + (state is null ? "" : $", provisioningState is {state}") +
-                $", Resource Health reports Available when read, every source was read, no failed operation or event was recorded in the last {changeText}, and no alert marked Fired can be read as the current state.{resolvedNote}{excludedNote}",
+            // A gap is something that was not read, or something that was read and is not a known state (Resource Health "Unknown").
+            "FindingsFound (partial coverage)" => $"Can't yet tell whether {name} is healthy: findings were recorded, and not everything is known. " +
+                $"Findings: {string.Join("; ", findings)}. Not known or not read: {string.Join("; ", gaps)}.{noHealthNote}",
+            "NoIssueFound (no Resource Health for this type)" => $"{noHealthLead} The other sources needed to judge health were all read and show no availability or operations problem: it exists" +
+                (state is null ? "" : $", provisioningState is {state}") +
+                $", no failed operation or event was recorded in the last {changeText}, and no alert marked Fired can be read as the current state.{resolvedNote}{excludedNote}",
+            "FindingsFound (no Resource Health for this type)" => $"{noHealthLead} The other sources needed to judge health were all read, and they recorded: {string.Join("; ", findings)}.{resolvedNote}{excludedNote}",
+            // "Problem" here is one of availability or operations. What the security part found is on the next line of the conclusion.
+            "Healthy" => $"No availability or operations problem found with {name}: it exists" + (state is null ? "" : $", provisioningState is {state}") +
+                $", Resource Health reports Available when read, every source needed to judge health was read, no failed operation or event was recorded in the last {changeText}, and no alert marked Fired can be read as the current state.{resolvedNote}{excludedNote}",
             "AvailableWithFindings" => $"{name} is Available when read, but: {string.Join("; ", findings)}.{resolvedNote}{excludedNote}",
-            _ => $"Can't yet tell whether {name} is healthy: {string.Join("; ", gaps.Concat(findings))}. Nothing that was read shows a problem, but that is not a clean result."
+            _ => $"Can't yet tell whether {name} is healthy: {string.Join("; ", gaps.Concat(findings))}. Nothing that was read shows a problem, but that is not a clean result.{noHealthNote}"
         };
 
         // i. A stopped VM is said first, whatever else was found. Who stopped it is said only when Resource Health names a user's action.
@@ -786,7 +836,9 @@ internal static class ResourceCheck
             unknown.Add($"{resolvedBefore} resolved alert(s) started before the period. They are not counted.");
         if (resolvedNoTime > 0)
             unknown.Add($"{resolvedNoTime} resolved alert(s) have no start time, so whether they started in the period is not known. They are not counted.");
-        if (!e.Health.Ok && !notRegistered && verdict is not ("Unknown" or "NotFound"))
+        if (noHealth && verdict is not ("Unknown" or "NotFound"))
+            unknown.Add("The availability state. Azure has no Resource Health for this resource type, and no other source that was read gives it.");
+        if (!e.Health.Ok && !notRegistered && !noHealth && verdict is not ("Unknown" or "NotFound"))
             unknown.Add("Why Resource Health could not be read. Only the service's status and error code are known (see Sources); azops does not guess the cause.");
         if (e.Directory is { Ok: false } namesFailed)
             sources.Add(new("Microsoft Graph (display names)", SourceWords.NotEvaluated, $"Display names could not be read, so callers are shown by ID. Nothing else depends on this read. {namesFailed.Error}"));
@@ -798,9 +850,10 @@ internal static class ResourceCheck
                 "so two different IDs may be the same application. azops does not guess.");
         if (loose is { Length: > 0 })
             unknown.Add($"{loose.Length} Activity Log event(s) have no operation ID. They are listed one by one and counted as events: several of them can belong to one operation, so their number is not a number of operations.");
-        // e. Role assignments made above the resource apply to it too and are never read. That is said in a line that is
-        // already there, so the answer does not grow by a line every time.
-        const string RolesAbove = "Role assignments made on the resource group, the subscription or a management group also apply to this resource, and they were not checked";
+        // e. Role assignments made above the resource apply to it too, and changes to them are never read here. That is
+        // said in a line that is already there, so the answer does not grow by a line every time. The sentence is about
+        // changes only. RunAsync adds where the current assignments are reported; that sentence is fixed and does not say
+        // whether they were read, because the health report is final before the security part reads anything.
         if (!e.Children && row is not null)
             unknown.Add($"Changes to child resources (for example VM extensions) were not checked. {RolesAbove} either.");
         unknown.Add("Not checked in this preview: metrics, Service Health events, the guest OS, and anything the resource depends on. Advisor recommendations are not alerts and were not read.");
@@ -810,7 +863,8 @@ internal static class ResourceCheck
 
         if (verdict == "NotFound")
         {
-            next.Add("Check the resource ID, or search by name by giving the name in place of the ID.");
+            next.Add("Check the resource ID, or search by name by giving the name in place of the ID" +
+                (NameResolver.IsPlainName(name) ? $"; a search by name also lists similar names: azops check '{name}'" : "."));
             if (operations is { Length: > 0 })
                 next.Add("The Activity Log does have operations for this ID (see Basis), so it may have existed and been deleted.");
         }
@@ -961,7 +1015,8 @@ internal static class ResourceCheck
         var at = Time(Connectivity.Text(row, "changedAt"));
         return new(at is null ? "time not reported" : Triage.Tw(at.Value), Connectivity.Text(row, "target"), Connectivity.Text(row, "changeType"),
             Empty(Connectivity.Text(row, "changedBy")), Empty(Connectivity.Text(row, "clientType")), Empty(Connectivity.Text(row, "operation")),
-            row.TryGetValue("changedProperties", out var keys) ? keys.Items().Select(k => k.GetString() ?? "").Where(k => k.Length > 0).ToArray() : [])
+            // Azure gives the names in no fixed order. They are put in one, so that two runs over the same record say the same.
+            row.TryGetValue("changedProperties", out var keys) ? keys.Items().Select(k => k.GetString() ?? "").Where(k => k.Length > 0).Order(StringComparer.Ordinal).ToArray() : [])
             { At = at };
     }
 

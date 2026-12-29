@@ -10,7 +10,7 @@ Use approved lessons loaded from the user's configured `azure-sre-learned.instru
 | Question type | Skill and first command |
 | --- | --- |
 | `/az-conn`, or whether traffic between two addresses was blocked, or whether the two routes differ | `az-conn`. Run `azops conn <src-ip> <dst-ip> [port] [window]` once. The port is optional. |
-| `/az-check`, or whether one resource is healthy, or what changed on it recently, or who changed it | `az-check`. Run `azops check <resource-id or name> [window]` once. Report the latest change record and the latest logged write as two sentences, in the skill's wording. |
+| `/az-check`, or whether one resource is healthy, or what changed on it recently, or who changed it | `az-check`. Run `azops check <resource-id or name> [window]` once. Report the latest change record and the latest logged write as two sentences, in the skill's wording. Report the `Security` section as its own part, after what is still unknown: never call a resource secure or compliant, and report a source that returned nothing as not checked. |
 | `/az-run`, or a preview of a script before it runs on VMs | `az-run`. Run `azops run <VM or scope> --file <script>` once. It only previews. |
 | `/az-help`, or which azure-sre commands exist | `az-help` |
 | A machine can't reach an FQDN, DNS or TLS fails, or a proxy blocks traffic | `azure-net-debug`. For firewall denials across many sources, start with `azops fw-deny --subscription <subscription-id> --since <window>`, and add `--fqdn <name>`, or `--dst <ip>` and `--port <n>`, to narrow it. `azops net-path` runs a probe inside the VM, so don't start with it. Run it only after the user approves that step separately. |

@@ -24,4 +24,6 @@ internal sealed class AppHost
     public CancellationToken UserCancel { get; init; }
     // Starts the --timeout countdown on the command's cancellation source.
     public Action<CancellationTokenSource, TimeSpan> StartDeadline { get; init; } = (source, timeout) => source.CancelAfter(timeout);
+    // Starts the time budget of the security part of check, which begins after the health report is final.
+    public Action<CancellationTokenSource, TimeSpan> StartSecurityBudget { get; init; } = (source, time) => source.CancelAfter(time);
 }

@@ -307,12 +307,12 @@ public partial class TriageTests
         var gap = ResourceCheck.Evaluate(Check(healthOutcome: HealthFailed), false);
         Assert.Equal("NoIssueFound (partial coverage)", gap.Verdict);
         Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy: Resource Health could not be read", gap.Answer);
-        Assert.DoesNotContain("No problem found", gap.Answer);
+        Assert.DoesNotContain("No availability or operations problem found", gap.Answer);
 
         var both = ResourceCheck.Evaluate(Check(activity: Activity("Failed"), healthOutcome: HealthFailed), false);
         Assert.Equal("FindingsFound (partial coverage)", both.Verdict);
-        Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy: findings were recorded, and not everything was read. Findings: 1 event(s) without an operation ID have the status Failed", both.Answer);
-        Assert.Contains("Not read: Resource Health could not be read", both.Answer);
+        Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy: findings were recorded, and not everything is known. Findings: 1 event(s) without an operation ID have the status Failed", both.Answer);
+        Assert.Contains("Not known or not read: Resource Health could not be read", both.Answer);
     }
 
     // ---- B6: one candidate gets a ready command; nothing found gets up to three similar names ----

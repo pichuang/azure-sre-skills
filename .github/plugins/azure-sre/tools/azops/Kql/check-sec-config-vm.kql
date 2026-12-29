@@ -1,0 +1,17 @@
+// Resource Graph. The row of a virtual machine, one row for each network interface in its own list, with the
+// fields the setting checks read and nothing else. Of osProfile only disablePasswordAuthentication is returned:
+// no custom data, user data, extension setting, name or password. A machine without a list, or with an empty one,
+// comes back as one row whose nicId is null, so that its row is never missing because of the list. nicCount is null
+// when the machine has no list and 0 when the list is empty. The rows are ordered by the ID of the machine and then
+// by the ID of the network interface, so that no two rows have the same place.
+// params: id (lowercase string literal)
+resources
+| where type =~ 'microsoft.compute/virtualmachines'
+| where tolower(id) == {{id}}
+| extend nicCount = array_length(properties.networkProfile.networkInterfaces)
+| extend items = iff(nicCount > 0, properties.networkProfile.networkInterfaces, dynamic([null]))
+| mv-expand item = items limit 400
+| project id, type = tolower(type), nicCount, nicId = item.id,
+          osType = properties.storageProfile.osDisk.osType,
+          disablePasswordAuthentication = properties.osProfile.linuxConfiguration.disablePasswordAuthentication
+| order by id asc, tostring(nicId) asc

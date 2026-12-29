@@ -21,6 +21,8 @@ If one is missing, ask for that one only and show the example `/az-run vm-app-01
 
 ## 2. Run azops
 
+Before step 1, find azops and run the capability check ([Find azops](#find-azops)). Create no file and no folder until a copy has passed it: when none passes, or the check is refused, stop there with nothing to remove.
+
 The script can hold secrets, so it goes in a private folder outside the repository and is removed on every path out of this skill. If the session is ended from outside, the file can remain; the removal step can't cover that.
 
 1. Make the folder. `mktemp -d` creates it for the current user only, under the system's temporary folder:
@@ -155,7 +157,7 @@ In PowerShell, print the exit code on the next line:
 & '<full path to azops.exe>' preview-capability; "exit code $LASTEXITCODE"
 ```
 
-Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-6`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
+Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-7`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
 
 If no candidate passes, tell the user which copies you tried and what each printed. A copy in the plugin folder is tried first, and when it is missing or fails the check the copy on `PATH` is tried next, so an older build in the plugin folder doesn't hide a newer installed copy. Then give the user these two ways to get azops, in this order. Give the commands only: don't run them yourself.
 
@@ -176,6 +178,10 @@ If no candidate passes, tell the user which copies you tried and what each print
 
 Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.
 
+A command that your client refused to run is not a copy that failed the check. When the capability check or azops itself is refused (a permission request that was denied, or that nobody could answer in a non-interactive session), say that the client didn't allow the command, quote its message, and tell the user to allow `azops` in the client's permission settings. In GitHub Copilot CLI's non-interactive mode a resource ID that starts with `/` is also checked as a file path: giving the resource by name avoids that, and the repository's README has the option for a full ID and what it removes. Don't tell the user to allow all paths or all tools yourself. Don't give the install commands for that: installing azops again changes nothing.
+
+When the user has already installed azops in this conversation and the check still fails, don't give the same install commands again. Say what the copy printed and what this skill expects. A different ID means the plugin and azops are different versions: the user updates the one that is behind (`copilot plugin update azure-sre@pichuang` for the plugin), or builds from source when no release has a matching azops yet. The same ID from a copy that wasn't used means another copy was tried first; name it.
+
 ## Read the result
 
 Run azops once, in text mode, with a tool time limit of at least 180 seconds. In bash, run it as a command on its own: don't add `; echo`, `&&`, a pipe, or a redirect to it. Your tool reports the exit code, and a command with a second part needs a second approval. It uses the current Azure CLI sign-in and needs no profile. Don't sign in, switch tenants, or change the default subscription.
@@ -184,7 +190,7 @@ The exit code says how the run went. The report says what was found. Read both.
 
 | Exit code | Meaning | What to do |
 | --- | --- | --- |
-| 0 | Every planned source finished. | Answer from the report. The verdict can still be inconclusive or unhealthy. |
+| 0 | Every planned source finished. For `/az-check`, that means the health sources; the security part has its own status on the first line under `Security`. | Answer from the report. The verdict can still be inconclusive or unhealthy. |
 | 1 | The run is incomplete: a source failed, was cut short, was skipped, or the time limit passed; or azops got no token and couldn't tell why, as when it couldn't read the sign-in state. | If a report was printed, answer from it first, then say which sources are missing. If only an error was printed and its first line starts with `FAILED:`, follow the `FAILED:` rule below. If the time limit passed before azops found the resources to query, only an error is printed: quote it and stop. |
 | 2 | No result for what was asked: bad input, a resource ID and subscription that disagree, a name that needs a choice or wasn't found, a sign-in the Azure CLI says is missing or expired or a credential that can't be used, the resource to check wasn't found or can't be read, or `run` found none of the VMs that were named. | If a report was printed, answer from it. If only an error was printed and its first line starts with `FAILED:`, follow the `FAILED:` rule below. Otherwise the input was wrong: quote the error and explain the format. |
 

@@ -1,0 +1,218 @@
+{
+  "source": "Microsoft Defender for Cloud assessments (Resource Graph table securityresources, type microsoft.security/assessments: the name of the assessment, displayName, the severity and the policy definition ID of its metadata) and the built-in Azure Policy definitions those IDs name (displayName). Read with a read-only sign-in in a test environment; nothing of that environment is kept here.",
+  "readOn": "2026-12-28",
+  "note": "Assessment keys and built-in policy definition IDs are the same in every tenant. This file is the reference the rule table of SecurityRules.cs is tested against; azops does not read it when it runs. azopsName is given where azops names a rule differently from Defender. contradictionChecked marks the rules whose policy definition was read and is not compliant exactly on the value azops calls a hit.",
+  "checks": [
+    {
+      "rule": "S1",
+      "assessmentKey": "1c5de8e1-f68d-6a17-e0d2-ec259c42768c",
+      "defenderName": "Secure transfer to storage accounts should be enabled",
+      "defenderSeverity": "High",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/404c3081-a854-4457-ae30-26a93ef643f9",
+      "policyDisplayName": "Secure transfer to storage accounts should be enabled",
+      "contradictionChecked": true
+    },
+    {
+      "rule": "S2",
+      "assessmentKey": "51fd8bb1-0db4-bbf1-7e2b-cfcba7eb66a6",
+      "defenderName": "Storage account public access should be disallowed",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/4fa4b6c0-31ca-4c0d-b10d-24b96f62a751",
+      "policyDisplayName": "Storage account public access should be disallowed",
+      "contradictionChecked": true
+    },
+    {
+      "rule": "S3",
+      "assessmentKey": "ad4f3ff1-30eb-5042-16ed-27198f640b8d",
+      "defenderName": "Storage accounts should restrict network access using virtual network rules",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/2a1a9cdf-e04d-429a-8416-3bfb72a1b26f",
+      "policyDisplayName": "Storage accounts should restrict network access using virtual network rules"
+    },
+    {
+      "rule": "S4",
+      "assessmentKey": "54bb9d74-fb09-c933-8249-91d5b36310c3",
+      "defenderName": "Storage accounts should have the specified minimum TLS version",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/fe83a0eb-a853-422d-aac2-1bffd182c5d0",
+      "policyDisplayName": "Storage accounts should have the specified minimum TLS version"
+    },
+    {
+      "rule": "S5",
+      "assessmentKey": "3b363842-30f5-4056-980d-3a40fa5de8b3",
+      "defenderName": "Storage accounts should prevent shared key access",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/8c6a50c6-9ffd-4ae7-986f-5fa6111f9a54",
+      "policyDisplayName": "Storage accounts should prevent shared key access",
+      "contradictionChecked": true
+    },
+    {
+      "rule": "K1",
+      "assessmentKey": "4ed62ae4-5072-f9e7-8d94-51c76c48159a",
+      "defenderName": "Key vaults should have deletion protection enabled",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/0b60c0b2-2dc2-4e1c-b5c9-abbed971de53",
+      "policyDisplayName": "Key vaults should have deletion protection enabled",
+      "contradictionChecked": true
+    },
+    {
+      "rule": "K2",
+      "assessmentKey": "78211c00-15a9-336e-17c4-0b48613dadf4",
+      "defenderName": "Key vaults should have soft delete enabled",
+      "defenderSeverity": "High",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/1e66c121-a66a-4b1f-9b83-0fd99bf0fc2d",
+      "policyDisplayName": "Key vaults should have soft delete enabled",
+      "contradictionChecked": true
+    },
+    {
+      "rule": "K3",
+      "assessmentKey": "52f7826a-ace7-3107-dd0d-4875853c1576",
+      "defenderName": "Firewall should be enabled on Key Vault",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/55615ac9-af46-4a59-874e-391cc3dfb490",
+      "policyDisplayName": "Azure Key Vault should have firewall enabled or public network access disabled"
+    },
+    {
+      "rule": "K4",
+      "assessmentKey": "55ed2823-a834-42bd-96ec-d3d5c97d9c6b",
+      "defenderName": "Role-Based Access Control should be used on Azure Keyvault Services (AKV)",
+      "defenderSeverity": "High",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/12d4fa5e-1f9f-4c21-97a9-b99b3c6611b5",
+      "policyDisplayName": "Azure Key Vault should use RBAC permission model",
+      "contradictionChecked": true
+    },
+    {
+      "rule": "K5",
+      "assessmentKey": "88bbc99c-e5af-ddd7-6105-6150b2bfa519",
+      "defenderName": "Diagnostic logs in Key Vault should be enabled",
+      "defenderSeverity": "Low",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/cf820ca0-f99e-4f3e-84fb-66e913812d21",
+      "policyDisplayName": "Resource logs in Key Vault should be enabled"
+    },
+    {
+      "rule": "A1",
+      "appKind": "web",
+      "assessmentKey": "1b351b29-41ca-6df5-946c-c190a56be5fe",
+      "defenderName": "Web Application should only be accessible over HTTPS",
+      "defenderSeverity": "High",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/a4af4a39-4135-47fb-b175-47fbdf85311d",
+      "policyDisplayName": "App Service apps should only be accessible over HTTPS"
+    },
+    {
+      "rule": "A1",
+      "appKind": "function",
+      "assessmentKey": "cb0acdc6-0846-fd48-debe-9905af151b6d",
+      "defenderName": "Function App should only be accessible over HTTPS",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/6d555dd1-86f2-4f1c-8ed7-5abae7c6cbab",
+      "policyDisplayName": "Function apps should only be accessible over HTTPS"
+    },
+    {
+      "rule": "A2",
+      "appKind": "web",
+      "assessmentKey": "2a54c352-7ca4-4bae-ad46-47ecd9595bd2",
+      "defenderName": "TLS should be updated to the latest version for web apps",
+      "defenderSeverity": "High",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/f0e6e85b-9b9f-4a4b-b67b-f730d42f1b0b",
+      "policyDisplayName": "App Service apps should use the latest TLS version",
+      "azopsName": "Web app should use TLS 1.2 or newer"
+    },
+    {
+      "rule": "A2",
+      "appKind": "function",
+      "assessmentKey": "15be5f3c-e0a4-c0fa-fbff-8e50339b4b22",
+      "defenderName": "TLS should be updated to the latest version for function apps",
+      "defenderSeverity": "High",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/f9d614c5-c173-4d56-95a7-b4437057d193",
+      "policyDisplayName": "Function apps should use the latest TLS version",
+      "azopsName": "Function app should use TLS 1.2 or newer"
+    },
+    {
+      "rule": "A3",
+      "appKind": "web",
+      "assessmentKey": "19beaa2a-a126-b4dd-6d35-617f6cc83fca",
+      "defenderName": "FTPS should be required in web apps",
+      "defenderSeverity": "High",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/4d24b6d4-5e53-4a4f-a7f4-618fa573ee4b",
+      "policyDisplayName": "App Service apps should require FTPS only"
+    },
+    {
+      "rule": "A3",
+      "appKind": "function",
+      "assessmentKey": "972a6579-f38f-c0b9-1b4b-a5bbeba3ab5b",
+      "defenderName": "FTPS should be required in function apps",
+      "defenderSeverity": "High",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/399b2637-a50f-4f95-96f8-3a145476eb15",
+      "policyDisplayName": "Function apps should require FTPS only"
+    },
+    {
+      "rule": "A4",
+      "appKind": "web",
+      "assessmentKey": "64b8637e-4e1d-76a9-0fc9-c1e487a97ed8",
+      "defenderName": "Remote debugging should be turned off for Web Applications",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/cb510bfd-1cba-4d9f-a230-cb0976f4bb71",
+      "policyDisplayName": "App Service apps should have remote debugging turned off"
+    },
+    {
+      "rule": "A4",
+      "appKind": "function",
+      "assessmentKey": "093c685b-56dd-13a3-8ed5-887a001837a2",
+      "defenderName": "Remote debugging should be turned off for Function App",
+      "defenderSeverity": "Low",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/0e60b895-3786-45da-8377-9c6b4b6ac5f9",
+      "policyDisplayName": "Function apps should have remote debugging turned off"
+    },
+    {
+      "rule": "A5",
+      "appKind": "web",
+      "assessmentKey": "4a3d7cd3-f17c-637a-1ffc-614a01dd03cf",
+      "defenderName": "Managed identity should be enabled on web apps",
+      "defenderSeverity": "High",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/2b9ad585-36bc-4615-b300-fd4435808332",
+      "policyDisplayName": "App Service apps should use managed identity"
+    },
+    {
+      "rule": "A5",
+      "appKind": "function",
+      "assessmentKey": "23aa9cbe-c2fb-6a2f-6c97-885a6d48c4d1",
+      "defenderName": "Managed identity should be enabled on function apps",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/0da106f2-4ca3-48e8-bc85-c638fe6aea8f",
+      "policyDisplayName": "Function apps should use managed identity"
+    },
+    {
+      "rule": "Q1",
+      "assessmentKey": "22e93e92-4a31-b4cd-d640-3ef908430aa6",
+      "defenderName": "Public network access on Azure SQL Database should be disabled",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/1b8ca024-1d5c-4dec-8995-b1a932b41780",
+      "policyDisplayName": "Public network access on Azure SQL Database should be disabled",
+      "contradictionChecked": true
+    },
+    {
+      "rule": "Q3a",
+      "assessmentKey": "f0553104-cfdb-65e6-759c-002812e38500",
+      "defenderName": "SQL servers should have an Azure Active Directory administrator provisioned",
+      "defenderSeverity": "High",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/1f314764-cb73-4fc9-b863-8eca98ac36e9",
+      "policyDisplayName": "An Azure Active Directory administrator should be provisioned for SQL servers"
+    },
+    {
+      "rule": "Q4",
+      "assessmentKey": "8e9a37b9-2828-4c8f-a24e-7b0ab0e89c78",
+      "defenderName": "Azure SQL Database should be running TLS version 1.2 or newer",
+      "defenderSeverity": "Medium",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/32e6bbec-16b6-44c2-be37-c5b672d103cf",
+      "policyDisplayName": "Azure SQL Database should be running TLS version 1.2 or newer"
+    },
+    {
+      "rule": "Q5",
+      "assessmentKey": "94208a8b-16e8-4e5b-abbd-4e81c9d02bee",
+      "defenderName": "Auditing on SQL server should be enabled",
+      "defenderSeverity": "Low",
+      "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/a6fb4358-5bf4-4ad7-ba82-2cd2f41ce5e9",
+      "policyDisplayName": "Auditing on SQL server should be enabled"
+    }
+  ]
+}

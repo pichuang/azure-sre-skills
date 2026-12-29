@@ -1,0 +1,15 @@
+// Resource Graph. Microsoft Defender for Cloud alerts that name the resource by its Azure resource ID and
+// started in the period, both ends included. An alert without a start time is kept. An alert that names the
+// resource in another way is not matched, so zero rows does not mean there is no alert about the resource.
+// One alert can come back once per matching identifier; azops counts it once, by id.
+// resourceId is the identifier the row matched: azops checks it on every row and never prints it.
+// params: id (lowercase string literal), start, end (datetime literals)
+securityresources
+| where type =~ 'microsoft.security/locations/alerts'
+| extend startedAt = todatetime(properties.StartTimeUtc)
+| where isnull(startedAt) or (startedAt >= {{start}} and startedAt <= {{end}})
+| mv-expand identifier = properties.ResourceIdentifiers
+| where tostring(identifier.Type) =~ 'AzureResource' and tolower(tostring(identifier.AzureResourceId)) == {{id}}
+| project id, resourceId = tolower(tostring(identifier.AzureResourceId)), displayName = tostring(properties.AlertDisplayName), severity = tostring(properties.Severity),
+          status = tostring(properties.Status), startTime = tostring(properties.StartTimeUtc)
+| order by id asc

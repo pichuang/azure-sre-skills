@@ -204,7 +204,10 @@ internal static class NameResolver
         {
             var total = (int)Math.Min(int.MaxValue, Math.Max(page.TotalRecords, partial.Length));
             return (null, new(Ambiguous, scope.Complete ? "PartialOnly" : "ScopeIncomplete", $"{gap}No resource is named exactly '{input}' in {searched}. " +
-                $"{total} resource name{(total == 1 ? " contains" : "s contain")} it (partial match). A partial match is never used on its own. Choose one.",
+                $"{total} resource name{(total == 1 ? " contains" : "s contain")} it (partial match). " +
+                // A child resource is named with its parent in front, so its own name alone is never an exact match.
+                (partial.Any(c => c.Name.EndsWith("/" + input, StringComparison.OrdinalIgnoreCase)) ? $"A child resource is named <parent>/{input}, so its own name alone is not an exact match. " : "") +
+                "A partial match is never used on its own. Choose one.",
                 partial.OrderBy(c => PartialRank(input, c)).Take(MaxCandidates).ToArray(), total, scope));
         }
         return (null, new(NotFound, scope.Complete ? null : "ScopeIncomplete", $"{gap}'{input}' was not found in {searched}. The name may be misspelled, you may lack read access, " +

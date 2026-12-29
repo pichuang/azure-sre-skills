@@ -1,0 +1,15 @@
+// Resource Graph. Microsoft Defender for Cloud assessments whose target is the resource, one row each.
+// Zero rows does not prove there is none: Resource Graph leaves out what the sign-in can't read.
+// resourceId is the resource the row matched: azops checks it on every row and never prints it.
+// Only named fields are read. Ordered by id so that pages are stable; nothing here shortens the result.
+// params: id (lowercase string literal)
+securityresources
+| where type =~ 'microsoft.security/assessments'
+| where tolower(tostring(properties.resourceDetails.Id)) == {{id}}
+| project id, resourceId = tolower(tostring(properties.resourceDetails.Id)), key = name, displayName = tostring(properties.displayName),
+          statusCode = tostring(properties.status.code), statusCause = tostring(properties.status.cause),
+          severity = tostring(properties.metadata.severity), riskLevel = tostring(properties.risk.level),
+          firstEvaluated = tostring(properties.status.firstEvaluationDate),
+          statusChanged = tostring(properties.status.statusChangeDate),
+          policyDefinitionId = tolower(tostring(properties.metadata.policyDefinitionId))
+| order by id asc

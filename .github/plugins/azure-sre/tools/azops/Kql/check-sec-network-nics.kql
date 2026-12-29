@@ -1,0 +1,30 @@
+// Resource Graph. Network interfaces by ID, one row for each IP configuration, with the fields the setting checks
+// read and nothing else. The private address is used to compare with the destination of NSG rules and is never
+// printed. Of the load balancer and application gateway references only the numbers are returned.
+// A count is 0 when the IP configuration has no such field, and the length when the field is a list. When the field
+// is there and is not a list, array_length gives null, and azops reads null as "not known", never as 0.
+// ipConfigurationCount is the length of the list in Azure: azops compares it with the rows it got. The ID and the
+// type of each IP configuration are returned so that azops can check that the row belongs to the network interface
+// and can compare the ID with the one a public IP names; the ID is never printed. The rows are ordered by the ID of
+// the network interface and then by the ID of the IP configuration, so that no two rows have the same place.
+// params: ids (lowercase string literals, separated by commas)
+resources
+| where type =~ 'microsoft.network/networkinterfaces'
+| where tolower(id) in ({{ids}})
+| extend ipConfigurationCount = array_length(properties.ipConfigurations)
+| extend items = iff(ipConfigurationCount > 0, properties.ipConfigurations, dynamic([null]))
+| mv-expand item = items limit 400
+| project id, type = tolower(type), ipConfigurationCount,
+          enableIPForwarding = properties.enableIPForwarding,
+          nsgId = properties.networkSecurityGroup.id,
+          ipConfigurationName = item.name,
+          ipConfigurationId = item.id,
+          itemType = item.type,
+          addressVersion = item.properties.privateIPAddressVersion,
+          privateAddress = item.properties.privateIPAddress,
+          subnetId = item.properties.subnet.id,
+          publicIpId = item.properties.publicIPAddress.id,
+          loadBalancerPoolCount = iff(isnull(item.properties.loadBalancerBackendAddressPools), 0, array_length(item.properties.loadBalancerBackendAddressPools)),
+          inboundNatRuleCount = iff(isnull(item.properties.loadBalancerInboundNatRules), 0, array_length(item.properties.loadBalancerInboundNatRules)),
+          gatewayPoolCount = iff(isnull(item.properties.applicationGatewayBackendAddressPools), 0, array_length(item.properties.applicationGatewayBackendAddressPools))
+| order by id asc, tostring(ipConfigurationId) asc

@@ -153,7 +153,7 @@ public partial class RepoChecksTests
     public void U2TheCapabilityIdIsTheSameEverywhere()
     {
         if (Root is null) return;
-        Assert.Equal("azure-sre-preview-6", TriageArgs.Capability);
+        Assert.Equal("azure-sre-preview-7", TriageArgs.Capability);
         string[] files = [Path.Combine(Plugin, "skills", "az-conn", "SKILL.md"), Path.Combine(Plugin, "skills", "az-check", "SKILL.md"),
             Path.Combine(Plugin, "skills", "az-run", "SKILL.md"), Path.Combine(Plugin, "skills", "az-help", "SKILL.md"),
             Path.Combine(Plugin, "tools", "azops", "README.md"), Path.Combine(Root, ".github", "workflows", "ci.yml"),

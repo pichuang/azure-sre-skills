@@ -119,6 +119,11 @@ internal interface IAzureReader
     /// query covers. Results without an explicit subscription list are then incomplete.
     /// </summary>
     bool GraphScopeLimited { get; }
+    /// <summary>
+    /// The reads of the security part of check, which have their own request settings. Null for a reader that has
+    /// none; check then prints no security part.
+    /// </summary>
+    ISecurityReader? Security => null;
 }
 
 internal sealed partial class AzureOperations : IAzureReader
@@ -198,6 +203,8 @@ internal sealed class SignedInReader(IAzureReader inner, Func<Task> signIn) : IA
 {
     private readonly Lazy<Task> ready = new(signIn);
     public bool GraphScopeLimited => inner.GraphScopeLimited;
+    // The security reads start after the health reads, so the sign-in was already checked.
+    public ISecurityReader? Security => inner.Security;
 
     private async Task<T> AfterSignIn<T>(Func<Task<T>> read)
     {
@@ -261,6 +268,8 @@ internal sealed record TriageReport(string Command, string Status, string Verdic
     public NameIssue? Issue { get; init; }
     public object? Details { get; init; }
     public TriageTiming? Timing { get; init; }
+    /// <summary>check only. Added after everything above is final; nothing above depends on it.</summary>
+    public SecurityReport? Security { get; init; }
     [JsonIgnore] public int ExitCode { get; init; }
 }
 
@@ -282,6 +291,9 @@ internal sealed record TriageArgs(string Command, string[] Positional, bool Json
                State of one resource: whether Resource Graph has a row for it, provisioning state,
                Resource Health (24h), changes and alerts (7d), diagnostic settings. window overrides both periods.
                Every source is read at the same time; without a row, the rest is listed and is not evidence.
+               Then a Security part is added from read-only security sources: Defender for Cloud assessments
+               and alerts, Azure Policy states and role assignments at or above the resource. It takes at
+               most 30 s more and never changes the conclusion, the status or the exit code above it.
           run <VM resource ID or name>[,...] (--script "<text>" | --file <path>)
                Preview only: targets, script size and hash, risks and expected time. It never runs anything.
           preview-capability   Prints the capability ID of these commands, for callers that must not use an older build.
@@ -299,7 +311,7 @@ internal sealed record TriageArgs(string Command, string[] Positional, bool Json
         """;
 
     /// <summary>Printed by "azops preview-capability". Callers compare it exactly; raise it when the output contract changes.</summary>
-    public const string Capability = "azure-sre-preview-6";
+    public const string Capability = "azure-sre-preview-7";
     public const string CapabilityCommand = "preview-capability";
 
     public static bool Handles(string[] args) => args.Length > 0 && args[0] is "conn" or "check" or "run" or CapabilityCommand;
@@ -389,6 +401,17 @@ internal sealed class TriageContext(IAzureReader azure, TriageArgs args, DateTim
     public CancellationToken Deadline => deadline;
     public bool DeadlineHit => Volatile.Read(ref deadlineHits) > 0;
     public Func<NameIssue, Candidate?>? Choose => choose;
+    public CancellationToken UserCancel => userCancel;
+
+    // For the security part of check, which starts after the health report is final and has its own time budget.
+    /// <summary>Time that only moves forward, as the host counts it.</summary>
+    public Func<TimeSpan> Elapsed { get; init; } = () => Stopwatch.GetElapsedTime(0);
+    /// <summary>The reading of Elapsed at which the command's time limit ends. Null when no limit is known.</summary>
+    public TimeSpan? DeadlineAt { get; init; }
+    public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
+    public Action<CancellationTokenSource, TimeSpan> StartSecurityBudget { get; init; } = (source, time) => source.CancelAfter(time);
+    /// <summary>What is left of the command's time limit.</summary>
+    public TimeSpan TimeLeft() => DeadlineAt is { } end ? end - Elapsed() : TimeSpan.MaxValue;
 
     /// <summary>Runs one source. A failure or the time limit becomes a status, never an empty result.</summary>
     public async Task<Outcome<T>> CaptureAsync<T>(Func<CancellationToken, Task<T>> action) where T : class
@@ -549,6 +572,7 @@ internal static class Triage
         onParsed?.Invoke(parsed);
         var watch = Stopwatch.StartNew();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        var deadlineAt = host.Elapsed() + parsed.Timeout;
         host.StartDeadline(deadline, parsed.Timeout);
         using var auth = await host.Authenticate(Cli.ForSignIn(parsed.Subscription, parsed.Json, parsed.Timeout), deadline.Token);
         var credential = new CommandCredential(auth.Credential, AuthMode.Cli, cancel, host.CliSignIn, parsed.Subscription, host.Delay);
@@ -561,7 +585,10 @@ internal static class Triage
         // The prompt is for a person at a terminal: never when the output goes anywhere else.
         var interactive = !parsed.Json && ReferenceEquals(writer, Console.Out) && !Console.IsInputRedirected && !Console.IsOutputRedirected;
         var context = new TriageContext(azure, parsed, host.Now(), deadline.Token,
-            interactive ? issue => TriageOutput.Prompt(writer, Console.In, issue) : null, cancel);
+            interactive ? issue => TriageOutput.Prompt(writer, Console.In, issue) : null, cancel)
+        {
+            Elapsed = host.Elapsed, DeadlineAt = deadlineAt, Clock = host.Now, StartSecurityBudget = host.StartSecurityBudget
+        };
         try
         {
             var report = await DispatchAsync(context);
@@ -610,7 +637,9 @@ internal static class Triage
         {
             Issue = issue,
             NextSteps = issue.Code == NameResolver.Ambiguous
-                ? [.. OnlyCandidate(command, issue), retry ?? $"Choose one candidate and run again with its resource ID: azops {command} '<resource-id>'"]
+                ? [.. OnlyCandidate(command, issue), retry ?? $"Choose one candidate and run again with its resource ID: azops {command} '<resource-id>'",
+                   .. issue.Candidates.Any(c => NameResolver.Validate(c.Id, new NameFilter()) is not null)
+                       ? new[] { "A candidate whose name has a space, or another character outside letters, digits and . _ - ( ), can't be given to this preview, by name or by resource ID." } : []]
                 : issue.Code == NameResolver.NotFound
                     ? [.. issue.Similar is { Length: > 0 } similar
                            ? new[] { $"These names are only similar to what you typed, and none was used: {string.Join(", ", similar.Select(s => s.Name))}. If you mean one of them, give its full name or resource ID." }
@@ -649,7 +678,9 @@ internal static class TriageOutput
         foreach (var r in report.Resolved.Where(r => r.InputKind == "Name"))
             writer.WriteLine($"Resolved name {Safe(r.Input)} ({r.Match} match): {Safe(r.ResourceId)} | type {Safe(r.Type ?? "-")} | " +
                 $"resource group {Safe(r.ResourceGroup ?? "-")} | subscription {Safe(r.SubscriptionId ?? "-")}");
-        Section(writer, "Conclusion", [report.Answer, .. report.Conclusion], bullets: false);
+        // The security line comes right after the answer of the health part, so that "no problem found" is not read
+        // as covering security. It is printed with the conclusion and is not part of the health report.
+        Section(writer, "Conclusion", [report.Answer, .. report.Security is { } s ? SecurityOutput.Conclusion(s) : [], .. report.Conclusion], bullets: false);
         if (report.Issue is { Candidates.Length: > 0 } issue)
         {
             writer.WriteLine($"\nCandidates (showing {issue.Candidates.Length} of {issue.TotalCandidates})");
@@ -669,7 +700,13 @@ internal static class TriageOutput
                 writer.WriteLine($"  - {Safe(source.Source)}: {source.Status}. {Safe(source.Detail)}");
         }
         Section(writer, "Still unknown", report.Unknown);
-        Section(writer, "Next steps", report.NextSteps);
+        if (report.Security is { } security)
+        {
+            writer.WriteLine("\nSecurity");
+            foreach (var line in SecurityOutput.Lines(security))
+                writer.WriteLine($"  {Safe(line)}");
+        }
+        Section(writer, "Next steps", [.. report.NextSteps, .. report.Security is { } sec ? SecurityOutput.NextSteps(sec) : []]);
         if (report.Timing is { } timing)
             writer.WriteLine(FormattableString.Invariant(
                 $"\nTotal time\n  {timing.ElapsedSeconds:0.0} s (time limit {timing.TimeLimitSeconds:0} s{(timing.DeadlineHit ? ", reached" : "")})"));

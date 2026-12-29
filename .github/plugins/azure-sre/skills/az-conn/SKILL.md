@@ -32,9 +32,10 @@ Example: `azops conn '10.0.1.4' '10.0.2.5' '443' '2h'`. `--rg '<resource-group>'
 
 When you report the result:
 
-- State the protocol and port of each record as azops printed them. If the user gave no protocol, say the search covered any protocol (不限協定); don't turn a UDP or ICMP record into an answer about TCP.
+- State the protocol and port of each record as azops printed them. If the user gave no protocol, say the search of the logs covered any protocol (不限協定); that is the scope of the past records only, not of a current block by an NSG rule, which is TCP; don't turn a UDP or ICMP record into an answer about TCP.
 - If the user named a protocol, you must have passed `--proto`. azops then answers from records of that protocol only. When it says it can't tell, the answer is 無法判斷 for that protocol, even if records for another protocol are listed.
 - A firewall record means that this firewall saw this pair of addresses. It doesn't show that the traffic came from this NIC or took this path, because another network can use the same private addresses. Say "防火牆 X 記錄到這組位址"; don't say the record belongs to the NIC or the path.
+- When the first line starts with `The current rules would block` or `The current route would drop`, start your answer with that: 目前的規則會擋 (or 目前的路由會丟棄), with the rule or route azops names. Keep the scope of that sentence as printed. A block by an NSG rule is always printed with `protocol TCP` and the port, because NSG rules are evaluated for TCP only: say TCP, also when the user named no protocol, and never widen it to 不限協定 or to other ports. A drop by a route keeps the scope of the question, because a route doesn't depend on the port or the protocol. When the sentence gives more than one reason (a route that drops it, then `NSG rules also deny it, for TCP to destination port ...`, or the NSG rules of both ends), pass on every one of them, each with its own scope, in the order azops printed: the route first, for the scope of the question, then the NSG rules for TCP and the port. Don't keep only one of them. It is the state when azops read it, not a record. The second sentence is what the logs say about the period, from the part after `About the past:`. Never say that traffic was blocked in the past because the current rules would block it. A current state of `NoBlockInEvaluatedLayers` only says that the layers azops evaluated don't block; never say that the connection works.
 - The first line under `Conclusion` is the answer, in the text output and as `answer` in JSON. azops prints a `Source` line and a `Destination` line right after it, before its other points (the first two items of `conclusion` in JSON): the NIC and its VM, each with its name, type, full resource ID, resource group, and subscription, whether the user gave an address or a name. Put them on the lines right after your first sentence. When a line says an end was not matched to a NIC, say that and give no resource ID for it.
 - A Traffic Analytics record decides only when azops tied it to one of the two NICs and to a flow log that targets it. Lines that start with `[does not decide` are for reference.
 - Traffic Analytics times are the bounds of processing intervals, not the times of the packets. Say so when you quote them.
@@ -108,7 +109,7 @@ In PowerShell, print the exit code on the next line:
 & '<full path to azops.exe>' preview-capability; "exit code $LASTEXITCODE"
 ```
 
-Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-6`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
+Use the candidate only when the exit code is 0 and the output is exactly `azure-sre-preview-7`. Any other output or exit code means an older or different build, even when `--help` works: an older preview build prints script text and gives different answers. Don't use it.
 
 If no candidate passes, tell the user which copies you tried and what each printed. A copy in the plugin folder is tried first, and when it is missing or fails the check the copy on `PATH` is tried next, so an older build in the plugin folder doesn't hide a newer installed copy. Then give the user these two ways to get azops, in this order. Give the commands only: don't run them yourself.
 
@@ -129,6 +130,10 @@ If no candidate passes, tell the user which copies you tried and what each print
 
 Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.
 
+A command that your client refused to run is not a copy that failed the check. When the capability check or azops itself is refused (a permission request that was denied, or that nobody could answer in a non-interactive session), say that the client didn't allow the command, quote its message, and tell the user to allow `azops` in the client's permission settings. In GitHub Copilot CLI's non-interactive mode a resource ID that starts with `/` is also checked as a file path: giving the resource by name avoids that, and the repository's README has the option for a full ID and what it removes. Don't tell the user to allow all paths or all tools yourself. Don't give the install commands for that: installing azops again changes nothing.
+
+When the user has already installed azops in this conversation and the check still fails, don't give the same install commands again. Say what the copy printed and what this skill expects. A different ID means the plugin and azops are different versions: the user updates the one that is behind (`copilot plugin update azure-sre@pichuang` for the plugin), or builds from source when no release has a matching azops yet. The same ID from a copy that wasn't used means another copy was tried first; name it.
+
 ## Read the result
 
 Run azops once, in text mode, with a tool time limit of at least 180 seconds. In bash, run it as a command on its own: don't add `; echo`, `&&`, a pipe, or a redirect to it. Your tool reports the exit code, and a command with a second part needs a second approval. It uses the current Azure CLI sign-in and needs no profile. Don't sign in, switch tenants, or change the default subscription.
@@ -137,7 +142,7 @@ The exit code says how the run went. The report says what was found. Read both.
 
 | Exit code | Meaning | What to do |
 | --- | --- | --- |
-| 0 | Every planned source finished. | Answer from the report. The verdict can still be inconclusive or unhealthy. |
+| 0 | Every planned source finished. For `/az-check`, that means the health sources; the security part has its own status on the first line under `Security`. | Answer from the report. The verdict can still be inconclusive or unhealthy. |
 | 1 | The run is incomplete: a source failed, was cut short, was skipped, or the time limit passed; or azops got no token and couldn't tell why, as when it couldn't read the sign-in state. | If a report was printed, answer from it first, then say which sources are missing. If only an error was printed and its first line starts with `FAILED:`, follow the `FAILED:` rule below. If the time limit passed before azops found the resources to query, only an error is printed: quote it and stop. |
 | 2 | No result for what was asked: bad input, a resource ID and subscription that disagree, a name that needs a choice or wasn't found, a sign-in the Azure CLI says is missing or expired or a credential that can't be used, the resource to check wasn't found or can't be read, or `run` found none of the VMs that were named. | If a report was printed, answer from it. If only an error was printed and its first line starts with `FAILED:`, follow the `FAILED:` rule below. Otherwise the input was wrong: quote the error and explain the format. |
 

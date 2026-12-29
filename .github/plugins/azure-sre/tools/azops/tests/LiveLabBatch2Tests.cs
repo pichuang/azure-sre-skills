@@ -280,7 +280,7 @@ public partial class TriageTests
         Assert.DoesNotContain("Who has access changed", line);
         // What was not checked above the resource is part of the line about child resources, not a line of its own.
         Assert.Contains(report.Unknown, u => u == "Changes to child resources (for example VM extensions) were not checked. " +
-            "Role assignments made on the resource group, the subscription or a management group also apply to this resource, and they were not checked either.");
+            "Role assignments made on the resource group, the subscription or a management group also apply to this resource, and this part did not check changes to them either.");
         Assert.Single(report.Unknown, u => u.Contains("ole assignments", StringComparison.Ordinal));
         // They are child resources, so they stay out of the resource's own operation count.
         Assert.Contains("0 Activity Log operation(s) with an operation ID", ChangesLine(report));
@@ -307,7 +307,7 @@ public partial class TriageTests
         var report = ResourceCheck.Evaluate(Check() with { Children = true }, false);
         var line = Assert.Single(report.Unknown, u => u.Contains("ole assignments", StringComparison.Ordinal));
         Assert.StartsWith("With --children the change period is at most 1 day", line);
-        Assert.EndsWith("Role assignments made on the resource group, the subscription or a management group also apply to this resource, and they were not checked.", line);
+        Assert.EndsWith("Role assignments made on the resource group, the subscription or a management group also apply to this resource, and this part did not check changes to them.", line);
     }
 
     private static string[] RefusedByPolicy(int n) =>
@@ -344,7 +344,7 @@ public partial class TriageTests
         var report = CheckActivity(Act("Microsoft.Authorization/policies/deny/action", "Failed", "p8", "c8", "2026-12-05T04:00:00Z", category: "Policy"));
         Assert.Contains("but: 1 Activity Log row(s) of the Policy category have the status Failed in the last 7d, the latest Microsoft.Authorization/policies/deny/action at 2026-12-05 12:00:00; " + PolicyNote, report.Answer);
         Assert.DoesNotContain("operation(s) failed", report.Answer);
-        Assert.DoesNotContain("No problem found", report.Answer);
+        Assert.DoesNotContain("No availability or operations problem found", report.Answer);
         var details = (CheckDetails)report.Details!;
         Assert.Equal((0, 1), (details.FailedOperations, details.FailedPolicyRows));
         // A Policy row that did not fail is no finding.

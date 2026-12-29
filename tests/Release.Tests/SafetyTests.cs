@@ -193,7 +193,7 @@ public abstract class SafetyScenarios(string installer) : ScenarioBase(installer
         // No usable VERSION: the tag is recorded instead.
         foreach (var blank in new[] { "\n", "", "  \t\r\n0.9.9\n" })
         {
-            var version = $"9.5.{Tag(i) * 10 + n++}";
+            var version = $"9.5.{Tag(i) * 100 + n++}";
             release.AddRelease(version, i.AssetFor(i.DefaultRid), Archive(i, ("VERSION", blank)));
             Expect(i.Run(c, "--version", version), i, c, 0, $"Installed azops v{version}");
             Assert.Equal("v" + version, MarkerVersion(c));
@@ -203,13 +203,13 @@ public abstract class SafetyScenarios(string installer) : ScenarioBase(installer
         // A release can be named with a prerelease part, build metadata, or both, as Semantic Versioning writes them.
         foreach (var suffix in new[] { "-rc.1", "+build.5", "-rc.1+build.5", "-rc-2.x+b-1.c" })
         {
-            var named = $"9.5.{Tag(i) * 10 + n++}{suffix}";
+            var named = $"9.5.{Tag(i) * 100 + n++}{suffix}";
             release.AddRelease(named, i.AssetFor(i.DefaultRid), Archive(i, ("VERSION", $"7.7.{n}\n")));
             Expect(i.Run(c, "--version", named), i, c, 0, $"Downloading {i.AssetFor(i.DefaultRid)} (v{named})", $" 7.7.{n} (");
         }
         Expect(i.Run(c, "--uninstall"), i, c, 0, "Removed {dir}");
         // Surrounding spaces and a carriage return don't matter.
-        var padded = $"9.5.{Tag(i) * 10 + n++}";
+        var padded = $"9.5.{Tag(i) * 100 + n++}";
         release.AddRelease(padded, i.AssetFor(i.DefaultRid), Archive(i, ("VERSION", " 1.2.3-rc.1+build \r\n")));
         Expect(i.Run(c, "--version", padded), i, c, 0, "Installed azops 1.2.3-rc.1+build");
         Expect(i.Run(c, "--version", "0.4.0"), i, c, 0, "Upgraded azops 1.2.3-rc.1+build -> 0.4.0");
@@ -217,7 +217,7 @@ public abstract class SafetyScenarios(string installer) : ScenarioBase(installer
         // A VERSION that isn't a version: the archive is refused and the installed version stays.
         foreach (var bad in new[] { "1.0 beta\n", "version=1\n", "\u001b[31m1.0\n", "-1\n", "1.0;rm\n" })
         {
-            var version = $"9.5.{Tag(i) * 10 + n++}";
+            var version = $"9.5.{Tag(i) * 100 + n++}";
             release.AddRelease(version, i.AssetFor(i.DefaultRid), Archive(i, ("VERSION", bad)));
             Expect(i.Run(c, "--version", version), i, c, 1, "azops-install: error: {asset} has a VERSION file that isn't a version; not installing");
             Assert.Equal("0.4.0", MarkerVersion(c));
@@ -227,6 +227,9 @@ public abstract class SafetyScenarios(string installer) : ScenarioBase(installer
         Expect(i.Run(c), i, c, 0, "Upgraded azops 0.4.0 -> 0.5.0");
         Expect(i.Run(c, "--uninstall"), i, c, 0, "Removed {dir}");
         Assert.False(Directory.Exists(c.InstallDir));
+        // The classes of the installers publish into one folder at the same time, and two of them use one asset name.
+        // Each has 100 numbers of its own (9.5.100, 9.5.200, 9.5.300), so no release of one is replaced by another's.
+        Assert.InRange(n, 1, 100);
     }
 
     // Only a marker file that this installer wrote proves that it created the folder. Anything else
