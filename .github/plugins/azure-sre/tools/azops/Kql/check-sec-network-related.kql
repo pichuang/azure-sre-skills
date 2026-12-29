@@ -1,0 +1,39 @@
+// Resource Graph. Virtual networks, public IP addresses and network security groups by ID, with the fields the
+// setting checks read and nothing else. A virtual network gives one row for each subnet (its ID and the ID of its
+// NSG), an NSG one row for each of its own security rules, a public IP one row. itemCount is the length of the
+// list in Azure: azops compares it with the rows it got. It is null when the resource has no such list, and 0 when
+// the list is empty; either way there is one row whose item fields are null. The ID, name and type of each item are
+// returned so that azops can check that the row belongs to the resource it came with. The rows are ordered by the ID
+// of the resource and then by the ID of the item, so that no two rows have the same place. The address prefixes of a rule are used to compare and are never printed; the rule's description is not read.
+// params: ids (lowercase string literals, separated by commas)
+resources
+| where type in~ ('microsoft.network/virtualnetworks', 'microsoft.network/networksecuritygroups', 'microsoft.network/publicipaddresses')
+| where tolower(id) in ({{ids}})
+| extend items = case(type =~ 'microsoft.network/virtualnetworks', properties.subnets,
+                      type =~ 'microsoft.network/networksecuritygroups', properties.securityRules, dynamic(null))
+| extend itemCount = array_length(items)
+| extend items = iff(itemCount > 0, items, dynamic([null]))
+| mv-expand item = items limit 400
+| project id, type = tolower(type), itemCount,
+          skuName = sku.name,
+          ipConfigurationId = properties.ipConfiguration.id,
+          itemId = item.id,
+          itemName = item.name,
+          itemType = item.type,
+          subnetNsgId = item.properties.networkSecurityGroup.id,
+          ruleName = item.name,
+          rulePriority = item.properties.priority,
+          ruleDirection = item.properties.direction,
+          ruleAccess = item.properties.access,
+          ruleProtocol = item.properties.protocol,
+          sourcePrefix = item.properties.sourceAddressPrefix,
+          sourcePrefixes = item.properties.sourceAddressPrefixes,
+          sourcePort = item.properties.sourcePortRange,
+          sourcePorts = item.properties.sourcePortRanges,
+          destinationPrefix = item.properties.destinationAddressPrefix,
+          destinationPrefixes = item.properties.destinationAddressPrefixes,
+          destinationPort = item.properties.destinationPortRange,
+          destinationPorts = item.properties.destinationPortRanges,
+          sourceGroupCount = array_length(item.properties.sourceApplicationSecurityGroups),
+          destinationGroupCount = array_length(item.properties.destinationApplicationSecurityGroups)
+| order by id asc, tostring(itemId) asc

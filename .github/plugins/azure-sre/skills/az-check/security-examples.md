@@ -6,7 +6,7 @@ Each example has two parts: what `azops check` prints for the security part, and
 
 ## Example 1: a VM with risk (synthetic data)
 
-Synthetic data: Defender returned 20 assessments for the resource (9 unhealthy: 2 High, 3 Medium, 4 Low; 8 healthy; 3 not applicable). 15 policy states, 2 of them not compliant. No alert matched the resource. 12 role assignments. Within one severity the items have the same risk level, so the newest status change comes first.
+Synthetic data: Defender returned 20 assessments for the resource (9 unhealthy: 2 High, 3 Medium, 4 Low; 8 healthy; 3 not applicable). 15 policy states, 2 of them not compliant. No alert matched the resource. 12 role assignments. The machine has one network interface with one IP configuration and a public IP; the NSG of its subnet has one rule, which denies everything, and the network interface has no NSG. Within one severity the items have the same risk level, so the newest status change comes first.
 
 ```text
 Conclusion (the two lines azops adds)
@@ -22,6 +22,10 @@ Security
   - Defender alerts: ZeroRows, 0 rows in 1 page. No data was returned; the cause can be a missing permission, data that does not exist yet or data that was removed, and azops can't tell which.
   - Policy states: Complete, 15 rows in 1 page.
   - Role assignments at or above this scope: Complete, 12 rows in 1 page.
+  - Settings of the resource (Resource Graph): Complete, 1 row in 1 page.
+  - Network interfaces (Resource Graph): Complete, 1 row in 1 page.
+  - Virtual networks, public IP addresses and NSGs that the network interfaces name (Resource Graph): Complete, 2 rows in 1 page.
+  - NSGs of the subnets (Resource Graph): Complete, 1 row in 1 page.
   - Assessment rows by status: Unhealthy 9, Healthy 8, NotApplicable 3, Unrecognized 0.
   - Policy state rows by value: NonCompliant 2, Compliant 13, Conflict 0, Exempt 0, Unknown 0, Error 0, Protected 0, Unrecognized 0. Only Compliant counts as compliant.
   - Subscription-level Defender plan settings that were read: 2 Standard, 1 Free, 0 not recognized. The plan for this resource type (VirtualMachines) is Standard. A plan setting is not evidence that assessments or alerts exist or can be read, and a setting on the resource itself can differ.
@@ -42,8 +46,12 @@ Security
      Defender verdict: Unhealthy; status last changed 2026-01-05 08:00:00; read 2026-01-15 10:00:00.
   Not listed: 6 items (Defender Low 4, policy state NonCompliant 2). The JSON output has every item; in the portal, filter Defender for Cloud recommendations and Policy compliance to this resource.
   Confirmed means the record or the setting is as stated and its severity is High or Critical. It does not mean an attack is possible.
+  Checked, none found
+  - The setting read this time does not meet the condition of V1 "Management ports should be closed on your virtual machines" (network interfaces in the machine's list (count) = 1; network interfaces that came back whole (count) = 1; IP configurations with a public IP attached directly (count) = 1; IP configuration and port entries (count) = 2; IP configuration and port entries where NSG settings show no allow (count) = 2; network interface "nic-1", IP configuration "ipconfig1" (IPv4), TCP 22 = NSG settings show no allow for any Internet source (subnet NSG: rule "deny-everything" denies it); network interface "nic-1", IP configuration "ipconfig1" (IPv4), TCP 3389 = NSG settings show no allow for any Internet source (subnet NSG: rule "deny-everything" denies it)). That is not Defender's verdict.
+  - The setting read this time does not meet the condition of V2 "All network ports should be restricted on network security groups associated to your virtual machine" (network interfaces in the machine's list (count) = 1; network interfaces that came back whole (count) = 1; IP configurations with a public IP attached directly (count) = 1; IP configuration and port entries (count) = 1; IP configuration and port entries where NSG settings show no allow (count) = 1; network interface "nic-1", IP configuration "ipconfig1" (IPv4), every TCP port = NSG settings show no allow for any Internet source (subnet NSG: rule "deny-everything" denies it)). That is not Defender's verdict.
+  - The setting read this time does not meet the condition of V4 "IP forwarding on your virtual machine should be disabled" (network interfaces in the machine's list (count) = 1; network interfaces that came back whole (count) = 1; network interfaces with enableIPForwarding = true (count) = 0; network interfaces with enableIPForwarding = false (count) = 1). That is not Defender's verdict.
   Not checked
-  - Settings of this resource type (azops has no setting checks for this type): NotSupported. azops has no check for this.
+  - Other ways in and other filters: Virtual Network Manager security admin rules, load balancer and application gateway front ends, Azure Firewall DNAT rules, routes, UDP, and scale sets. The NSG lines say what the NSG settings allow, never whether a connection can be made: NotRead. azops does not read this.
   - Group members, eligible (PIM) assignments and deny assignments: NotRead. azops does not read this.
   - A Defender plan set on the resource itself: NotRead. azops does not read this.
   Role assignments at or above this scope
@@ -59,6 +67,8 @@ How the numbers add up:
 - 9 items need confirmation = 7 Defender (3 Medium + 4 Low) + 2 policy states.
 - At most 5 items are listed: 2 High + 3 Medium. Not listed: 6 = 4 Low + 2 policy states. 11 items = 5 listed + 6 not listed.
 - 12 role assignments = 5 + 4 + 2 + 1 by scope = 4 + 3 + 5 by principal type.
+- 9 sources = the 5 general ones + 4 for the machine's network settings (its own row, its network interfaces, what they name, and the NSGs of the subnets). 1 returned no data (alerts).
+- V1, V2, and V4 are under `Checked, none found`, each with the counts it rests on. V5 has no line: it is for a Linux machine, and this one runs Windows.
 
 The 資安檢查 part of the answer:
 
@@ -66,7 +76,7 @@ The 資安檢查 part of the answer:
 >
 > 資安來源都讀完了這個登入身分看得到的回應（Complete），其中 1 個來源沒有回傳資料。這只說明讀取的情況，不代表查到什麼或沒查到什麼。
 >
-> 涵蓋範圍：Defender 評估 20 筆（不健康 9、健康 8、不適用 3）；原則狀態 15 筆（不合規 2、合規 13）；角色指派 12 筆；訂用帳戶層的 Defender 方案設定 3 筆，這類資源（VirtualMachines）的方案是 Standard。Defender 與 Policy 的資料不是即時的，每筆附有狀態上次改變的時間；這次是 2026-01-15 10:00:00 讀取。
+> 涵蓋範圍：Defender 評估 20 筆（不健康 9、健康 8、不適用 3）；原則狀態 15 筆（不合規 2、合規 13）；角色指派 12 筆；這台機器的設定、網路介面、網路介面指到的虛擬網路／公用 IP／NSG、子網路的 NSG 四項都讀完了（Complete）；訂用帳戶層的 Defender 方案設定 3 筆，這類資源（VirtualMachines）的方案是 Standard。Defender 與 Policy 的資料不是即時的，每筆附有狀態上次改變的時間；這次是 2026-01-15 10:00:00 讀取。
 >
 > Defender 告警：沒有回傳以 Azure 資源 ID 比對得到此資源的告警紀錄（期間 7 天）。這不代表沒有與此資源有關的告警。
 >
@@ -83,8 +93,15 @@ The 資安檢查 part of the answer:
 >
 > 「確認」是指紀錄如上所述，而且嚴重度是 High 或 Critical；不代表可以被攻擊。
 >
+> 已檢查未發現（這些是 azops 這次讀到的設定，不是 Defender 的判定）
+> - V1「Management ports should be closed on your virtual machines」：清單上的網路介面 1 張，完整讀到 1 張；直接掛公用 IP 的 IP 設定 1 個。網路介面「nic-1」的 IP 設定「ipconfig1」（IPv4）：TCP 22 與 TCP 3389 在 NSG 設定上未見允許任何網際網路來源（子網路 NSG 的規則「deny-everything」拒絕）。
+> - V2「All network ports should be restricted on network security groups associated to your virtual machine」：同一個 IP 設定的所有 TCP 連接埠，NSG 設定上未見允許任何網際網路來源（子網路 NSG 的規則「deny-everything」拒絕）。
+> - V4「IP forwarding on your virtual machine should be disabled」：enableIPForwarding 為 true 的網路介面 0 張（清單 1 張，完整讀到 1 張）。
+>
+> 這幾行只說 NSG 設定允許什麼，不代表連得到或連不到。
+>
 > 未檢查
-> - 這類資源的設定：azops 對這個資源類型沒有設定檢查（NotSupported）。
+> - 其他進入路徑與其他過濾：Virtual Network Manager 的安全性管理規則、負載平衡器與應用程式閘道的前端、Azure Firewall 的 DNAT 規則、路由、UDP、擴展集，azops 都不讀（NotRead）。
 > - 群組成員、PIM 的合格指派、deny assignment：azops 不讀（NotRead）。
 > - 資源本身的 Defender 方案設定：azops 不讀（NotRead）。
 >

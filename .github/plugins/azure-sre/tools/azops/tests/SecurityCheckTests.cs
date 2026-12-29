@@ -531,7 +531,7 @@ public class SecurityCheckTests
         // A hole of a report line takes these types only. A string, an object or any other type does not compile.
         var holes = typeof(SafeLine).GetMethods().Where(m => m.Name == "AppendFormatted").Select(m => m.GetParameters()[0].ParameterType)
             .Select(t => t.IsGenericParameter ? "enum" : (Nullable.GetUnderlyingType(t) ?? t).Name).Order(StringComparer.Ordinal).ToArray();
-        Assert.Equal(["DateTimeOffset", "DateTimeOffset", "Fixed", "Int32", "Int64", "SafeText", "TimeSpan", "enum"], holes);
+        Assert.Equal(["DateTimeOffset", "DateTimeOffset", "Fixed", "Int32", "Int64", "Piece", "SafeText", "TimeSpan", "enum"], holes);
         var generic = typeof(SafeLine).GetMethods().Single(m => m.IsGenericMethodDefinition).GetGenericArguments()[0];
         Assert.Contains(typeof(Enum), generic.GetGenericParameterConstraints());
         Assert.True(generic.GenericParameterAttributes.HasFlag(GenericParameterAttributes.NotNullableValueTypeConstraint));
@@ -559,8 +559,11 @@ public class SecurityCheckTests
         // value is a boolean, a number, a constant, or words of a list of the program: none takes a text that was read.
         Assert.Empty(typeof(SettingField).GetConstructors());
         var makers = typeof(SettingField).GetMethods(BindingFlags.Public | BindingFlags.Static);
-        Assert.Equal(["Count", "Flag", "Known", "Listed", "Missing", "Unknown", "Unread"], makers.Select(m => m.Name).Order(StringComparer.Ordinal));
-        Assert.All(makers, m => Assert.Equal(typeof(Fixed), m.GetParameters()[0].ParameterType));
+        Assert.Equal(["Built", "Count", "Flag", "Known", "Listed", "Missing", "Unknown", "Unread"], makers.Select(m => m.Name).Order(StringComparer.Ordinal));
+        // "Built" takes two lines that the compiler builds from constants of the program and from values that are already safe to print.
+        var built = Assert.Single(makers, m => m.Name == "Built");
+        Assert.All(built.GetParameters(), p => Assert.Equal(typeof(SafeLine), p.ParameterType));
+        Assert.All(makers.Where(m => m != built), m => Assert.Equal(typeof(Fixed), m.GetParameters()[0].ParameterType));
         Assert.All(makers, m => Assert.DoesNotContain(m.GetParameters(), p => p.ParameterType == typeof(string) || p.ParameterType == typeof(object) || p.ParameterType == typeof(JsonElement)));
         Assert.Contains(typeof(Finding), seen);
         Assert.Contains(typeof(SourceReport), seen);

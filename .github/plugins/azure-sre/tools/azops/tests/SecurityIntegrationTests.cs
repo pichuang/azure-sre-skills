@@ -57,8 +57,9 @@ public class SecurityIntegrationTests
         var run = await WithRisk().RunAsync();
         Assert.All(run.Requests, r => Assert.Equal(("https", "management.azure.com", 443), (r.Uri.Scheme, r.Uri.Host, r.Uri.Port)));
         var security = run.Requests.Where(r => SecAzure.IsSecurity(SecAzure.Source(r))).ToArray();
-        Assert.Equal(5, security.Length);
-        Assert.Equal(["alerts", "assessments", "plans", "policy", "roles"], security.Select(SecAzure.Source).Order());
+        // Five reads for every type, and for a machine the read of its own row. That row did not come back here, so the chain ends.
+        Assert.Equal(6, security.Length);
+        Assert.Equal(["alerts", "assessments", "config", "plans", "policy", "roles"], security.Select(SecAzure.Source).Order());
         Assert.All(security, r => Assert.True(
             (r.Method == "POST" && r.Path == Graph) ||
             (r.Method == "GET" && r.Path == Sec.Vm + "/providers/Microsoft.Authorization/roleAssignments" && r.Query == "?api-version=2022-04-01&$filter=atScope()"),
@@ -91,16 +92,35 @@ public class SecurityIntegrationTests
     {
         var names = typeof(Kql).Assembly.GetManifestResourceNames().Select(n => Regex.Match(n, @"(check-sec-[a-z-]+)\.kql$")).Where(m => m.Success)
             .Select(m => m.Groups[1].Value).Order().ToArray();
-        Assert.Equal(["check-sec-alerts", "check-sec-assessments", "check-sec-config-keyvault", "check-sec-config-sql", "check-sec-config-storage", "check-sec-config-web", "check-sec-config-webconfig",
-            "check-sec-policy", "check-sec-pricings"], names);
+        Assert.Equal(["check-sec-alerts", "check-sec-assessments", "check-sec-config-keyvault", "check-sec-config-sql", "check-sec-config-storage", "check-sec-config-vm", "check-sec-config-web", "check-sec-config-webconfig",
+            "check-sec-network-nics", "check-sec-network-related", "check-sec-policy", "check-sec-pricings"], names);
         foreach (var name in names)
         {
             var text = name switch
             {
                 "check-sec-pricings" => Kql.Load(name).Text,
                 "check-sec-alerts" => Kql.Load(name, ("id", "'x'"), ("start", "datetime(2026-01-01)"), ("end", "datetime(2026-01-02)")).Text,
+                "check-sec-network-nics" or "check-sec-network-related" => Kql.Load(name, ("ids", "'x'")).Text,
                 _ => Kql.Load(name, ("id", "'x'")).Text
             };
+            if (name is "check-sec-config-vm" or "check-sec-network-nics" or "check-sec-network-related")
+            {
+                // These three give one row for each item of a list. Resource Graph expands 128 items unless a limit is named, so the
+                // limit is named, and the length of the list in Azure is returned with every row: azops compares it with the rows it got.
+                Assert.Equal(1, Regex.Count(text, @"\| mv-expand item = items limit 400\n"));
+                Assert.Matches(@"\| project id, type = tolower\(type\), (nicCount|ipConfigurationCount|itemCount),", text);
+                Assert.DoesNotContain("mv-apply", text);
+                text = text.Replace("| mv-expand item = items limit 400\n", "| mv-expand item = items\n");
+                // The one field of osProfile that is read says whether password sign-in is off. It is a flag, not a password.
+                if (name == "check-sec-config-vm")
+                {
+                    Assert.Equal(1, Regex.Count(text, "(?i)osProfile"));
+                    Assert.Equal(2, Regex.Count(text, "(?i)password"));
+                    Assert.Contains("disablePasswordAuthentication = properties.osProfile.linuxConfiguration.disablePasswordAuthentication", text);
+                    text = text.Replace("disablePasswordAuthentication", "flag");
+                }
+                Assert.DoesNotMatch(@"(?i)osProfile(?!\.linuxConfiguration\.flag)|extension|settings|properties\.ipAddress\b|macAddress|fqdn|ipTags|resourceGuid", text);
+            }
             // "properties" is always followed by a field name; the whole bag is never projected.
             Assert.DoesNotMatch(@"\bproperties\b(?!\.[A-Za-z])", text);
             Assert.DoesNotMatch(@"(?i)customData|userData|adminPassword|protectedSettings|appSettings|connectionString|ExtendedProperties|Entities|additionalData|description|remediation", text);
@@ -450,7 +470,7 @@ public class SecurityIntegrationTests
         Assert.True(firstSecurity > 0, "No security request was sent.");
         Assert.True(lastHealth < firstSecurity, string.Join(", ", events));
         Assert.Equal("replied", events[lastHealth].What);
-        Assert.Equal(5, events.Count(e => SecAzure.IsSecurity(e.Source) && e.What == "sent"));
+        Assert.Equal(6, events.Count(e => SecAzure.IsSecurity(e.Source) && e.What == "sent"));
     }
 
     [Fact]
@@ -777,7 +797,7 @@ public class SecurityIntegrationTests
         {
             CancellationTokenSource? budget = null;
             TimeSpan given = default;
-            var azure = new SecAzure { OnAsync = async (_, _, _, ct) => { budget!.Cancel(); await Task.Delay(Timeout.Infinite, ct); return null; } };
+            var azure = new SecAzure { NetworkAsOthers = true, OnAsync = async (_, _, _, ct) => { budget!.Cancel(); await Task.Delay(Timeout.Infinite, ct); return null; } };
             var run = await azure.RunAsync(json, securityBudget: (source, time) => (budget, given) = (source, time));
             Assert.Equal(TimeSpan.FromSeconds(30), given);
             Assert.Equal(0, run.Exit);
@@ -792,7 +812,7 @@ public class SecurityIntegrationTests
             else
             {
                 Assert.StartsWith("azops check | Complete", run.Out);
-                Assert.Contains("  Security: Partial (5 sources timed out)", run.Lines);
+                Assert.True(run.Lines.Contains("  Security: Partial (6 sources timed out; 4 setting checks not checked)"), string.Join("\n", run.Lines.Where(l => l.Contains("Security"))));
                 Assert.DoesNotContain("--timeout", run.Out);
             }
         }
@@ -830,9 +850,9 @@ public class SecurityIntegrationTests
     [Fact]
     public async Task T56_ASecurityRequestIsSentTwiceAtMost()
     {
-        string[] sources = ["plans", "assessments", "alerts", "policy", "roles"];
+        string[] sources = ["plans", "assessments", "alerts", "policy", "roles", "config"];
         // Throttled every time: two sends each, then the source is a failure.
-        var always = new SecAzure { On = (_, _, _) => Throttled() };
+        var always = new SecAzure { NetworkAsOthers = true, On = (_, _, _) => Throttled() };
         var clock = new TestClock(Sec.Now);
         var run = await always.RunAsync(json: true, clock: clock, retries: 5);
         Assert.All(sources, s => Assert.Equal(2, SecAzure.Sent(run, s)));
@@ -841,7 +861,7 @@ public class SecurityIntegrationTests
         Assert.Equal(0, run.Exit);
 
         // Throttled once: the second send is the answer.
-        var once = new SecAzure { On = (source, _, n) => n == 1 ? Throttled(2) : source == "assessments" ? Sec.Graph([Sec.Assessment("k1", "Example A", "Healthy")]) : null };
+        var once = new SecAzure { NetworkAsOthers = true, On = (source, _, n) => n == 1 ? Throttled(2) : source == "assessments" ? Sec.Graph([Sec.Assessment("k1", "Example A", "Healthy")]) : null };
         var second = await once.RunAsync(json: true, retries: 0);
         Assert.All(sources, s => Assert.Equal(2, SecAzure.Sent(second, s)));
         Assert.Equal(("Complete", "Complete"), (Status(second), State(second, "DefenderAssessments")));
@@ -864,7 +884,7 @@ public class SecurityIntegrationTests
         // Retry-After is longer than what is left of the budget: no second send, and the source timed out.
         foreach (var wait in new[] { 30, 31, 3600 })
         {
-            var slow = new SecAzure { On = (_, _, _) => Throttled(wait) };
+            var slow = new SecAzure { NetworkAsOthers = true, On = (_, _, _) => Throttled(wait) };
             var slowClock = new TestClock(Sec.Now);
             var fourth = await slow.RunAsync(json: true, clock: slowClock);
             Assert.All(sources, s => Assert.Equal(1, SecAzure.Sent(fourth, s)));
@@ -873,12 +893,12 @@ public class SecurityIntegrationTests
             Assert.False(fourth.Json().GetProperty("timing").GetProperty("deadlineHit").GetBoolean());
             Assert.Equal(0, fourth.Exit);
         }
-        // A shorter one is followed.
-        var shortWait = new SecAzure { On = (_, _, n) => n == 1 ? Throttled(5) : null };
+        // A shorter one is followed. The test clock adds the waits of the six sources up, so each is 4 seconds: 24 of the 30.
+        var shortWait = new SecAzure { NetworkAsOthers = true, On = (_, _, n) => n == 1 ? Throttled(4) : null };
         var shortClock = new TestClock(Sec.Now);
         var fifth = await shortWait.RunAsync(json: true, clock: shortClock);
         Assert.All(sources, s => Assert.Equal(2, SecAzure.Sent(fifth, s)));
-        Assert.True(shortClock.Now - Sec.Now >= TimeSpan.FromSeconds(5));
+        Assert.True(shortClock.Now - Sec.Now >= TimeSpan.FromSeconds(4));
         Assert.Equal("Complete", Status(fifth));
     }
 

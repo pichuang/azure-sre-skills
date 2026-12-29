@@ -20,7 +20,7 @@ public class SecurityDocsTests
     {
         var readme = Read("tools", "azops", "README.md");
         var rules = SecurityRules.All.GroupBy(r => r.Id).ToArray();
-        Assert.Equal(21, rules.Length);
+        Assert.Equal(25, rules.Length);
         var rows = Regex.Matches(readme, @"(?m)^\| ([A-Z][0-9][a-z]?) \| (.*) \|$").ToDictionary(m => m.Groups[1].Value, m => m.Groups[2].Value.Split(" | "));
         Assert.Equal(rules.Select(g => g.Key).Order(), rows.Keys.Order());
         foreach (var group in rules)

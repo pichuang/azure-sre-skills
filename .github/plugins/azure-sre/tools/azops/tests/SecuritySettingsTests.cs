@@ -798,10 +798,12 @@ public sealed class SecuritySettingsTests
     [Fact]
     public void ATypeWithoutSettingChecksSaysSoAndASupportedTypeDoesNot()
     {
-        Assert.Null(SecurityRules.Plan(Sec.Vm, Sec.VmType));
+        const string DiskType = "microsoft.compute/disks";
+        Assert.Null(SecurityRules.Plan(Sec.Vm.Replace("virtualMachines", "disks"), DiskType));
         Assert.Null(SecurityRules.Plan(Sec.Vm, null));
-        var vm = SecurityCheck.Evaluate(Sec.Ev());
-        Assert.Contains("- Settings of this resource type (azops has no setting checks for this type): NotSupported. azops has no check for this.", Sec.Text(vm));
+        Assert.NotNull(SecurityRules.Plan(Sec.Vm, Sec.VmType));
+        var disk = SecurityCheck.Evaluate(Sec.Ev(type: DiskType));
+        Assert.Contains("- Settings of this resource type (azops has no setting checks for this type): NotSupported. azops has no check for this.", Sec.Text(disk));
         var storage = Cfg.With(Cfg.Storage);
         Assert.Null(Sec.NotChecked(storage, NotCheckedWhat.TypeSettings, NotCheckedWhy.NotSupported));
         Assert.Equal(SecurityStatus.Complete, storage.Status);

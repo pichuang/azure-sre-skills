@@ -69,7 +69,13 @@ internal enum SourceKind
     SiteConfig,
     /// <summary>The list of diagnostic settings of a key vault.</summary>
     DiagnosticSettings,
-    SqlFirewallRules
+    SqlFirewallRules,
+    /// <summary>The network interfaces of a virtual machine, or the one that holds a public IP, by their IDs.</summary>
+    NetworkInterfaces,
+    /// <summary>What the network interfaces name: virtual networks, public IP addresses and their own NSGs.</summary>
+    NetworkRelated,
+    /// <summary>The NSGs of the subnets, when the network interfaces did not name them already.</summary>
+    SubnetNsgs
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<SourceState>))]
@@ -119,7 +125,11 @@ internal enum SettingNote
     /// <summary>A SQL server's minimalTlsVersion is None: the server sets no minimum of its own.</summary>
     NoMinimumTlsVersion,
     /// <summary>publicNetworkAccess is SecuredByPerimeter: a network security perimeter decides, and its rules were not read.</summary>
-    PerimeterRulesNotRead
+    PerimeterRulesNotRead,
+    /// <summary>The NSG settings that were read do not decide the flow, or no NSG is at either layer. Each line says which.</summary>
+    NsgSettingsNotDecisive,
+    /// <summary>An IP configuration is behind a load balancer or an application gateway, whose front end was not read.</summary>
+    FrontEndNotRead
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<NotCheckedWhat>))]
@@ -128,7 +138,9 @@ internal enum NotCheckedWhat
     DefenderPlans, DefenderAssessments, DefenderAlerts, PolicyStates, RoleAssignments, TypeSettings, Setting,
     GroupMembersEligibleAndDenyAssignments, ResourceLevelDefenderPlan,
     /// <summary>For a SQL database: its own firewall rules and auditing settings. The setting checks read its server.</summary>
-    DatabaseLevelSettings
+    DatabaseLevelSettings,
+    /// <summary>What the network checks never read, said every time they run.</summary>
+    NetworkPathsNotRead
 }
 
 /// <summary>The fixed words for "not checked". They are not interchangeable.</summary>
@@ -147,7 +159,9 @@ internal enum NotCheckedWhy
     /// <summary>azops does not send the request: the documented reply of the only one that holds the setting has a field for a secret.</summary>
     Withheld,
     /// <summary>More than one Defender assessment has the key of the check, so none was tied to the setting.</summary>
-    AmbiguousAssessment
+    AmbiguousAssessment,
+    /// <summary>What was read does not decide the check, and nothing that was read meets its condition even in part.</summary>
+    NotDecided
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<CheckedNoneKind>))]
@@ -262,6 +276,53 @@ internal sealed class SettingField
     public static SettingField Missing(Fixed field) => new(field.Text, NotReturned);
     public static SettingField Unknown(Fixed field) => new(field.Text, Unrecognized);
     public static SettingField Unread(Fixed field) => new(field.Text, NotChecked);
+    /// <summary>A name and a value put together from fixed words, numbers and cleaned names. A hole takes nothing else (see SafeLine).</summary>
+    public static SettingField Built(SafeLine field, SafeLine value) => new(field.Build(), value.Build());
+
+    // An entry: a line about one IP configuration of a network interface and one set of ports, or about one network
+    // interface. In the text, entries that say the same about the same ports are one line with their number; the JSON
+    // has each one. Group is the ports; Owner is the network interface and is only counted, never printed. Kind is
+    // what the entry says (allowed, needs confirmation, ...): what the text leaves out is counted for each kind.
+    internal bool Unit { get; private init; }
+    internal string? Group { get; private init; }
+    internal string? Owner { get; private init; }
+    internal string Kind { get; private init; } = "";
+    /// <summary>Marks the line as an entry that can be put together with others like it.</summary>
+    internal SettingField AsUnit(Fixed group, string owner, Fixed kind) => new(Field, Value) { Unit = true, Group = group.Text, Owner = owner, Kind = kind.Text };
+    /// <summary>Marks the line as an entry that always stays a line of its own.</summary>
+    internal SettingField AsUnit(Fixed kind) => new(Field, Value) { Unit = true, Kind = kind.Text };
+
+    /// <summary>
+    /// The fields as the text prints them. Entries that say the same about the same ports become one line with the
+    /// number of IP configurations and of network interfaces; at most `most` such lines are printed. For each kind of
+    /// entry that is not all printed, one more field says how many entries of that kind are left out and how many
+    /// there are. Every other field is printed as it is.
+    /// </summary>
+    internal static IEnumerable<(string Field, string Value)> ForText(IReadOnlyList<SettingField> fields, int most)
+    {
+        var units = fields.Where(f => f.Unit).ToArray();
+        var lines = units.Select((f, i) => (Field: f, Key: f.Group is null ? $"{i}" : $"{f.Group}\n{f.Value}")).GroupBy(x => x.Key, StringComparer.Ordinal).Select(g =>
+        {
+            var (first, count, owners) = (g.First().Field, g.Count(), g.Select(x => x.Field.Owner).Distinct(StringComparer.Ordinal).Count());
+            return (Field: count == 1 ? first.Field : FormattableString.Invariant($"{count} IP configurations on {owners} network interface{(owners == 1 ? "" : "s")}, {first.Group}"),
+                first.Value, first.Kind, Entries: count);
+        }).ToArray();
+        var done = false;
+        foreach (var field in fields)
+        {
+            if (!field.Unit)
+                yield return (field.Field, field.Value);
+            else if (!done)
+            {
+                done = true;
+                foreach (var line in lines.Take(most))
+                    yield return (line.Field, line.Value);
+                foreach (var kind in lines.Skip(most).GroupBy(l => l.Kind, StringComparer.Ordinal))
+                    yield return ($"not listed in the text: {kind.Key} (entries not listed of all)",
+                        FormattableString.Invariant($"{kind.Sum(l => l.Entries)} of {lines.Where(l => l.Kind == kind.Key).Sum(l => l.Entries)}"));
+            }
+        }
+    }
 }
 
 internal sealed record SettingResult(SettingRule Rule, SettingOutcome Outcome)
@@ -498,7 +559,7 @@ internal static partial class SecurityCheck
             // The setting checks of the resource type, when it has any: the queries and the lists of the plan. A fault
             // in planning or starting them, or in any one of them, costs only the setting checks.
             var settings = SecurityRules.Begin(id, type, reader, budget);
-            await Task.WhenAll([plans, assessments, alerts, policy, roles, .. settings.Reads.Select(r => r.Read)]);
+            await Task.WhenAll([plans, assessments, alerts, policy, roles, .. settings.Pending]);
             // The sources are final here. The names are read after them, in the time that is left, and change none of
             // them. Only rows that name this resource are looked at: a row of another resource asks for no name.
             var (names, notAsked) = await PolicyNamesAsync(reader, OfResource((await policy).Rows, id), budget);
@@ -1048,7 +1109,8 @@ internal static partial class SecurityCheck
             CheckedNoneFound = none, NotChecked = notChecked, RoleAssignments = roles, PolicyDisplayNamesNotAsked = e.PolicyNamesNotAsked,
             SettingsOfServer = e.SettingsOfServer,
             // A fault of the setting checks as a whole leaves every rule of the type unchecked.
-            SettingsNotChecked = notChecked.Count(n => n.What == NotCheckedWhat.Setting) +
+            // One rule is counted once, also when more than one line of it is under "not checked".
+            SettingsNotChecked = notChecked.Where(n => n.What == NotCheckedWhat.Setting).Select(n => n.Rule?.Id ?? "").Distinct(StringComparer.Ordinal).Count() +
                 (notChecked.Any(n => n is { What: NotCheckedWhat.TypeSettings, Why: NotCheckedWhy.Failed }) ? SecurityRules.For(e.Type).Count : 0)
         };
     }
@@ -1274,6 +1336,9 @@ internal static class SecurityOutput
         SourceKind.SiteConfig => Fixed.Of("Site configuration (Resource Graph; it can be older than the live setting)"),
         SourceKind.DiagnosticSettings => Fixed.Of("Diagnostic settings of the key vault"),
         SourceKind.SqlFirewallRules => Fixed.Of("Firewall rules of the SQL server"),
+        SourceKind.NetworkInterfaces => Fixed.Of("Network interfaces (Resource Graph)"),
+        SourceKind.NetworkRelated => Fixed.Of("Virtual networks, public IP addresses and NSGs that the network interfaces name (Resource Graph)"),
+        SourceKind.SubnetNsgs => Fixed.Of("NSGs of the subnets (Resource Graph)"),
         _ => Fixed.Of("Role assignments at or above this scope")
     };
 
@@ -1286,6 +1351,7 @@ internal static class SecurityOutput
         NotCheckedWhat.RoleAssignments => Fixed.Of("Role assignments at or above this scope"),
         NotCheckedWhat.TypeSettings => Fixed.Of("Settings of this resource type"),
         NotCheckedWhat.DatabaseLevelSettings => Fixed.Of("Firewall rules and auditing settings of the database itself (the settings above are those of its server)"),
+        NotCheckedWhat.NetworkPathsNotRead => Fixed.Of("Other ways in and other filters: Virtual Network Manager security admin rules, load balancer and application gateway front ends, Azure Firewall DNAT rules, routes, UDP, and scale sets. The NSG lines say what the NSG settings allow, never whether a connection can be made"),
         NotCheckedWhat.GroupMembersEligibleAndDenyAssignments => Fixed.Of("Group members, eligible (PIM) assignments and deny assignments"),
         NotCheckedWhat.ResourceLevelDefenderPlan => Fixed.Of("A Defender plan set on the resource itself"),
         _ => Fixed.Of("Setting")
@@ -1307,6 +1373,7 @@ internal static class SecurityOutput
         NotCheckedWhy.Withheld => Fixed.Of("azops does not send this request: the documented reply of the request for this setting has a field for a secret."),
         NotCheckedWhy.AmbiguousAssessment => Fixed.Of("More than one Defender assessment has the key of this check, so azops tied none of them to the setting. They are listed on their own."),
         NotCheckedWhy.TargetNotRecognized => Fixed.Of("The resource ID does not have the form azops places in a request for this type, so the settings were not read."),
+        NotCheckedWhy.NotDecided => Fixed.Of("The NSG settings that azops read do not decide this, so nothing is said about it."),
         NotCheckedWhy.Unrecognized => Fixed.Of("Rows came back with a status that is missing or that azops does not know; they are counted and not judged."),
         _ => Fixed.Of("Every assessment that came back is NotApplicable, so nothing was assessed.")
     };
@@ -1322,7 +1389,7 @@ internal static class SecurityOutput
 
     // Field names and values are texts of the program (see SettingField).
     private static string Fields(IReadOnlyList<SettingField>? fields) => fields is not { Count: > 0 } ? ""
-        : Output.SafeText(string.Join("; ", fields.Select(f => $"{f.Field} = {f.Value}")));
+        : Output.SafeText(string.Join("; ", SettingField.ForText(fields, SecurityRules.MaxUnitLines).Select(f => $"{f.Field} = {f.Value}")));
 
     private static string Title(Finding f, int number)
     {
@@ -1341,6 +1408,8 @@ internal static class SecurityOutput
     private static Fixed Meaning(SettingNote? note) => note switch
     {
         SettingNote.NoMinimumTlsVersion => Fixed.Of("The server sets no minimum TLS version of its own, so azops can't say which versions it accepts. To confirm: in the portal, open the SQL server > Networking > Connectivity > Minimum TLS version."),
+        SettingNote.NsgSettingsNotDecisive => Fixed.Of("Each line says what was read: a rule of an NSG that allows part of this or a source azops can't size, or no NSG at all. It is not a statement that the port is open, and not one that it is closed. To confirm: in the portal, open the network interface > Effective security rules, or use Network Watcher > IP flow verify with a source address on the Internet."),
+        SettingNote.FrontEndNotRead => Fixed.Of("An IP configuration is in a back-end pool of a load balancer or an application gateway, or has an inbound NAT rule. It may be reached through that front end, which azops did not read. To confirm: review the front end and its rules in the portal."),
         SettingNote.PerimeterRulesNotRead => Fixed.Of("A network security perimeter decides who can reach the resource, and azops did not read the perimeter's access rules, so it can't say whether the resource is open. To confirm: in the portal, open the resource > Networking, then the network security perimeter it is associated with, and review the inbound access rules."),
         _ => Fixed.Of("azops read no value for purge protection, so this is not a confirmed setting. The field can't be set to false and purge protection is off by default (Key Vault documentation); a vault with it off came back without the field when azops was tested. So it is probably off. To confirm: in the portal, open the key vault > Properties > Purge protection, or run: az keyvault show --name <vault-name> --query properties.enablePurgeProtection")
     };

@@ -19,10 +19,18 @@ internal sealed record SettingsPlan(string TargetId, string TargetType, IReadOnl
     public bool Unusable => Graph.Count == 0;
     /// <summary>The resource that was asked about is a SQL database, and the target is its server.</summary>
     public bool OfDatabase { get; init; }
+    /// <summary>Set for a virtual machine, a network interface and a public IP: the reads follow one another (see SecurityNetwork.cs).</summary>
+    public NetworkStart Network { get; init; }
 }
 
 /// <summary>The reads of the setting checks that were started. Fault: they could not be planned or started at all.</summary>
-internal sealed record SettingsRun(SettingsPlan? Plan, (SourceKind Source, Task<SecurityRead> Read)[] Reads, bool Fault);
+internal sealed record SettingsRun(SettingsPlan? Plan, (SourceKind Source, Task<SecurityRead> Read)[] Reads, bool Fault)
+{
+    /// <summary>The reads of the network checks, which follow one another and so are one task.</summary>
+    public Task<IReadOnlyDictionary<SourceKind, SecurityRead>>? Network { get; init; }
+    /// <summary>Every task that was started.</summary>
+    public IEnumerable<Task> Pending => [.. Reads.Select(r => r.Read), .. Network is null ? Array.Empty<Task>() : [Network]];
+}
 
 /// <summary>
 /// The setting checks: the table of rules, what is read for each resource type, and how a value is judged.
@@ -178,13 +186,14 @@ internal static partial class SecurityRules
     private static readonly SettingRule[] DatabaseRules = SqlRules.Select(r => r with { AssessmentKey = null, CanContradict = false }).ToArray();
 
     /// <summary>Every rule of the table. A rule with an assessment key is listed once.</summary>
-    internal static IEnumerable<SettingRule> All => [.. StorageRules, .. VaultRules, .. WebRules, .. FunctionRules, .. AppRulesKindNotKnown, .. SqlRules];
+    internal static IEnumerable<SettingRule> All => [.. StorageRules, .. VaultRules, .. WebRules, .. FunctionRules, .. AppRulesKindNotKnown, .. SqlRules, .. NetworkRules];
 
     /// <summary>The rules of a resource type, in the lowercase form of the type. A site gives the rules of a web app.</summary>
     internal static IReadOnlyList<SettingRule> For(string? type) => type switch
     {
         StorageType => StorageRules, VaultType => VaultRules, SiteType => WebRules, SlotType => WebSlotRules,
-        ServerType => SqlRules, DatabaseType => DatabaseRules, _ => []
+        ServerType => SqlRules, DatabaseType => DatabaseRules,
+        VmType => NetworkRules, NicType => NetworkRulesFor(NetworkStart.NetworkInterface), PublicIpType => NetworkRulesFor(NetworkStart.PublicIp), _ => []
     };
 
     // ---- what is read ----
@@ -193,6 +202,8 @@ internal static partial class SecurityRules
     internal static SettingsPlan? Plan(string id, string? type)
     {
         var kind = type?.ToLowerInvariant();
+        if (kind is VmType or NicType or PublicIpType)
+            return NetworkPlan(id, kind);
         if (kind is not (StorageType or VaultType or SiteType or SlotType or ServerType or DatabaseType))
             return null;
         var unusable = new SettingsPlan(id, kind, [], []);
@@ -276,6 +287,8 @@ internal static partial class SecurityRules
         try
         {
             var plan = Plan(id, type);
+            if (plan is { Network: not NetworkStart.None, Unusable: false })
+                return new(plan, [], false) { Network = ReadNetworkAsync(plan, reader, budget) };
             return new(plan, plan is null || plan.Unusable ? [] : Start(plan, reader, budget), false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -291,6 +304,11 @@ internal static partial class SecurityRules
             return Faulted(e);
         if (run.Plan is not { } plan)
             return e;
+        if (plan.Network != NetworkStart.None)
+        {
+            IReadOnlyDictionary<SourceKind, SecurityRead> network = run.Network is null ? new Dictionary<SourceKind, SecurityRead>() : await run.Network;
+            return Guarded(e, x => ApplyNetwork(x, plan, network));
+        }
         var read = new Dictionary<SourceKind, SecurityRead>();
         foreach (var (source, task) in run.Reads)
             read[source] = await task;

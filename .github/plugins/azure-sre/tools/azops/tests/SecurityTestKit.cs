@@ -64,8 +64,13 @@ internal static class Sec
     private const string Subscription = $"/subscriptions/{Azops.Sub}";
     private const string Other = "00000000-0000-0000-0000-0000000000aa";
 
-    /// <summary>A VM with risk: 20 assessments (9 unhealthy), 15 policy states (2 not compliant), 12 role assignments, no alert.</summary>
-    public static SecurityEvidence Example1() => Ev(
+    /// <summary>
+    /// A VM with risk: 20 assessments (9 unhealthy), 15 policy states (2 not compliant), 12 role assignments, no alert.
+    /// Its one network interface has a public IP, and the NSG of its subnet has one rule that denies everything.
+    /// </summary>
+    public static SecurityEvidence Example1() => SecurityRules.ApplyNetwork(Example1Sources(), SecurityRules.Plan(Vm, VmType)!, Net.Vm(subnet: [Net.DenyAll()]).Reads());
+
+    private static SecurityEvidence Example1Sources() => Ev(
         Rows(Plan("VirtualMachines", "Standard"), Plan("StorageAccounts", "Standard"), Plan("KeyVaults", "Free")),
         Rows([
             Assessment("h1", "Example high severity recommendation A", severity: "High", changed: "2026-01-10T00:00:00Z"),
@@ -194,8 +199,13 @@ internal sealed class SecAzure
     public ConcurrentQueue<(string Source, string What)> Events { get; } = new();
     private readonly ConcurrentDictionary<string, int> calls = new();
 
+    /// <summary>The replies to the three queries of the network checks ("config", "nics", "related") of a machine. Null gives no row.</summary>
+    public Func<string, Recorded, int, HttpResponseMessage?>? NetworkOn { get; set; }
+    /// <summary>True sends those three queries to On or OnAsync like every other source: for a scenario where every request fails the same way.</summary>
+    public bool NetworkAsOthers { get; set; }
+
     public static bool IsSecurity(string source) => source is "plans" or "assessments" or "alerts" or "policy" or "roles" or "definition"
-        or "config" or "siteconfig" or "firewall" or "auditlogs";
+        or "config" or "siteconfig" or "firewall" or "auditlogs" or "nics" or "related";
 
     public static JsonElement SourceOf(RunOutput run, string source) =>
         run.Json().GetProperty("security").GetProperty("sources").EnumerateArray().Single(x => x.GetProperty("source").GetString() == source);
@@ -213,6 +223,9 @@ internal sealed class SecAzure
                 : query.Contains("microsoft.policyinsights/policystates", StringComparison.Ordinal) ? "policy"
                 : query.Contains("appserviceresources", StringComparison.Ordinal) ? "siteconfig"
                 : query.Contains("| project id, type = tolower(type), resourceKind = ", StringComparison.Ordinal) ? "config"
+                : query.Contains("| project id, type = tolower(type), nicCount", StringComparison.Ordinal) ? "config"
+                : query.Contains("| project id, type = tolower(type), ipConfigurationCount", StringComparison.Ordinal) ? "nics"
+                : query.Contains("| project id, type = tolower(type), itemCount", StringComparison.Ordinal) ? "related"
                 : query.Contains("resourcechanges", StringComparison.OrdinalIgnoreCase) ? "changes"
                 : query.Contains("alertsmanagementresources", StringComparison.OrdinalIgnoreCase) ? "healthalerts"
                 : query.Contains("resourcecontainers", StringComparison.OrdinalIgnoreCase) ? "subscription" : "resource";
@@ -238,6 +251,11 @@ internal sealed class SecAzure
         {
             if (IsSecurity(source))
             {
+                // The network checks of a machine have their own replies, so that a scenario that answers "every other
+                // source" with one reply does not answer them too. Without NetworkOn the machine's own row does not
+                // come back, which ends the chain after one request.
+                if (source is "config" or "nics" or "related" && Target.Type == Sec.VmType && !NetworkAsOthers)
+                    return NetworkOn?.Invoke(source, r, n) ?? Sec.Graph([]);
                 var custom = OnAsync is null ? On?.Invoke(source, r, n) : await OnAsync(source, r, n, ct);
                 return custom ?? (source is "roles" or "firewall" or "auditlogs" ? Sec.List([])
                     : source == "definition" ? RecordingHandler.Error(HttpStatusCode.NotFound, "PolicyDefinitionNotFound") : Sec.Graph([]));

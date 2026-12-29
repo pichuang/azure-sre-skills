@@ -406,9 +406,9 @@ public class SecurityReviewRound1Tests
     public async Task B5_ARetryAfterDateBeyondTheBudgetMeansNoSecondRequest(int seconds)
     {
         var clock = new TestClock(Sec.Now);
-        var azure = new SecAzure { On = (_, _, _) => Throttled(Sec.Now.AddSeconds(seconds).ToString("r")) };
+        var azure = new SecAzure { NetworkAsOthers = true, On = (_, _, _) => Throttled(Sec.Now.AddSeconds(seconds).ToString("r")) };
         var run = await azure.RunAsync(json: true, clock: clock);
-        Assert.All(new[] { "plans", "assessments", "alerts", "policy", "roles" }, s => Assert.Equal(1, SecAzure.Sent(run, s)));
+        Assert.All(new[] { "plans", "assessments", "alerts", "policy", "roles", "config" }, s => Assert.Equal(1, SecAzure.Sent(run, s)));
         Assert.All(run.Json().GetProperty("security").GetProperty("sources").EnumerateArray(), s =>
             Assert.Equal(("Timeout", 429), (s.GetProperty("state").GetString(), s.GetProperty("httpStatus").GetInt32())));
         Assert.Equal(Sec.Now, clock.Now);
@@ -516,7 +516,7 @@ public class SecurityReviewRound1Tests
             var json = await azure.RunAsync(json: true);
             // The read of the policy states is as complete as it was. A name that could not be read changes no source and no status.
             Assert.Equal(("Complete", "Complete"), (State(json, "PolicyStates"), Status(json)));
-            Assert.Equal(5, json.Json().GetProperty("security").GetProperty("sources").GetArrayLength());
+            Assert.Equal(6, json.Json().GetProperty("security").GetProperty("sources").GetArrayLength());
             var findings = json.Json().GetProperty("security").GetProperty("findings").EnumerateArray().ToArray();
             Assert.All(findings, f => Assert.Equal(("[masked]", "Masked"), (f.GetProperty("name").GetString(), f.GetProperty("nameSource").GetString())));
             Assert.Equal([1, 2], findings.Select(f => f.GetProperty("number").GetInt32()));
@@ -565,7 +565,7 @@ public class SecurityReviewRound1Tests
         {
             var odd = new SecAzure { On = (source, _, _) => source == "policy" ? Sec.Graph([Sec.Policy(definition: id, definitionName: MaskedName(1))]) : null };
             var result = await odd.RunAsync(json: true);
-            Assert.True(result.Requests.Count(r => SecAzure.IsSecurity(SecAzure.Source(r))) == 5, id);
+            Assert.True(result.Requests.Count(r => SecAzure.IsSecurity(SecAzure.Source(r))) == 6, id);
             Assert.Equal("Masked", result.Json().GetProperty("security").GetProperty("findings")[0].GetProperty("nameSource").GetString());
         }
         // The definition of a subscription or a management group is read at its own ID.

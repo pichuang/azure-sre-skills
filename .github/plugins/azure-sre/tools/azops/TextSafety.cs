@@ -42,6 +42,14 @@ internal readonly struct Fixed
     public static Fixed Of([ConstantExpected] string text) => new(text);
 }
 
+/// <summary>A part of a line that a SafeLine built. It holds only what a SafeLine takes, so it can go into another one.</summary>
+internal readonly struct Piece
+{
+    public string Text { get; }
+    private Piece(string text) => Text = text;
+    public static Piece Of(SafeLine line) => new(line.Build());
+}
+
 internal static partial class TextSafety
 {
     public const string Masked = "[masked]";
@@ -206,6 +214,7 @@ internal ref struct SafeLine
     public void AppendLiteral(string value) => text.Append(value);
     public void AppendFormatted(SafeText? value) => text.Append(value is null ? TextSafety.Unrecognized : value.Value);
     public void AppendFormatted(Fixed value) => text.Append(value.Text);
+    public void AppendFormatted(Piece value) => text.Append(value.Text);
     public void AppendFormatted(int value) => text.Append(value.ToString(CultureInfo.InvariantCulture));
     public void AppendFormatted(long value) => text.Append(value.ToString(CultureInfo.InvariantCulture));
     public void AppendFormatted<T>(T value) where T : struct, Enum => text.Append(Enum.IsDefined(value) ? value.ToString() : TextSafety.Unrecognized);
