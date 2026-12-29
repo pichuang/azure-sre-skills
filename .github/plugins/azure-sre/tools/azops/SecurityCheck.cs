@@ -863,8 +863,10 @@ internal static partial class SecurityCheck
         SourceReport Of(SourceKind kind) => sources.Single(s => s.Source == kind);
         var notChecked = new List<NotCheckedItem>();
         var none = new List<CheckedNone>();
-        void Unread(NotCheckedWhat what, SourceReport source) =>
-            notChecked.Add(new(what, Why(source.State)) { HttpStatus = source.HttpStatus, Code = source.Code, Count = source.NotUsed > 0 ? source.NotUsed : null });
+        // counted: the rows that were not used are the only thing this entry can say of the source. For a source whose
+        // rows of other resources get an entry of their own (Others), that entry has the number and this one has none.
+        void Unread(NotCheckedWhat what, SourceReport source, bool counted = true) =>
+            notChecked.Add(new(what, Why(source.State)) { HttpStatus = source.HttpStatus, Code = source.Code, Count = counted && source.NotUsed > 0 ? source.NotUsed : null });
 
         // Defender plan settings: stated as what was read, and never used as evidence for anything else.
         PlanSummary? plans = null;
@@ -909,7 +911,7 @@ internal static partial class SecurityCheck
             assessments.Count(a => a.State == AssessmentState.Unrecognized));
         // Rows that were not used are said once, with their number, by Others.
         if (assessmentState is not (SourceState.Complete or SourceState.RowsNotUsed))
-            Unread(NotCheckedWhat.DefenderAssessments, Of(SourceKind.DefenderAssessments));
+            Unread(NotCheckedWhat.DefenderAssessments, Of(SourceKind.DefenderAssessments), counted: false);
         Others(NotCheckedWhat.DefenderAssessments, assessmentOthers);
         if (counts.Unrecognized > 0)
             notChecked.Add(new(NotCheckedWhat.DefenderAssessments, NotCheckedWhy.Unrecognized) { Count = counts.Unrecognized });
@@ -941,7 +943,7 @@ internal static partial class SecurityCheck
             States(ComplianceState.Protected), States(ComplianceState.Unrecognized));
         var policyState = Of(SourceKind.PolicyStates).State;
         if (policyState is not (SourceState.Complete or SourceState.RowsNotUsed))
-            Unread(NotCheckedWhat.PolicyStates, Of(SourceKind.PolicyStates));
+            Unread(NotCheckedWhat.PolicyStates, Of(SourceKind.PolicyStates), counted: false);
         Others(NotCheckedWhat.PolicyStates, policyOthers);
         if (policyCounts.Unrecognized > 0)
             notChecked.Add(new(NotCheckedWhat.PolicyStates, NotCheckedWhy.Unrecognized) { Count = policyCounts.Unrecognized });
@@ -1108,6 +1110,9 @@ internal static partial class SecurityCheck
 
         // Defender alerts: the rows that matched this resource by ID and started in the period, each alert once.
         var from = e.Now - e.AlertWindow;
+        // No alert for a resource is ordinary, so no row at all is not a gap. A read that did not end is one.
+        if (Of(SourceKind.DefenderAlerts).State is not (SourceState.Complete or SourceState.ZeroRows or SourceState.RowsNotUsed))
+            Unread(NotCheckedWhat.DefenderAlerts, Of(SourceKind.DefenderAlerts), counted: false);
         Others(NotCheckedWhat.DefenderAlerts, alertOthers);
         // Key: the alert ID. Compared: the name, the severity, the status and the start time. One ID is one alert.
         // Records of one ID that differ are said on the alert, with their number, and the alert is shown by the
@@ -1171,7 +1176,7 @@ internal static partial class SecurityCheck
             // A fault of the setting checks as a whole leaves every rule of the type unchecked.
             // One rule is counted once, also when more than one line of it is under "not checked".
             SettingsNotChecked = notChecked.Where(n => n.What == NotCheckedWhat.Setting).Select(n => n.Rule?.Id ?? "").Distinct(StringComparer.Ordinal).Count() +
-                (notChecked.Any(n => n is { What: NotCheckedWhat.TypeSettings, Why: NotCheckedWhy.Failed }) ? SecurityRules.For(e.Type).Count : 0)
+                (notChecked.Any(n => n is { What: NotCheckedWhat.TypeSettings, Why: NotCheckedWhy.Failed or NotCheckedWhy.TargetNotRecognized }) ? SecurityRules.For(e.Type).Count : 0)
         };
     }
 
@@ -1572,7 +1577,7 @@ internal static class SecurityOutput
                 (alertSource.State is SourceState.Complete or SourceState.ZeroRows ? "" : Safe.L($" The read ended as {alertSource.State}.")));
         else
         {
-            lines.Add(Safe.L($"- {r.Alerts.Count} alert{S(r.Alerts.Count)} matched this resource by Azure resource ID and started in the period ({r.AlertWindow ?? TimeSpan.Zero}). Alerts that name the resource in another way are not matched.") +
+            lines.Add(Safe.L($"- {r.Alerts.Count} alert{S(r.Alerts.Count)} matched this resource by Azure resource ID and started in the period ({r.AlertWindow ?? TimeSpan.Zero})") + (r.AlertsWithoutTime == 0 ? "" : Safe.L($", or have no start time azops can read ({r.AlertsWithoutTime})")) + Safe.L($". Alerts that name the resource in another way are not matched.") +
                 (alertSource.State == SourceState.Complete ? "" : Safe.L($" The read ended as {alertSource.State}, so there can be more.")));
             foreach (var alert in r.Alerts)
                 lines.Add(Safe.L($"  - \"{alert.Name}\" [{alert.Severity}] status {alert.State}, started {alert.Started}") + (alert.ConflictingRecords == 0 ? ""

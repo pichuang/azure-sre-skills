@@ -585,7 +585,7 @@ public class SecurityCheckTests
         Assert.Equal(["Example at the end", "Example twice", "Example at the start", "Example no time", "Example bad time"], r.Alerts.Select(a => a.Name.Value));
         Assert.Equal(2, r.AlertsWithoutTime);
         var text = Sec.Text(r);
-        Assert.Contains("- 5 alerts matched this resource by Azure resource ID and started in the period (7d).", text);
+        Assert.Contains("- 5 alerts matched this resource by Azure resource ID and started in the period (7d), or have no start time azops can read (2).", text);
         Assert.Contains("\"Example no time\" [High] status Active, started Unrecognized", text);
         Assert.DoesNotContain("soon", Sec.Everything(r));
     }

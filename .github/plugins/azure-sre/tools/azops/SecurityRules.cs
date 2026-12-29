@@ -58,7 +58,7 @@ internal static partial class SecurityRules
     private const string DatabaseType = "microsoft.sql/servers/databases";
 
     // The forms of the IDs that may be placed in a request path. ASCII only: a name with any other character is not sent.
-    private const string Group = @"/subscriptions/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/resourceGroups/[a-z0-9_(][a-z0-9_.()-]{0,89}/providers";
+    private const string Group = @"/subscriptions/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/resourceGroups/[a-z0-9_.()-]{0,89}[a-z0-9_()-]/providers";
     private const string Name = @"[a-z0-9][a-z0-9._-]{0,89}";
     private const string StorageId = Group + @"/Microsoft\.Storage/storageAccounts/" + Name;
     private const string VaultId = Group + @"/Microsoft\.KeyVault/vaults/" + Name;
@@ -66,18 +66,23 @@ internal static partial class SecurityRules
     private const string SlotId = SiteId + "/slots/" + Name;
     private const string ServerId = Group + @"/Microsoft\.Sql/servers/" + Name;
     private const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    // Without regard to case, a pattern also takes characters outside ASCII that have an ASCII letter as their other
+    // case (the Kelvin sign for "k"). This is put at the start of each pattern: every character is ASCII, compared as it is.
+    private const string Ascii = @"\A(?=(?-i:[\x00-\x7F]*)\z)";
+    // The name of a SQL database is not sent, so it may hold any character; everything before it is ASCII.
+    private const string AsciiBeforeDatabase = @"\A(?=(?-i:[\x00-\x7F]*)/databases/[^/]{1,128}\z)";
 
-    [GeneratedRegex(@"\A" + StorageId + @"\z", Options)] private static partial Regex StoragePath();
-    [GeneratedRegex(@"\A" + VaultId + @"\z", Options)] private static partial Regex VaultPath();
-    [GeneratedRegex(@"\A" + SiteId + @"\z", Options)] private static partial Regex SitePath();
-    [GeneratedRegex(@"\A" + SlotId + @"\z", Options)] private static partial Regex SlotPath();
-    [GeneratedRegex(@"\A" + ServerId + @"\z", Options)] private static partial Regex ServerPath();
-    [GeneratedRegex(@"\A(" + ServerId + @")/databases/[^/]{1,128}\z", Options)] private static partial Regex DatabasePath();
+    [GeneratedRegex(Ascii + StorageId + @"\z", Options)] private static partial Regex StoragePath();
+    [GeneratedRegex(Ascii + VaultId + @"\z", Options)] private static partial Regex VaultPath();
+    [GeneratedRegex(Ascii + SiteId + @"\z", Options)] private static partial Regex SitePath();
+    [GeneratedRegex(Ascii + SlotId + @"\z", Options)] private static partial Regex SlotPath();
+    [GeneratedRegex(Ascii + ServerId + @"\z", Options)] private static partial Regex ServerPath();
+    [GeneratedRegex(AsciiBeforeDatabase + "(" + ServerId + @")/databases/[^/]{1,128}\z", Options)] private static partial Regex DatabasePath();
     // The two lists whose documented rows hold no secret: diagnostic settings (categories and the IDs of where the
     // logs go) and SQL firewall rules (two addresses). Not here, because the documented reply has a field for a secret:
     // config/web of a site or slot (azureStorageAccounts[].accessKey, and app settings, connection strings and the
     // publishing password in the same model) and auditingSettings of a SQL server (storageAccountAccessKey).
-    [GeneratedRegex(@"\A(?:" + VaultId + @"/providers/Microsoft\.Insights/diagnosticSettings|" + ServerId + @"/firewallRules)\z", Options)]
+    [GeneratedRegex(Ascii + "(?:" + VaultId + @"/providers/Microsoft\.Insights/diagnosticSettings|" + ServerId + @"/firewallRules)\z", Options)]
     private static partial Regex SettingsReadPath();
 
     /// <summary>True when the path is one of the GETs of the setting checks and nothing else.</summary>

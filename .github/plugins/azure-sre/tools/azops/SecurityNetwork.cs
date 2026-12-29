@@ -74,16 +74,16 @@ internal static partial class SecurityRules
     private const string VnetId = Group + @"/Microsoft\.Network/virtualNetworks/" + Name;
     private const string NsgId = Group + @"/Microsoft\.Network/networkSecurityGroups/" + Name;
 
-    [GeneratedRegex(@"\A" + VmId + @"\z", Options)] private static partial Regex VmPath();
-    [GeneratedRegex(@"\A" + NicId + @"\z", Options)] private static partial Regex NicPath();
-    [GeneratedRegex(@"\A" + PublicIpId + @"\z", Options)] private static partial Regex PublicIpPath();
-    [GeneratedRegex(@"\A" + NsgId + @"\z", Options)] private static partial Regex NsgPath();
-    [GeneratedRegex(@"\A(" + VnetId + @")/subnets/" + Name + @"\z", Options)] private static partial Regex SubnetPath();
-    [GeneratedRegex(@"\A(" + NicId + @")/ipConfigurations/" + Name + @"\z", Options)] private static partial Regex IpConfigurationPath();
+    [GeneratedRegex(Ascii + VmId + @"\z", Options)] private static partial Regex VmPath();
+    [GeneratedRegex(Ascii + NicId + @"\z", Options)] private static partial Regex NicPath();
+    [GeneratedRegex(Ascii + PublicIpId + @"\z", Options)] private static partial Regex PublicIpPath();
+    [GeneratedRegex(Ascii + NsgId + @"\z", Options)] private static partial Regex NsgPath();
+    [GeneratedRegex(Ascii + "(" + VnetId + @")/subnets/" + Name + @"\z", Options)] private static partial Regex SubnetPath();
+    [GeneratedRegex(Ascii + "(" + NicId + @")/ipConfigurations/" + Name + @"\z", Options)] private static partial Regex IpConfigurationPath();
     [GeneratedRegex(@"\A[A-Za-z][A-Za-z0-9._]{0,79}\z")] private static partial Regex ServiceTagName();
     // What a public IP is on when that is not a network interface: a child of a resource of Microsoft.Network, or a NAT gateway.
-    [GeneratedRegex(@"\A" + Group + @"/Microsoft\.Network/([A-Za-z]{1,64})/" + Name + "/([A-Za-z]{1,64})/" + Name + @"\z", Options)] private static partial Regex NetworkChildPath();
-    [GeneratedRegex(@"\A" + Group + @"/Microsoft\.Network/natGateways/" + Name + @"\z", Options)] private static partial Regex NatGatewayPath();
+    [GeneratedRegex(Ascii + Group + @"/Microsoft\.Network/([A-Za-z]{1,64})/" + Name + "/([A-Za-z]{1,64})/" + Name + @"\z", Options)] private static partial Regex NetworkChildPath();
+    [GeneratedRegex(Ascii + Group + @"/Microsoft\.Network/natGateways/" + Name + @"\z", Options)] private static partial Regex NatGatewayPath();
 
     /// <summary>
     /// The kind of resource a public IP is on, from the type in the ID it names. Only the kind is kept: the ID is
@@ -1000,8 +1000,12 @@ internal static partial class SecurityRules
         ];
         // A reference to a public IP that azops can't read is a unit that was not checked; its entries are among the ones above.
         SettingField[] unreadableCount = unreadable > 0 ? [SettingField.Count(Fixed.Of("IP configurations whose public IP reference azops can't read (count)"), unreadable)] : [];
-        var fronted = net.Units.Count(u => u.Configuration.Fronted);
-        var frontUnknown = net.Units.Any(u => !u.Configuration.FrontKnown);
+        // For a public IP, only the IP configurations that hold it say anything about it. One whose public IP
+        // reference azops can't read may hold it, so it is counted too.
+        var frontOf = net.Plan.Network == NetworkStart.PublicIp
+            ? net.Units.Where(u => u.Configuration.PublicIp.State == RefState.Unknown || units.Contains(u)).ToArray() : net.Units;
+        var fronted = frontOf.Count(u => u.Configuration.Fronted);
+        var frontUnknown = frontOf.Any(u => !u.Configuration.FrontKnown);
         SettingField[] front = fronted > 0 ? [SettingField.Count(Fixed.Of("IP configurations in a back-end pool of a load balancer or application gateway, or with an inbound NAT rule (count)"), fronted)] : [];
         var frontField = SettingField.Unknown(Fixed.Of("load balancer and application gateway references of an IP configuration"));
         var direct = SettingField.Count(Fixed.Of("IP configurations with a public IP attached directly (count)"), units.Length);
