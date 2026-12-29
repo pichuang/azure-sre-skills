@@ -15,7 +15,15 @@ public class SecurityNetworkRunTests
     };
 
     private static string[] Security(RunOutput run) => [.. run.Requests.Select(SecAzure.Source).Where(SecAzure.IsSecurity)];
-    private static string Section(RunOutput run) => run.Out[run.Out.IndexOf("\nSecurity\n", StringComparison.Ordinal)..];
+    // The output has the line ending of the machine it was written on, so it is read with one kind of line ending.
+    private static string Text(RunOutput run) => run.Out.ReplaceLineEndings("\n");
+    private static int SecurityAt(string text)
+    {
+        var at = text.IndexOf("\nSecurity\n", StringComparison.Ordinal);
+        Assert.True(at >= 0, "The report has no Security section.");
+        return at;
+    }
+    private static string Section(RunOutput run) => Text(run)[SecurityAt(Text(run))..];
     private static string State(RunOutput run, string source) => SecAzure.SourceOf(run, source).GetProperty("state").GetString()!;
     private static JsonElement Finding(RunOutput run, string rule) => run.Json().GetProperty("security").GetProperty("findings").EnumerateArray()
         .Single(f => f.TryGetProperty("rule", out var r) && r.GetProperty("id").GetString() == rule);
@@ -57,7 +65,7 @@ public class SecurityNetworkRunTests
     [Fact]
     public async Task TheHealthReportIsTheSameWhateverTheNetworkChecksRead()
     {
-        static string Health(RunOutput run) => run.Out[..run.Out.IndexOf("\nSecurity\n", StringComparison.Ordinal)];
+        static string Health(RunOutput run) => Text(run)[..SecurityAt(Text(run))];
         var none = await new SecAzure().RunAsync();
         var hit = await Azure(Net.Vm(subnet: [Net.Allow()])).RunAsync();
         var failed = await Azure(Net.Vm(), (source, _) => source == "nics" ? RecordingHandler.Error(HttpStatusCode.InternalServerError, "InternalServerError") : null).RunAsync();

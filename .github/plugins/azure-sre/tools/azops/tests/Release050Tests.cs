@@ -331,7 +331,8 @@ public sealed class Release050Tests
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "global.json")))
             dir = dir.Parent;
-        return File.ReadAllText(Path.Combine([dir!.FullName, .. parts]));
+        // A checkout can have either line ending; the tests read one.
+        return File.ReadAllText(Path.Combine([dir!.FullName, .. parts])).ReplaceLineEndings("\n");
     }
 
     private static string Skill(string name) => Repo(".github", "plugins", "azure-sre", "skills", name, "SKILL.md");
