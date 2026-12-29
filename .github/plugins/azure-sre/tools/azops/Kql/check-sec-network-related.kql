@@ -4,7 +4,8 @@
 // list in Azure: azops compares it with the rows it got. It is null when the resource has no such list, and 0 when
 // the list is empty; either way there is one row whose item fields are null. The ID, name and type of each item are
 // returned so that azops can check that the row belongs to the resource it came with. The rows are ordered by the ID
-// of the resource and then by the ID of the item, so that no two rows have the same place. The address prefixes of a rule are used to compare and are never printed; the rule's description is not read.
+// of the resource and then by the ID of the item, so that no two rows have the same place. For a public IP, the IDs of
+// what it is attached to (an IP configuration, or a NAT gateway) are used to tell the kind of resource and are never printed. The address prefixes of a rule are used to compare and are never printed; the rule's description is not read.
 // params: ids (lowercase string literals, separated by commas)
 resources
 | where type in~ ('microsoft.network/virtualnetworks', 'microsoft.network/networksecuritygroups', 'microsoft.network/publicipaddresses')
@@ -17,6 +18,7 @@ resources
 | project id, type = tolower(type), itemCount,
           skuName = sku.name,
           ipConfigurationId = properties.ipConfiguration.id,
+          natGatewayId = properties.natGateway.id,
           itemId = item.id,
           itemName = item.name,
           itemType = item.type,

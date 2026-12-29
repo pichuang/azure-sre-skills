@@ -404,8 +404,13 @@ internal static partial class SecurityRules
     /// Public network access with a firewall that allows by default. Both fields must be known. SecuredByPerimeter is
     /// a known value that is neither a hit nor a no-hit: a network security perimeter decides, and its rules are not
     /// read here, so the rule needs confirmation whatever the firewall of the resource says.
+    /// For a key vault two more forms are judged, both from Key Vault's own documentation:
+    /// - Public network access is Disabled: not flagged, whatever the firewall fields hold or lack. The documentation
+    ///   says that this setting overrides the firewall rules; trusted Microsoft services can still be let through.
+    /// - Public network access is Enabled and the row has no firewall setting at all (no default action and neither
+    ///   list): the firewall is off by default, so it is probably off. No value was read, so it needs confirmation.
     /// </summary>
-    private static SettingResult OpenNetwork(SettingRule rule, JsonElement row, params SettingField[] more)
+    private static SettingResult OpenNetwork(SettingRule rule, JsonElement row, bool vault, params SettingField[] more)
     {
         var network = Word(row, "publicNetworkAccess", AccessWithPerimeter);
         var action = Word(row, "defaultAction", DefaultActions);
@@ -414,16 +419,22 @@ internal static partial class SecurityRules
             SettingField.Count(Fixed.Of("networkAcls.virtualNetworkRules (count)"), Number(row, "virtualNetworkRuleCount")), .. more];
         if (network.Is(Perimeter))
             return Result(rule, SettingOutcome.Unconfirmed, fields) with { Note = SettingNote.PerimeterRulesNotRead };
+        static bool Gone(JsonElement row, string field) => row.Field(field).ValueKind is JsonValueKind.Undefined or JsonValueKind.Null;
+        if (vault && network.Is("Disabled"))
+            return Result(rule, SettingOutcome.NoHit, fields) with { Note = SettingNote.PublicAccessOff };
+        if (vault && network.Is("Enabled") && action.State == Known.NotReturned && Gone(row, "ipRuleCount") && Gone(row, "virtualNetworkRuleCount"))
+            return Result(rule, SettingOutcome.Unconfirmed, fields) with { Note = SettingNote.FirewallNotReturned };
         var outcome = network.State != Known.Yes || action.State != Known.Yes ? SettingOutcome.FieldUnknown
             : network.Is("Enabled") && action.Is("Allow") ? SettingOutcome.Hit : SettingOutcome.NoHit;
-        return Result(rule, outcome, fields);
+        // Said beside Defender's verdict when it has one: Defender also reports on the default action.
+        return Result(rule, outcome, fields) with { Note = !vault && network.Is("Disabled") && action.Is("Allow") ? SettingNote.PublicAccessOffDefaultAllows : null };
     }
 
     private static IEnumerable<SettingResult> StorageResults(JsonElement row) =>
     [
         OnFlag(StorageRules[0], Fixed.Of("supportsHttpsTrafficOnly"), Flag(row, "supportsHttpsTrafficOnly"), hit: false),
         OnFlag(StorageRules[1], Fixed.Of("allowBlobPublicAccess"), Flag(row, "allowBlobPublicAccess"), hit: true),
-        OpenNetwork(StorageRules[2], row, Bypass(row)),
+        OpenNetwork(StorageRules[2], row, false, Bypass(row)),
         OnWord(StorageRules[3], Fixed.Of("minimumTlsVersion"), Word(row, "minimumTlsVersion", StorageTlsVersions), "TLS1_0", "TLS1_1"),
         OnFlag(StorageRules[4], Fixed.Of("allowSharedKeyAccess"), Flag(row, "allowSharedKeyAccess"), hit: true)
     ];
@@ -448,7 +459,7 @@ internal static partial class SecurityRules
         [
             k1,
             OnFlag(VaultRules[1], Fixed.Of("enableSoftDelete"), softDelete, hit: false),
-            OpenNetwork(VaultRules[2], row),
+            OpenNetwork(VaultRules[2], row, true),
             // Who is in the access policies is not read: only how many there are.
             OnFlag(VaultRules[3], Fixed.Of("enableRbacAuthorization"), Flag(row, "enableRbacAuthorization"), hit: false,
                 SettingField.Count(Fixed.Of("accessPolicies (count)"), Number(row, "accessPolicyCount")))
@@ -518,7 +529,7 @@ internal static partial class SecurityRules
     private static SettingResult Limited(SettingResult result, NotCheckedWhy? gap) => gap is not { } why ? result : result.Outcome switch
     {
         SettingOutcome.Hit => result with { Gap = why },
-        SettingOutcome.Unconfirmed when result.Note != SettingNote.PurgeProtectionNotReturned => result with { Gap = why },
+        SettingOutcome.Unconfirmed when result.Note is not (SettingNote.PurgeProtectionNotReturned or SettingNote.FirewallNotReturned) => result with { Gap = why },
         SettingOutcome.FieldUnknown or SettingOutcome.NotRead => result,
         _ => new(result.Rule, SettingOutcome.NotRead) { Why = why }
     };
@@ -714,6 +725,8 @@ internal static partial class SecurityRules
                 ]));
                 // A site without an identity has no identity object at all, so a missing type is not read as "None".
                 results.AddRange(From(own, [rules[5]], r => [OnWord(rules[5], Fixed.Of("identity.type"), Word(r, "identityType", IdentityTypes), "None")]));
+                // No check reads who may reach the app: said every time, so that their absence is not read as "none".
+                notes.Add(new(NotCheckedWhat.AccessRestrictions, NotCheckedWhy.NotRead));
                 break;
             }
             default:

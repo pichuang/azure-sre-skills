@@ -338,7 +338,7 @@ public class SecuritySettingsIntegrationTests
         Assert.Contains("Setting check S5 \"Storage accounts should prevent shared key access\" [Medium]", run.Out);
         Assert.Contains("- Setting S4 \"Storage accounts should have the specified minimum TLS version\": FieldUnknown (minimumTlsVersion = NotReturned).", run.Out);
         Assert.Contains("- Settings of the resource (Resource Graph): Complete, 1 row in 1 page.", run.Out);
-        Assert.Contains("Security: confirmed risk items 1; items that need confirmation 1;", run.Out);
+        Assert.Contains("Security, a separate part: confirmed risk items 1; items that need confirmation 1;", run.Out);
         Assert.DoesNotContain("azops has no setting checks for this type", run.Out);
     }
 
@@ -414,7 +414,7 @@ public class SecuritySettingsIntegrationTests
         Assert.Contains("- Defender alerts: RowsNotUsed, 0 rows in 1 page; 1 more row of the reply was not used.", run.Out);
         Assert.Contains("- Policy states: NotThisResource, 1 row.", run.Out);
         Assert.Contains("- Defender alerts: NotThisResource, 1 row.", run.Out);
-        Assert.Contains("Security: confirmed risk items 0; items that need confirmation 0;", run.Out);
+        Assert.Contains("Security, a separate part: confirmed risk items 0; items that need confirmation 0;", run.Out);
         Assert.DoesNotMatch(new Regex("stexample01", RegexOptions.IgnoreCase), run.Out);
     }
 }

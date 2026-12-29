@@ -59,8 +59,14 @@ internal static class Net
     {
         ["id"] = id, ["type"] = NicType, ["ipConfigurationCount"] = ips.Length, ["enableIPForwarding"] = forwarding, ["nsgId"] = nsg,
         ["ipConfigurationName"] = ip.Name, ["ipConfigurationId"] = ip.ConfigurationId ?? $"{id}/ipConfigurations/{ip.Name}", ["itemType"] = ip.ItemType, ["addressVersion"] = ip.Version, ["privateAddress"] = ip.Address, ["subnetId"] = ip.Subnet, ["publicIpId"] = ip.PublicIp,
-        ["loadBalancerPoolCount"] = ip.Pools, ["inboundNatRuleCount"] = ip.NatRules, ["gatewayPoolCount"] = ip.GatewayPools
+        ["loadBalancerPoolCount"] = Count(ip.Pools), ["inboundNatRuleCount"] = Count(ip.NatRules), ["gatewayPoolCount"] = Count(ip.GatewayPools)
     })).ToArray();
+
+    /// <summary>For a count of front-end references: the query gave null, which it does when the field is there and is not a list.</summary>
+    public static readonly object NullCount = new();
+
+    // The query gives 0 when the IP configuration has no such field, so that is what a row holds unless the test says otherwise.
+    private static object? Count(object? given) => given is null ? 0 : ReferenceEquals(given, NullCount) ? null : given;
 
     private static readonly string[] ItemFields = ["itemId", "itemName", "itemType", "subnetNsgId", "ruleName", "rulePriority", "ruleDirection", "ruleAccess", "ruleProtocol", "sourcePrefix", "sourcePrefixes",
         "sourcePort", "sourcePorts", "destinationPrefix", "destinationPrefixes", "destinationPort", "destinationPorts", "sourceGroupCount", "destinationGroupCount"];
@@ -76,8 +82,8 @@ internal static class Net
     public static string[] VnetRows(string id, params (string Subnet, string? Nsg)[] subnets) => subnets.Length == 0 ? [J(Related(id, VnetType, 0))]
         : subnets.Select(s => J(new(Related(id, VnetType, subnets.Length)) { ["itemId"] = s.Subnet, ["itemName"] = s.Subnet.Split('/')[^1], ["itemType"] = SubnetType, ["subnetNsgId"] = s.Nsg })).ToArray();
 
-    public static string PipRow(string id, string? sku = "Standard", string? ipConfiguration = null) =>
-        J(new(Related(id, PublicIpType, null)) { ["skuName"] = sku, ["ipConfigurationId"] = ipConfiguration });
+    public static string PipRow(string id, string? sku = "Standard", string? ipConfiguration = null, string? natGateway = null) =>
+        J(new(Related(id, PublicIpType, null)) { ["skuName"] = sku, ["ipConfigurationId"] = ipConfiguration, ["natGatewayId"] = natGateway });
 
     /// <summary>One security rule. Inbound, TCP, from anywhere, to anywhere, unless said otherwise. set changes or removes (Cfg.Absent) any field.</summary>
     public static Dictionary<string, object?> Rule(string name, int priority, string access, string port = "3389", string source = "*", string destination = "*",

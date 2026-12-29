@@ -62,6 +62,9 @@ public class BuildScriptTests
             new Dictionary<string, string?> { ["DOTNET"] = script });
         Assert.Equal(2, r.ExitCode);
         Assert.Contains("azops requires the .NET 10 SDK", r.Output);
+        // The message also says how to fix it.
+        Assert.Contains("put its folder first on PATH", r.Output);
+        Assert.Contains("dotnet --list-sdks", r.Output);
     }
 
     // A runner or a laptop can have a newer SDK next to .NET 10. dotnet then uses the newest one unless a global.json

@@ -49,7 +49,7 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     $version = (& $sdk --version | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or -not $version.StartsWith('10.')) {
-        [Console]::Error.WriteLine("azops requires the .NET 10 SDK; $sdk reports $version")
+        [Console]::Error.WriteLine("azops requires the .NET 10 SDK; $sdk reports $version. Install the .NET 10 SDK (https://dotnet.microsoft.com/download/dotnet/10.0), or put its folder first on PATH when another SDK is found before it, and check with 'dotnet --list-sdks'. To install azops without building it, use the installer in the repository's README.")
         exit 2
     }
 

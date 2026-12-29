@@ -549,12 +549,12 @@ public class SecurityNetworkReview1Tests
         scene.Own.Add(Net.PipRow(Net.Pip(1), "Standard", null));
         var report = scene.Report();
         Assert.Equal(("NotChecked:NotSupported", "NotChecked:NotSupported"), (Net.Where(report, "V1"), Net.Where(report, "V2")));
-        Assert.Contains("the IP configuration the public IP is attached to = NotReturned", Sec.Text(report));
+        Assert.Contains("what the public IP is attached to = NotReturned", Sec.Text(report));
         Assert.DoesNotContain("no IP configuration of a network interface", Sec.Text(report));
         // Attached to something else: that is said, without its ID.
         scene.Own.Clear();
         scene.Own.Add(Net.PipRow(Net.Pip(1), "Standard", $"{Net.Rg}/Microsoft.Network/loadBalancers/lb-example/frontendIPConfigurations/front"));
-        Assert.Contains("the public IP is attached to = something that is not an IP configuration of a network interface", Sec.Text(scene.Report()));
+        Assert.Contains("the public IP is attached to = a load balancer", Sec.Text(scene.Report()));
         Assert.DoesNotContain("lb-example", Sec.Text(scene.Report()) + SecurityOutput.Json(scene.Report()));
     }
 

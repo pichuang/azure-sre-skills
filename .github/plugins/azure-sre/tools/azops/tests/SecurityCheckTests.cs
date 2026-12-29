@@ -272,7 +272,9 @@ public class SecurityCheckTests
         Assert.Contains("Confirmed risk (6 items, 5 listed)", text);
         Assert.Contains("Needs confirmation (1 item, all listed)", text);
         Assert.Contains("Not listed: 1 item (Defender High 1).", text);
-        Assert.Contains("6. Setting check T1 \"Example setting rule\" [Medium]", text);
+        // The item keeps its number, 7: the sixth is the one that is not listed. The JSON gives the same number.
+        Assert.Contains("7. Setting check T1 \"Example setting rule\" [Medium]", text);
+        Assert.Equal(7, r.Findings.Single(f => f.SettingHit).Number);
     }
 
     [Fact]
@@ -323,13 +325,15 @@ public class SecurityCheckTests
     }
 
     [Fact]
-    public void T18_AnUnknownFieldUnderADefenderItemIsNotASecondItem()
+    public void T18_AnUnknownFieldUnderADefenderItemIsNotASecondItemAndIsCountedAsNotChecked()
     {
         var r = Eval(assessments: Sec.Rows(Sec.Assessment("key-t1", "Example setting rule", severity: "Medium")), settings: [new(Medium, SettingOutcome.FieldUnknown)]);
         var one = Assert.Single(r.Findings);
         Assert.Equal([EvidenceKind.DefenderVerdict, EvidenceKind.SettingFieldUnknown], one.Evidence.Select(e => e.Kind));
         Assert.False(one.SettingHit);
-        Assert.Null(Sec.NotChecked(r, NotCheckedWhat.Setting, NotCheckedWhy.FieldUnknown));
+        // The check was not made, so it is counted, whatever Defender says about the same check. The two name each other.
+        Assert.Equal(1, Sec.NotChecked(r, NotCheckedWhat.Setting, NotCheckedWhy.FieldUnknown)!.DefenderItem);
+        Assert.Equal(1, r.SettingsNotChecked);
         Assert.Contains("Setting read this time: the field was not returned or has a value azops does not know (T1 \"Example setting rule\")", Sec.Text(r));
     }
 
@@ -381,7 +385,7 @@ public class SecurityCheckTests
         Assert.Equal((4, 3, 5), (r.Users, r.Groups, r.ServicePrincipals));
         Assert.Equal((3, 2, 1), (r.Owner, r.Contributor, r.UserAccessAdministrator));
         Assert.Equal("Security: Complete (reads finished; 1 source returned no data)", SecurityOutput.Headline(one));
-        Assert.Contains("Security: confirmed risk items 2; items that need confirmation 10; entries under Not checked ", SecurityOutput.Conclusion(one)[1]);
+        Assert.StartsWith("Security, a separate part: confirmed risk items 2; items that need confirmation 10; setting checks not checked 0; entries under Not checked ", Assert.Single(SecurityOutput.Conclusion(one)));
 
         // Example 2: a storage account whose sign-in reads almost nothing. One setting meets a Medium rule.
         var two = SecurityCheck.Evaluate(Sec.Ev(roles: Sec.Rows(ReadProblem.Denied) with { HttpStatus = 403, Code = ErrorCode.AuthorizationFailed },
@@ -403,7 +407,7 @@ public class SecurityCheckTests
         Assert.Equal((0, 2), (three.Counts.ConfirmedRisk, three.Counts.NeedsConfirmation));
         Assert.All(three.Findings, f => Assert.True(f is { Listed: true, SameDefinitionElsewhere: true }));
         Assert.False(NoneFound(three, CheckedNoneKind.DefenderNoUnhealthy));
-        Assert.Equal("Security: Complete (reads finished; 1 source returned no data)", SecurityOutput.Headline(three));
+        Assert.Equal("Security: Complete (reads finished; 1 source returned no data; 1 setting check not checked)", SecurityOutput.Headline(three));
         Assert.Contains("The plan for this resource type (KeyVaults) is Free.", Sec.Text(three));
         Assert.Equal((7, 3, 3, 1, 0), (three.RoleAssignments!.Total, three.RoleAssignments.ManagementGroup, three.RoleAssignments.Subscription, three.RoleAssignments.ResourceGroup, three.RoleAssignments.Resource));
     }

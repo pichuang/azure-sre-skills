@@ -21,6 +21,8 @@ If one is missing, ask for that one only and show the example `/az-run vm-app-01
 
 ## 2. Run azops
 
+Before step 1, find azops and run the capability check ([Find azops](#find-azops)). Create no file and no folder until a copy has passed it: when none passes, or the check is refused, stop there with nothing to remove.
+
 The script can hold secrets, so it goes in a private folder outside the repository and is removed on every path out of this skill. If the session is ended from outside, the file can remain; the removal step can't cover that.
 
 1. Make the folder. `mktemp -d` creates it for the current user only, under the system's temporary folder:
@@ -175,6 +177,10 @@ If no candidate passes, tell the user which copies you tried and what each print
 2. Or build from source: `bash tools/azops/build.sh` in the plugin folder builds azops with the .NET 10 SDK and PowerShell 7 (the first build downloads packages and takes a few minutes). On Windows, `.\tools\azops\build.ps1` run from PowerShell in the plugin folder does the same.
 
 Then stop. Don't answer the question with Azure CLI, Resource Graph, or KQL queries of your own, and don't answer from memory.
+
+A command that your client refused to run is not a copy that failed the check. When the capability check or azops itself is refused (a permission request that was denied, or that nobody could answer in a non-interactive session), say that the client didn't allow the command, quote its message, and tell the user to allow `azops` in the client's permission settings. In GitHub Copilot CLI's non-interactive mode a resource ID that starts with `/` is also checked as a file path: giving the resource by name avoids that, and the repository's README has the option for a full ID and what it removes. Don't tell the user to allow all paths or all tools yourself. Don't give the install commands for that: installing azops again changes nothing.
+
+When the user has already installed azops in this conversation and the check still fails, don't give the same install commands again. Say what the copy printed and what this skill expects. A different ID means the plugin and azops are different versions: the user updates the one that is behind (`copilot plugin update azure-sre@pichuang` for the plugin), or builds from source when no release has a matching azops yet. The same ID from a copy that wasn't used means another copy was tried first; name it.
 
 ## Read the result
 

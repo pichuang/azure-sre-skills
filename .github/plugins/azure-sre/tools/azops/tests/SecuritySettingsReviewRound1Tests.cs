@@ -28,10 +28,12 @@ public class SecuritySettingsReviewRound1Tests
         var row = Sec.Rows(problem, Cfg.Row(Cfg.Storage, Cfg.StorageType));
         var report = Cfg.Report(Cfg.Storage, row, HighUnhealthy(S1, Cfg.Storage));
         var item = Assert.Single(report.Findings);
-        Assert.Equal((FindingClass.ConfirmedRisk, false, 1), (item.Class, item.Contradiction, item.Evidence.Count));
+        // The verdict keeps its class. The check of the same key that was not read is named beside it, and never as a value.
+        Assert.Equal((FindingClass.ConfirmedRisk, false), (item.Class, item.Contradiction));
+        Assert.Equal([EvidenceKind.DefenderVerdict, EvidenceKind.SettingNotRead], item.Evidence.Select(e => e.Kind));
         Assert.DoesNotContain(report.CheckedNoneFound, n => n.Kind == CheckedNoneKind.SettingNoHit);
         Assert.All(SecurityRules.For(Cfg.StorageType), rule => Assert.Equal("NotRead", Cfg.Where(report, rule.Id)));
-        Assert.DoesNotContain("does not meet the condition", Sec.Text(report));
+        Assert.DoesNotContain("found nothing to flag", Sec.Text(report));
     }
 
     [Theory]

@@ -602,7 +602,7 @@ public partial class TriageTests
     {
         var report = ResourceCheck.Evaluate(Check(), false);
         Assert.Equal("Healthy", report.Verdict);
-        Assert.StartsWith("No problem found with vm-app-01: it exists, provisioningState is Succeeded, Resource Health reports Available when read", report.Answer);
+        Assert.StartsWith("No availability or operations problem found with vm-app-01: it exists, provisioningState is Succeeded, Resource Health reports Available when read", report.Answer);
         Assert.Contains(report.Basis, c => c.Contains("Changes in the last 7d (2026-11-29 12:00:00 to 2026-12-06 12:00:00): 0 Activity Log operation(s) with an operation ID (0 succeeded, 0 failed); 0 Resource Graph change record(s)."));
         Assert.Contains("no alert marked Fired can be read as the current state.", report.Answer);
         Assert.Contains(report.Conclusion, c => c.Contains("child resources were not checked"));
@@ -861,5 +861,369 @@ public partial class TriageTests
         Assert.Null(TriageOutput.Prompt(new StringWriter(), new StringReader("9\n"), issue));
         Assert.Null(TriageOutput.Prompt(new StringWriter(), new StringReader("\n"), issue));
         Assert.Null(TriageOutput.Prompt(new StringWriter(), new StringReader("vm-app-01\n"), issue));
+    }
+
+    // ---- 0.5.0: what the first sentence says ----
+
+    [Fact]
+    public void AHealthyAnswerSaysThatItIsAboutAvailabilityAndOperations()
+    {
+        var report = ResourceCheck.Evaluate(Check(), false);
+        Assert.Equal("Healthy", report.Verdict);
+        Assert.StartsWith("No availability or operations problem found with vm-app-01: it exists", report.Answer);
+        Assert.Equal(0, report.ExitCode);
+    }
+
+    [Fact]
+    public void ACurrentBlockIsTheFirstSentenceAndThePastIsTheSecond()
+    {
+        var report = ConnEvaluator.Evaluate(Evidence([Coverage(), Leg("conn-fw-network")], srcNsg: NsgJson("Outbound", "Deny", name: "deny-out")), false);
+        Assert.Equal("Inconclusive", report.Verdict);
+        Assert.StartsWith("The current rules would block 10.0.1.4 -> 10.0.2.5, destination port 443", report.Answer);
+        Assert.Contains("NSG nsg-app: Deny by rule deny-out (priority 200)", report.Answer.Split("About the past")[0]);
+        // The past stays what the logs say, and the current block is not written into it.
+        Assert.Contains("That is the state when read, not a record: it does not show that traffic was blocked before.", report.Answer);
+        Assert.Contains("About the past: Can't tell whether 10.0.1.4 -> 10.0.2.5", report.Answer);
+        Assert.Contains(report.Conclusion, c => c.StartsWith("Past (", StringComparison.Ordinal) && c.EndsWith("Inconclusive.", StringComparison.Ordinal));
+
+        // Without a current block the first sentence is about the past, as before, and nothing says the connection works.
+        var open = ConnEvaluator.Evaluate(Evidence([Coverage(), Leg("conn-fw-network")]), false);
+        Assert.Equal("NoBlockInEvaluatedLayers", Details(open).Current);
+        Assert.StartsWith("Can't tell whether 10.0.1.4 -> 10.0.2.5", open.Answer);
+        Assert.DoesNotContain("would block", open.Answer);
+        Assert.Contains(open.Conclusion, c => c.Contains("Passing these layers does not show that the connection works"));
+    }
+
+    private static Outcome<JsonElement[]> HealthError(int status, string code) =>
+        new(SourceWords.QueryFailed, null, $"Azure request failed (HTTP {status}, {code}).") { Code = code, HttpStatus = status };
+
+    [Fact]
+    public void AResourceTypeWithoutResourceHealthIsNotAFailedReadAndIsNotCalledHealthy()
+    {
+        var report = ResourceCheck.Evaluate(Check(healthOutcome: HealthError(422, "UnsupportedResourceType")), false);
+        Assert.Equal("NoIssueFound (no Resource Health for this type)", report.Verdict);
+        Assert.Equal(TriageReport.Complete, report.Status);
+        Assert.Equal(0, report.ExitCode);
+        Assert.Equal(SourceWords.NotApplicable, report.Sources.Single(s => s.Source == "Resource Health").Status);
+        Assert.StartsWith("Azure has no Resource Health for the type of vm-app-01, so azops can't say that it is available.", report.Answer);
+        Assert.Contains("The other sources needed to judge health were all read and show no availability or operations problem", report.Answer);
+        Assert.DoesNotContain("No availability or operations problem found with", report.Answer);
+        Assert.DoesNotContain("Resource Health reports Available", report.Answer);
+        Assert.DoesNotContain(report.Unknown, u => u.Contains("Why Resource Health could not be read"));
+        Assert.Contains(report.Unknown, u => u.Contains("no Resource Health for this resource type"));
+
+        // Another source failed: the run is incomplete as before.
+        var partial = ResourceCheck.Evaluate(Check(healthOutcome: HealthError(422, "UnsupportedResourceType"), activity: null), false);
+        Assert.Equal(1, partial.ExitCode);
+        Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy", partial.Answer);
+        Assert.Contains("no Resource Health for this resource type", partial.Answer);
+    }
+
+    [Theory]
+    [InlineData(422, "SomethingElse")]
+    [InlineData(400, "UnsupportedResourceType")]
+    [InlineData(500, "UnsupportedResourceType")]
+    [InlineData(403, "UnsupportedResourceType")]
+    public void AnyOtherResourceHealthErrorIsStillAFailedRead(int status, string code)
+    {
+        var report = ResourceCheck.Evaluate(Check(healthOutcome: status == 403
+            ? HealthError(status, code) with { Status = SourceWords.PermissionDenied } : HealthError(status, code)), false);
+        Assert.NotEqual(SourceWords.NotApplicable, report.Sources.Single(s => s.Source == "Resource Health").Status);
+        Assert.Equal(1, report.ExitCode);
+        Assert.Equal("NoIssueFound (partial coverage)", report.Verdict);
+        Assert.Contains("Resource Health could not be read", report.Answer);
+    }
+
+    [Fact]
+    public void AStateThatWasReadAndIsUnknownIsNotSaidToBeUnread()
+    {
+        var report = ResourceCheck.Evaluate(Check(health: Health("Unknown"), activity: Activity("Failed")), false);
+        Assert.Equal("FindingsFound (partial coverage)", report.Verdict);
+        Assert.DoesNotContain("not everything was read", report.Answer);
+        Assert.Contains("Not known or not read: Resource Health reports Unknown", report.Answer);
+    }
+
+    [Fact]
+    public void TheNamesOfChangedPropertiesAreInOneOrderWhateverOrderAzureGivesThem()
+    {
+        static string Row(string names) => $$"""[{"changedAt":"2026-12-05T03:20:10Z","target":"{{VmId}}","changeType":"Update","changedBy":"example","clientType":"example","operation":"","changedProperties":[{{names}}]}]""";
+        TriageReport With(string names) => ResourceCheck.Evaluate(Check() with { Changes = GraphRows(Row(names)) }, false);
+        var one = With("\"properties.b\",\"properties.a\",\"Properties.c\"");
+        var other = With("\"Properties.c\",\"properties.a\",\"properties.b\"");
+        Assert.Equal(one.Conclusion, other.Conclusion);
+        Assert.Equal(one.Basis, other.Basis);
+        Assert.Equal(["Properties.c", "properties.a", "properties.b"], ((CheckDetails)one.Details!).Changes[0].ChangedProperties);
+    }
+
+    // ---- 0.5.0, item 14: names ----
+
+    [Fact]
+    public async Task ANameThatOnlyChildResourcesHaveSaysHowAChildIsNamed()
+    {
+        var azure = new FakeReader { Page = PageOf(Candidate("partial", "sql-example/master", "microsoft.sql/servers/databases"), Candidate("partial", "sql-other/master", "microsoft.sql/servers/databases")) };
+        var (report, _) = await Run(azure, ArgsFor("check", "master"));
+        Assert.Equal(NameResolver.Ambiguous, report.Verdict);
+        Assert.Contains("A child resource is named <parent>/master, so its own name alone is not an exact match.", report.Answer);
+        // A name that is only part of another name gets no such sentence.
+        var other = await Run(new FakeReader { Page = PageOf(Candidate("partial", "vm-app-01-old")) }, ArgsFor("check", "vm-app"));
+        Assert.DoesNotContain("A child resource is named", other.Report.Answer);
+    }
+
+    [Fact]
+    public async Task ACandidateThatCanNotBeTypedIsSaidToBeOne()
+    {
+        var azure = new FakeReader { Page = PageOf(Candidate("partial", "vm app 01"), Candidate("partial", "vm-app-02")) };
+        var (report, _) = await Run(azure, ArgsFor("check", "vm"));
+        Assert.Contains(report.NextSteps, s => s.StartsWith("A candidate whose name has a space, or another character outside letters, digits and . _ - ( ), can't be given to this preview", StringComparison.Ordinal));
+        var plain = await Run(new FakeReader { Page = PageOf(Candidate("partial", "vm-app-01-old"), Candidate("partial", "vm-app-02")) }, ArgsFor("check", "vm-app"));
+        Assert.DoesNotContain(plain.Report.NextSteps, s => s.StartsWith("A candidate whose name has a space", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AnIdThatWasNotFoundGetsTheCommandThatSearchesByName()
+    {
+        var report = ResourceCheck.Evaluate(Check(resource: "[]"), false);
+        Assert.Equal("NotFound", report.Verdict);
+        Assert.Contains(report.NextSteps, s => s == "Check the resource ID, or search by name by giving the name in place of the ID; a search by name also lists similar names: azops check 'vm-app-01'");
+    }
+
+    // ---- 0.5.0 review round 1 ----
+
+    // "The other sources were all read" is said only when the list of sources says so.
+    [Theory]
+    [InlineData(403, "AuthorizationFailed")]
+    [InlineData(429, "TooManyRequests")]
+    [InlineData(500, "InternalServerError")]
+    [InlineData(422, "UnsupportedResourceName")]
+    public void ATypeWithoutResourceHealthWhoseHistoryFailedForAnotherReasonIsNotSaidToBeAllRead(int status, string code)
+    {
+        var failed = status == 403 ? HealthError(status, code) with { Status = SourceWords.PermissionDenied } : HealthError(status, code);
+        var report = ResourceCheck.Evaluate(Check(healthOutcome: HealthError(422, "UnsupportedResourceType")) with { HealthHistory = failed }, false);
+        Assert.Equal(1, report.ExitCode);
+        Assert.Equal(TriageReport.Partial, report.Status);
+        Assert.Equal("NoIssueFound (partial coverage)", report.Verdict);
+        Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy: the Resource Health status records for the period could not be read", report.Answer);
+        Assert.DoesNotContain("all read", report.Answer);
+        Assert.DoesNotContain("every source needed to judge health was read", report.Answer);
+        Assert.Contains("no Resource Health for this resource type", report.Answer);
+        Assert.Equal(SourceWords.NotApplicable, report.Sources.Single(s => s.Source == "Resource Health").Status);
+        Assert.NotEqual(SourceWords.NotApplicable, report.Sources.Single(s => s.Source == "Resource Health history").Status);
+    }
+
+    [Fact]
+    public void OnlyTheSameAnswerFromBothReadsOfResourceHealthLeavesNoGap()
+    {
+        var none = HealthError(422, "UnsupportedResourceType");
+        var both = ResourceCheck.Evaluate(Check(healthOutcome: none) with { HealthHistory = none }, false);
+        Assert.Equal((0, "NoIssueFound (no Resource Health for this type)"), (both.ExitCode, both.Verdict));
+        Assert.DoesNotContain(both.Sources, s => s.Source == "Resource Health history");
+
+        // The current state was read and the list says the type has none: the list is a failed read, as before.
+        var listOnly = ResourceCheck.Evaluate(Check() with { HealthHistory = none }, false);
+        Assert.Equal((1, "NoIssueFound (partial coverage)"), (listOnly.ExitCode, listOnly.Verdict));
+        Assert.DoesNotContain("every source needed to judge health was read", listOnly.Answer);
+
+        // The current state failed for another reason and the list says the type has none: still a failed read.
+        var currentFailed = ResourceCheck.Evaluate(Check(healthOutcome: HealthError(500, "InternalServerError")) with { HealthHistory = none }, false);
+        Assert.Equal((1, "NoIssueFound (partial coverage)"), (currentFailed.ExitCode, currentFailed.Verdict));
+        Assert.StartsWith("Can't yet tell whether vm-app-01 is healthy: Resource Health could not be read", currentFailed.Answer);
+    }
+
+    // Every way to a report that is not complete, against every sentence that says everything was read.
+    public static TheoryData<int?, string?, int?, string?, bool> ReadsOfResourceHealth()
+    {
+        var data = new TheoryData<int?, string?, int?, string?, bool>();
+        (int?, string?)[] outcomes = [(null, null), (422, "UnsupportedResourceType"), (422, "UnsupportedResourceName"), (403, "AuthorizationFailed"), (429, "TooManyRequests"), (500, "InternalServerError")];
+        foreach (var current in outcomes)
+            foreach (var history in outcomes)
+                foreach (var activity in new[] { true, false })
+                    data.Add(current.Item1, current.Item2, history.Item1, history.Item2, activity);
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(ReadsOfResourceHealth))]
+    public void AnAnswerSaysThatEverythingWasReadOnlyWhenNoSourceFailed(int? current, string? currentCode, int? history, string? historyCode, bool activity)
+    {
+        static Outcome<JsonElement[]>? Of(int? status, string? code) => status is null ? null
+            : status == 403 ? HealthError(403, code!) with { Status = SourceWords.PermissionDenied } : HealthError(status.Value, code!);
+        var evidence = Check(healthOutcome: Of(current, currentCode), activity: activity ? "[]" : null) with { HealthHistory = Of(history, historyCode) ?? Read(Health("Available")) };
+        var report = ResourceCheck.Evaluate(evidence, false);
+        var unread = report.Sources.Any(s => s.Status is SourceWords.QueryFailed or SourceWords.PermissionDenied);
+        Assert.Equal(unread ? 1 : 0, report.ExitCode);
+        var saysAll = report.Answer.Contains("all read", StringComparison.Ordinal) || report.Answer.Contains("every source needed to judge health was read", StringComparison.Ordinal);
+        Assert.Equal(!unread, saysAll);
+        Assert.Equal(unread, report.Answer.StartsWith("Can't yet tell", StringComparison.Ordinal));
+        Assert.Equal(!unread && current is null, report.Verdict == "Healthy");
+    }
+
+    // The first sentence of a current block covers what was evaluated, and no more.
+    [Fact]
+    public void ABlockByAnNsgRuleIsSaidForTcpWhenNoProtocolWasAsked()
+    {
+        foreach (var dst in new[] { false, true })
+        {
+            var deny = NsgJson(dst ? "Inbound" : "Outbound", "Deny", name: "deny-it");
+            var report = ConnEvaluator.Evaluate(dst ? Evidence([Coverage(), Leg("conn-fw-network")], dstNsg: deny) : Evidence([Coverage(), Leg("conn-fw-network")], srcNsg: deny), false);
+            Assert.Equal("WouldBlock", Details(report).Current);
+            var first = report.Answer.Split(" About the past: ")[0];
+            Assert.StartsWith("The current rules would block 10.0.1.4 -> 10.0.2.5, destination port 443, protocol TCP: ", first);
+            Assert.DoesNotContain("any protocol", first);
+            Assert.Contains("The NSG rules were evaluated for TCP only; no protocol was given, and no other protocol was evaluated.", first);
+            Assert.Contains(dst ? "The destination NIC's effective inbound NSG rules deny it" : "The source NIC's effective outbound NSG rules deny it", first);
+            // The past keeps the scope of the question.
+            Assert.Contains(" About the past: Can't tell whether 10.0.1.4 -> 10.0.2.5, destination port 443, any protocol was blocked", report.Answer);
+        }
+        // With TCP asked for, the scope is the question's and nothing is added.
+        var tcp = ConnEvaluator.Evaluate(Evidence([Coverage(), Leg("conn-fw-network")], srcNsg: NsgJson("Outbound", "Deny", name: "deny-it")) with { Protocol = "TCP" }, false);
+        Assert.StartsWith("The current rules would block 10.0.1.4 -> 10.0.2.5, destination port 443, protocol TCP: ", tcp.Answer);
+        Assert.DoesNotContain("no protocol was given", tcp.Answer);
+    }
+
+    [Theory]
+    [InlineData(443, null, "destination port 443, any protocol")]
+    [InlineData(0, null, "any destination port, any protocol")]
+    [InlineData(443, "UDP", "destination port 443, protocol UDP")]
+    [InlineData(0, "ICMP", "any destination port, protocol ICMP")]
+    public void ADropByARouteKeepsTheScopeOfTheQuestionBecauseARouteDoesNotDependOnThePortOrTheProtocol(int port, string? protocol, string scope)
+    {
+        // The NSG would deny TCP too, but it is not the reason when it was not evaluated.
+        var evidence = Evidence([Coverage(), Leg("conn-fw-network")], port: port, srcRoute: RouteJson("10.0.2.0/24", "None")) with { Protocol = protocol };
+        var report = ConnEvaluator.Evaluate(evidence, false);
+        Assert.Equal("WouldBlock", Details(report).Current);
+        Assert.StartsWith($"The current route would drop 10.0.1.4 -> 10.0.2.5, {scope}: The source NIC's effective route for 10.0.2.5 is 10.0.2.0/24 with next hop None", report.Answer);
+        Assert.DoesNotContain("would block", report.Answer);
+        Assert.DoesNotContain("evaluated for TCP only; no protocol was given", report.Answer.Split(" About the past: ")[0]);
+    }
+
+    [Theory]
+    [InlineData(0, null)]
+    [InlineData(443, "UDP")]
+    [InlineData(443, "ICMP")]
+    public void AnNsgRuleThatWasNotEvaluatedIsNeverACurrentBlock(int port, string? protocol)
+    {
+        var evidence = Evidence([Coverage(), Leg("conn-fw-network")], port: port, srcNsg: NsgJson("Outbound", "Deny", name: "deny-it")) with { Protocol = protocol };
+        var report = ConnEvaluator.Evaluate(evidence, false);
+        Assert.Equal("Unknown", Details(report).Current);
+        Assert.StartsWith("Can't tell whether 10.0.1.4 -> 10.0.2.5", report.Answer);
+        Assert.DoesNotContain("would block", report.Answer);
+    }
+
+    // ---- 0.5.0 review round 2: every confirmed reason of a current block, from one list ----
+
+    public static TheoryData<string, string, string, string?, int> CurrentBlockCases()
+    {
+        var data = new TheoryData<string, string, string, string?, int>();
+        string[] states = ["blocks", "passes", "unknown"];
+        foreach (var src in states)
+            foreach (var dst in states)
+                foreach (var route in states)
+                    foreach (var protocol in new[] { null, "TCP", "UDP", "ICMP" })
+                        foreach (var port in new[] { 443, 0 })
+                            data.Add(src, dst, route, protocol, port);
+        return data;
+    }
+
+    private static ConnEvidence BlockCase(string src, string dst, string route, string? protocol, int port)
+    {
+        static Outcome<JsonElement[]> Failed() => new(SourceWords.QueryFailed, null, "HTTP 500");
+        var evidence = Evidence([Coverage(), Leg("conn-fw-network")], port: port,
+            srcRoute: RouteJson("10.0.2.0/24", route == "blocks" ? "None" : "VnetLocal"),
+            srcNsg: NsgJson("Outbound", src == "blocks" ? "Deny" : "Allow", name: "deny-out"),
+            dstNsg: NsgJson("Inbound", dst == "blocks" ? "Deny" : "Allow", name: "deny-in")) with { Protocol = protocol };
+        if (src == "unknown") evidence = evidence with { SrcNsg = Failed() };
+        if (dst == "unknown") evidence = evidence with { DstNsg = Failed() };
+        if (route == "unknown") evidence = evidence with { SrcRoutes = Read("[]") };
+        return evidence;
+    }
+
+    [Theory]
+    [MemberData(nameof(CurrentBlockCases))]
+    public void EveryConfirmedReasonOfACurrentBlockIsInTheFirstPartAndItsScopeIsThatOfTheEvidence(string src, string dst, string route, string? protocol, int port)
+    {
+        var report = ConnEvaluator.Evaluate(BlockCase(src, dst, route, protocol, port), false);
+        var parts = report.Answer.Split(" About the past: ");
+        var first = parts[0];
+
+        // What the evidence supports, worked out here from the inputs alone.
+        var nsgEvaluated = port > 0 && protocol is null or "TCP";   // NSG rules: TCP, and only with a port
+        var byRoute = route == "blocks";                             // a route: any port, any protocol
+        var bySource = nsgEvaluated && src == "blocks";
+        var byDestination = nsgEvaluated && dst == "blocks" && route == "passes";   // inbound rules need a known, direct path
+        var asked = "10.0.1.4 -> 10.0.2.5, " + (port > 0 ? $"destination port {port}" : "any destination port") + (protocol is null ? ", any protocol" : $", protocol {protocol}");
+        const string RouteReason = "The source NIC's effective route for 10.0.2.5 is 10.0.2.0/24 with next hop None, which drops the traffic.";
+        const string SourceReason = "The source NIC's effective outbound NSG rules deny it: NSG nsg-app: Deny by rule deny-out (priority 200).";
+        const string DestinationReason = "The destination NIC's effective inbound NSG rules deny it: NSG nsg-app: Deny by rule deny-in (priority 200).";
+        var now = report.Conclusion.Single(c => c.StartsWith("Now", StringComparison.Ordinal));
+
+        // Each reason is in the first part, the Now line of the conclusion (the JSON's too) when it is confirmed, and in neither when it is not.
+        foreach (var (confirmed, reason) in new[] { (byRoute, RouteReason), (bySource, SourceReason), (byDestination, DestinationReason) })
+        {
+            Assert.Equal(confirmed, first.Contains(reason, StringComparison.Ordinal));
+            Assert.Equal(confirmed, now.Contains(reason, StringComparison.Ordinal));
+            var scope = reason == RouteReason ? "route: any port and any protocol" : "NSG rule: TCP to destination port 443";
+            Assert.Equal(confirmed, report.Basis.Contains($"Current block ({scope}): {reason}"));
+        }
+        Assert.Equal(new[] { byRoute, bySource, byDestination }.Count(b => b), report.Basis.Count(b => b.StartsWith("Current block (", StringComparison.Ordinal)));
+
+        if (!byRoute && !bySource && !byDestination)
+        {
+            Assert.Single(parts);
+            Assert.DoesNotContain("would block", report.Answer);
+            Assert.DoesNotContain("would drop", report.Answer);
+            Assert.StartsWith($"Can't tell whether {asked} was blocked", report.Answer);
+            var unknown = !nsgEvaluated || src == "unknown" || dst == "unknown" || route == "unknown";
+            Assert.Equal(unknown ? "Unknown" : "NoBlockInEvaluatedLayers", Details(report).Current);
+        }
+        else
+        {
+            Assert.Equal(2, parts.Length);
+            Assert.Equal("WouldBlock", Details(report).Current);
+            Assert.StartsWith("Now (", now);
+            Assert.Contains("): WouldBlock. ", now);
+            // The widest confirmed reason opens the sentence, with its own scope: no wider and no narrower.
+            const string NsgScope = "for TCP to destination port 443";
+            if (byRoute)
+            {
+                Assert.StartsWith($"The current route would drop {asked}: {RouteReason}", first);
+                Assert.Equal(bySource, first.Contains($" NSG rules also deny it, {NsgScope}: {SourceReason}", StringComparison.Ordinal));
+                Assert.DoesNotContain("would block", first);
+            }
+            else
+            {
+                Assert.StartsWith("The current rules would block 10.0.1.4 -> 10.0.2.5, destination port 443, protocol TCP: ", first);
+                Assert.DoesNotContain("any protocol", first);
+                Assert.DoesNotContain("would drop", first);
+                Assert.Equal(protocol is null, first.Contains("The NSG rules were evaluated for TCP only; no protocol was given, and no other protocol was evaluated.", StringComparison.Ordinal));
+            }
+            Assert.EndsWith("That is the state when read, not a record: it does not show that traffic was blocked before.", first);
+            // The past keeps the scope of the question and takes nothing from the current state.
+            Assert.StartsWith($"Can't tell whether {asked} was blocked", parts[1]);
+        }
+
+        // The status, the verdict and the exit code are those of the same reads with nothing blocking.
+        string Calm(string state) => state == "blocks" ? "passes" : state;
+        var calm = ConnEvaluator.Evaluate(BlockCase(Calm(src), Calm(dst), Calm(route), protocol, port), false);
+        Assert.Equal((calm.Status, calm.Verdict, calm.ExitCode), (report.Status, report.Verdict, report.ExitCode));
+        Assert.Equal(Details(calm).History, Details(report).History);
+        using var json = JsonDocument.Parse(TriageOutput.Json(report));
+        Assert.Equal(report.Answer, json.RootElement.GetProperty("answer").GetString());
+        Assert.Equal(Details(report).Current, json.RootElement.GetProperty("details").GetProperty("current").GetString());
+    }
+
+    // Review round 2: "every source" is the sources the health judgement needs. A name that could not be read is not one of them.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheSentenceAboutWhatWasReadSpeaksOnlyForTheSourcesTheJudgementNeeds(bool noHealth)
+    {
+        var names = new Outcome<JsonElement[]>(SourceWords.PermissionDenied, null, "Azure request failed (HTTP 403, Authorization_RequestDenied).");
+        var report = ResourceCheck.Evaluate((noHealth ? Check(healthOutcome: HealthError(422, "UnsupportedResourceType")) : Check()) with { Directory = names }, false);
+        Assert.Equal((0, TriageReport.Complete), (report.ExitCode, report.Status));
+        Assert.Equal(noHealth ? "NoIssueFound (no Resource Health for this type)" : "Healthy", report.Verdict);
+        Assert.Equal(SourceWords.NotEvaluated, report.Sources.Single(s => s.Source == "Microsoft Graph (display names)").Status);
+        Assert.Contains(noHealth ? "The other sources needed to judge health were all read" : "every source needed to judge health was read", report.Answer);
+        Assert.DoesNotContain("every source was read", report.Answer);
+        Assert.DoesNotContain("The other sources were all read", report.Answer);
     }
 }

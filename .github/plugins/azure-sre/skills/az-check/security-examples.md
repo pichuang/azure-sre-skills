@@ -9,9 +9,8 @@ Each example has two parts: what `azops check` prints for the security part, and
 Synthetic data: Defender returned 20 assessments for the resource (9 unhealthy: 2 High, 3 Medium, 4 Low; 8 healthy; 3 not applicable). 15 policy states, 2 of them not compliant. No alert matched the resource. 12 role assignments. The machine has one network interface with one IP configuration and a public IP; the NSG of its subnet has one rule, which denies everything, and the network interface has no NSG. Within one severity the items have the same risk level, so the newest status change comes first.
 
 ```text
-Conclusion (the two lines azops adds)
-  This conclusion covers availability and operations only.
-  Security: confirmed risk items 2; items that need confirmation 9; entries under Not checked 3. See Security.
+Conclusion (the line azops adds, the second of the conclusion)
+  Security, a separate part: confirmed risk items 2; items that need confirmation 9; setting checks not checked 0; entries under Not checked 3. See Security. The other lines of this conclusion cover availability and operations only.
 
 Security
   Security: Complete (reads finished; 1 source returned no data)
@@ -47,9 +46,9 @@ Security
   Not listed: 6 items (Defender Low 4, policy state NonCompliant 2). The JSON output has every item; in the portal, filter Defender for Cloud recommendations and Policy compliance to this resource.
   Confirmed means the record or the setting is as stated and its severity is High or Critical. It does not mean an attack is possible.
   Checked, none found
-  - The setting read this time does not meet the condition of V1 "Management ports should be closed on your virtual machines" (network interfaces in the machine's list (count) = 1; network interfaces that came back whole (count) = 1; IP configurations with a public IP attached directly (count) = 1; IP configuration and port entries (count) = 2; IP configuration and port entries where NSG settings show no allow (count) = 2; network interface "nic-1", IP configuration "ipconfig1" (IPv4), TCP 22 = NSG settings show no allow for any Internet source (subnet NSG: rule "deny-everything" denies it); network interface "nic-1", IP configuration "ipconfig1" (IPv4), TCP 3389 = NSG settings show no allow for any Internet source (subnet NSG: rule "deny-everything" denies it)). That is not Defender's verdict.
-  - The setting read this time does not meet the condition of V2 "All network ports should be restricted on network security groups associated to your virtual machine" (network interfaces in the machine's list (count) = 1; network interfaces that came back whole (count) = 1; IP configurations with a public IP attached directly (count) = 1; IP configuration and port entries (count) = 1; IP configuration and port entries where NSG settings show no allow (count) = 1; network interface "nic-1", IP configuration "ipconfig1" (IPv4), every TCP port = NSG settings show no allow for any Internet source (subnet NSG: rule "deny-everything" denies it)). That is not Defender's verdict.
-  - The setting read this time does not meet the condition of V4 "IP forwarding on your virtual machine should be disabled" (network interfaces in the machine's list (count) = 1; network interfaces that came back whole (count) = 1; network interfaces with enableIPForwarding = true (count) = 0; network interfaces with enableIPForwarding = false (count) = 1). That is not Defender's verdict.
+  - Check V1 "Management ports should be closed on your virtual machines" found nothing to flag in the setting read this time (network interfaces in the machine's list (count) = 1; network interfaces that came back whole (count) = 1; IP configurations with a public IP attached directly (count) = 1; IP configuration and port entries (count) = 2; IP configuration and port entries where NSG settings show no allow (count) = 2; network interface "nic-1", IP configuration "ipconfig1" (IPv4), TCP 22 = NSG settings show no allow for any Internet source (subnet NSG: rule "deny-everything" denies it); network interface "nic-1", IP configuration "ipconfig1" (IPv4), TCP 3389 = NSG settings show no allow for any Internet source (subnet NSG: rule "deny-everything" denies it)). That is not Defender's verdict.
+  - Check V2 "All network ports should be restricted on network security groups associated to your virtual machine" found nothing to flag in the setting read this time (network interfaces in the machine's list (count) = 1; network interfaces that came back whole (count) = 1; IP configurations with a public IP attached directly (count) = 1; IP configuration and port entries (count) = 1; IP configuration and port entries where NSG settings show no allow (count) = 1; network interface "nic-1", IP configuration "ipconfig1" (IPv4), every TCP port = NSG settings show no allow for any Internet source (subnet NSG: rule "deny-everything" denies it)). That is not Defender's verdict.
+  - Check V4 "IP forwarding on your virtual machine should be disabled" found nothing to flag in the setting read this time (network interfaces in the machine's list (count) = 1; network interfaces that came back whole (count) = 1; network interfaces with enableIPForwarding = true (count) = 0; network interfaces with enableIPForwarding = false (count) = 1). That is not Defender's verdict.
   Not checked
   - Other ways in and other filters: Virtual Network Manager security admin rules, load balancer and application gateway front ends, Azure Firewall DNAT rules, routes, UDP, and scale sets. The NSG lines say what the NSG settings allow, never whether a connection can be made: NotRead. azops does not read this.
   - Group members, eligible (PIM) assignments and deny assignments: NotRead. azops does not read this.
@@ -112,9 +111,8 @@ The 資安檢查 part of the answer:
 Synthetic data: a storage account. The four general Resource Graph queries (plan settings, assessments, alerts, policy states) return no rows, and the read of role assignments is denied. The fifth query returns the account's own row: `allowSharedKeyAccess` is `true`, and the fields of S1 to S4 hold known values that meet no rule. The exit code is 0 and the first line of the report is `Complete`, because the health reads finished; the security part has its own first line.
 
 ```text
-Conclusion (the two lines azops adds)
-  This conclusion covers availability and operations only.
-  Security: confirmed risk items 0; items that need confirmation 1; entries under Not checked 6. See Security.
+Conclusion (the line azops adds, the second of the conclusion)
+  Security, a separate part: confirmed risk items 0; items that need confirmation 1; setting checks not checked 0; entries under Not checked 6. See Security. The other lines of this conclusion cover availability and operations only.
 
 Security
   Security: Partial (1 source denied; 4 sources returned no data)
@@ -134,10 +132,10 @@ Security
   1. Setting check S5 "Storage accounts should prevent shared key access" [Medium]
      Setting read this time (2026-01-15 10:00:00): allowSharedKeyAccess = true. It meets the condition of the rule.
   Checked, none found
-  - The setting read this time does not meet the condition of S1 "Secure transfer to storage accounts should be enabled" (supportsHttpsTrafficOnly = true). That is not Defender's verdict.
-  - The setting read this time does not meet the condition of S2 "Storage account public access should be disallowed" (allowBlobPublicAccess = false). That is not Defender's verdict.
-  - The setting read this time does not meet the condition of S3 "Storage accounts should restrict network access using virtual network rules" (publicNetworkAccess = Enabled; networkAcls.defaultAction = Deny; networkAcls.ipRules (count) = 2; networkAcls.virtualNetworkRules (count) = 1; networkAcls.bypass = AzureServices). That is not Defender's verdict.
-  - The setting read this time does not meet the condition of S4 "Storage accounts should have the specified minimum TLS version" (minimumTlsVersion = TLS1_2). That is not Defender's verdict.
+  - Check S1 "Secure transfer to storage accounts should be enabled" found nothing to flag in the setting read this time (supportsHttpsTrafficOnly = true). That is not Defender's verdict.
+  - Check S2 "Storage account public access should be disallowed" found nothing to flag in the setting read this time (allowBlobPublicAccess = false). That is not Defender's verdict.
+  - Check S3 "Storage accounts should restrict network access using virtual network rules" found nothing to flag in the setting read this time (publicNetworkAccess = Enabled; networkAcls.defaultAction = Deny; networkAcls.ipRules (count) = 2; networkAcls.virtualNetworkRules (count) = 1; networkAcls.bypass = AzureServices). That is not Defender's verdict.
+  - Check S4 "Storage accounts should have the specified minimum TLS version" found nothing to flag in the setting read this time (minimumTlsVersion = TLS1_2). That is not Defender's verdict.
   Not checked
   - Defender plan settings: ZeroRows. No data was returned; the cause can be a missing permission, data that does not exist yet or data that was removed, and azops can't tell which.
   - Defender assessments: ZeroRows. No data was returned; the cause can be a missing permission, data that does not exist yet or data that was removed, and azops can't tell which.
@@ -184,9 +182,8 @@ Under 下一步, after the health steps: 請訂用帳戶管理員確認這個登
 Synthetic data: the subscription's plan setting for key vaults is Free. Defender returned 6 assessments (1 unhealthy, Medium; 4 healthy; 1 not applicable). 8 policy states: 7 compliant and 1 not compliant, for the same policy definition as the unhealthy assessment. No alert matched the resource. 7 role assignments. The unhealthy assessment has the assessment key of rule K1 and is the only row with it. The vault's own row came back without `enablePurgeProtection`; the fields of K2, K3, and K4 hold known values that meet no rule, and the list of diagnostic settings was read to the end and has an enabled `AuditEvent` log.
 
 ```text
-Conclusion (the two lines azops adds)
-  This conclusion covers availability and operations only.
-  Security: confirmed risk items 0; items that need confirmation 2; entries under Not checked 2. See Security.
+Conclusion (the line azops adds, the second of the conclusion)
+  Security, a separate part: confirmed risk items 0; items that need confirmation 2; setting checks not checked 0; entries under Not checked 2. See Security. The other lines of this conclusion cover availability and operations only.
 
 Security
   Security: Complete (reads finished; 1 source returned no data)
@@ -214,10 +211,10 @@ Security
      Policy state: NonCompliant; assignment "example-assignment"; evaluated 2026-01-14 08:00:00; read 2026-01-15 10:00:00.
      A Defender assessment and a policy state name the same policy definition. They are listed as two items.
   Checked, none found
-  - The setting read this time does not meet the condition of K2 "Key vaults should have soft delete enabled" (enableSoftDelete = true). That is not Defender's verdict.
-  - The setting read this time does not meet the condition of K3 "Firewall should be enabled on Key Vault" (publicNetworkAccess = Enabled; networkAcls.defaultAction = Deny; networkAcls.ipRules (count) = 1; networkAcls.virtualNetworkRules (count) = 0). That is not Defender's verdict.
-  - The setting read this time does not meet the condition of K4 "Role-Based Access Control should be used on Azure Keyvault Services (AKV)" (enableRbacAuthorization = true; accessPolicies (count) = 0). That is not Defender's verdict.
-  - The setting read this time does not meet the condition of K5 "Diagnostic logs in Key Vault should be enabled" (enabled audit log = found). That is not Defender's verdict.
+  - Check K2 "Key vaults should have soft delete enabled" found nothing to flag in the setting read this time (enableSoftDelete = true). That is not Defender's verdict.
+  - Check K3 "Firewall should be enabled on Key Vault" found nothing to flag in the setting read this time (publicNetworkAccess = Enabled; networkAcls.defaultAction = Deny; networkAcls.ipRules (count) = 1; networkAcls.virtualNetworkRules (count) = 0). That is not Defender's verdict.
+  - Check K4 "Role-Based Access Control should be used on Azure Keyvault Services (AKV)" found nothing to flag in the setting read this time (enableRbacAuthorization = true; accessPolicies (count) = 0). That is not Defender's verdict.
+  - Check K5 "Diagnostic logs in Key Vault should be enabled" found nothing to flag in the setting read this time (enabled audit log = found). That is not Defender's verdict.
   Not checked
   - Group members, eligible (PIM) assignments and deny assignments: NotRead. azops does not read this.
   - A Defender plan set on the resource itself: NotRead. azops does not read this.

@@ -398,16 +398,22 @@ internal static class ConnEvaluator
             : forwardRoute.Result != "Read" ? new NsgView("Unknown", [], "The forward route is not known, so the address and port that reach the destination are not known.")
             : forwardRoute.Hop != "direct" ? new NsgView("Unknown", [], "The forward route does not go straight to the destination's network. A hop on it may translate the source address, so the destination's inbound rules can't be evaluated for a known address.")
             : Nsg(e.DstNsg, source, destination, e.Port, "Inbound", inVirtualNetwork);
+        // Every reason that is confirmed to block the flow now, the widest first. A route with next hop None drops the
+        // traffic whatever its port or protocol; an NSG rule was matched for TCP to the port that was given. This one
+        // list makes the current state, its reason (the Now line, in the text and in the JSON), and the first
+        // sentence of the answer, so a confirmed reason can't be in one and missing from another.
+        (bool Route, string Text)[] blocks = e.Source.NicId is null ? [] : new (bool Route, string? Text)[]
+        {
+            (true, forwardRoute is { Result: "Read", Hop: "dropped" } ? $"The source NIC's effective route for {e.Dst} is {forwardRoute.Prefix} with next hop None, which drops the traffic." : null),
+            (false, sourceNsg.Result == "Deny" ? $"The source NIC's effective outbound NSG rules deny it: {RuleText(sourceNsg)}." : null),
+            (false, destinationNsg.Result == "Deny" ? $"The destination NIC's effective inbound NSG rules deny it: {RuleText(destinationNsg)}." : null)
+        }.Where(b => b.Text is not null).Select(b => (b.Route, b.Text!)).ToArray();
         string current;
         string currentReason;
         if (e.Source.NicId is null)
             (current, currentReason) = ("Unknown", $"The source {e.Src} is not on an Azure NIC that this sign-in can read, so no effective setting was read.");
-        else if (sourceNsg.Result == "Deny")
-            (current, currentReason) = ("WouldBlock", $"The source NIC's effective outbound NSG rules deny it: {RuleText(sourceNsg)}.");
-        else if (forwardRoute is { Result: "Read", Hop: "dropped" })
-            (current, currentReason) = ("WouldBlock", $"The source NIC's effective route for {e.Dst} is {forwardRoute.Prefix} with next hop None, which drops the traffic.");
-        else if (destinationNsg.Result == "Deny")
-            (current, currentReason) = ("WouldBlock", $"The destination NIC's effective inbound NSG rules deny it: {RuleText(destinationNsg)}.");
+        else if (blocks.Length > 0)
+            (current, currentReason) = ("WouldBlock", string.Join(' ', blocks.Select(b => b.Text)));
         else if (new[] { sourceNsg.Result, destinationNsg.Result }.Any(r => r is "Unknown" or "NotEvaluated") || forwardRoute.Result != "Read")
             (current, currentReason) = ("Unknown", string.Join(' ', new[] { sourceNsg.Result is "Unknown" or "NotEvaluated" ? "Source outbound NSG: " + sourceNsg.Reason : null,
                 forwardRoute.Result != "Read" ? "Source route: " + forwardRoute.Reason : null,
@@ -587,6 +593,22 @@ internal static class ConnEvaluator
             _ when queried == 0 => $"Can't tell whether {pairText} was blocked: no firewall or flow log could be queried for the last {windowText}. That is not evidence that nothing was blocked.",
             _ => $"Can't tell whether {pairText} was blocked: the {queried} log quer{(queried == 1 ? "y" : "ies")} that answered returned no Allow or Deny record that matches {matching} in the last {windowText}. That is not proof that nothing was blocked, because complete log coverage is not proven.{(flowRows == 0 && lateNote is not null ? " " + lateNote : "")}{denyAsideNote}{gapNote}"
         } + firewallNote + asideNote;
+        // A block that the current settings show is said first: it is what the reader can act on. It is the state when
+        // read and never a record, so the past stays what the logs say, in the second part of the answer.
+        // Its scope is what was evaluated, never more and never less. The widest reason opens it: a route with next hop
+        // None, with the scope of the question, and then the NSG rules that deny as well, for TCP and the port. With
+        // NSG rules alone the sentence says TCP also when no protocol was asked for. It is written from the list of
+        // reasons above, so every confirmed reason is in it. The past keeps the scope of the question.
+        if (current == "WouldBlock")
+        {
+            var dropping = string.Join(' ', blocks.Where(b => b.Route).Select(b => b.Text));
+            var rules = string.Join(' ', blocks.Where(b => !b.Route).Select(b => b.Text));
+            answer = (dropping.Length > 0
+                ? $"The current route would drop {pairText}: {dropping}" + (rules.Length > 0 ? $" NSG rules also deny it, for TCP to destination port {e.Port}: {rules}" : "")
+                : $"The current rules would block {e.Src} -> {e.Dst}, destination port {e.Port}, protocol TCP: {rules}" +
+                  (e.Protocol is null ? " The NSG rules were evaluated for TCP only; no protocol was given, and no other protocol was evaluated." : "")) +
+                $" That is the state when read, not a record: it does not show that traffic was blocked before. About the past: {answer}";
+        }
         // Replies dropped on the way back are stated on their own; they are not part of the forward-only "now" value.
         // It is a fact only when the reply is known to go back to the original address; otherwise it is a condition.
         if (returnDropped)
@@ -663,6 +685,9 @@ internal static class ConnEvaluator
         if (sharedVnet is not null && (sourceNsg.Rules.Length > 0 || destinationNsg.Rules.Length > 0))
             basis.Add($"Both NICs are in virtual network {Triage.Last(sharedVnet)}, so an NSG rule that names the VirtualNetwork service tag is read as matching both addresses. " +
                 "For an address outside the NIC's own virtual network the tag is not evaluated.");
+        // The confirmed reasons of a current block, from the same list as the answer, each with the scope it was evaluated for.
+        foreach (var block in blocks)
+            basis.Add($"Current block ({(block.Route ? "route: any port and any protocol" : $"NSG rule: TCP to destination port {e.Port}")}): {block.Text}");
         if (sourceNsg.Rules.Length > 0)
             basis.Add($"Source NIC outbound NSG (now): {sourceNsg.Result}. {RuleText(sourceNsg)}");
         if (destinationNsg.Rules.Length > 0)

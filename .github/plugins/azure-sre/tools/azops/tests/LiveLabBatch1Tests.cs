@@ -426,7 +426,7 @@ public partial class TriageTests
         Assert.Contains("does not report this as a platform fault", report.Answer);
         Assert.Contains("It is not a healthy state either", report.Answer);
         Assert.DoesNotContain("has a problem now", report.Answer);
-        Assert.DoesNotContain("No problem found", report.Answer);
+        Assert.DoesNotContain("No availability or operations problem found", report.Answer);
         Assert.DoesNotContain(" since ", report.Answer);
         Assert.Contains(report.Conclusion, c => c.StartsWith($"Resource Health when read: Unavailable, reason type {reasonType}.", StringComparison.Ordinal) &&
             c.Contains("2026-12-06 12:00:03, is the time of the read", StringComparison.Ordinal) && c.Contains("when this state began is not known", StringComparison.Ordinal));

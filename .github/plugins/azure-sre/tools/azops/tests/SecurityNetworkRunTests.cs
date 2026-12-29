@@ -62,7 +62,7 @@ public class SecurityNetworkRunTests
         var hit = await Azure(Net.Vm(subnet: [Net.Allow()])).RunAsync();
         var failed = await Azure(Net.Vm(), (source, _) => source == "nics" ? RecordingHandler.Error(HttpStatusCode.InternalServerError, "InternalServerError") : null).RunAsync();
         // Only the line that counts the security items differs.
-        static string Same(string health) => string.Join("\n", health.Split('\n').Where(l => !l.StartsWith("  Security:", StringComparison.Ordinal)));
+        static string Same(string health) => string.Join("\n", health.Split('\n').Where(l => !l.StartsWith("  Security, a separate part:", StringComparison.Ordinal)));
         Assert.Equal(Same(Health(none)), Same(Health(hit)));
         Assert.Equal(Same(Health(none)), Same(Health(failed)));
         Assert.Equal((0, 0, 0), (none.Exit, hit.Exit, failed.Exit));
@@ -74,7 +74,7 @@ public class SecurityNetworkRunTests
     {
         var run = await Azure(Net.Vm(publicIp: false)).RunAsync();
         Assert.Equal(["config", "nics", "related"], Security(run).Where(s => s is "config" or "nics" or "related"));
-        Assert.Contains("does not meet the condition of V1", Section(run));
+        Assert.Contains("- Check V1 \"Management ports should be closed on your virtual machines\" found nothing to flag in the setting read this time", Section(run));
         Assert.Contains("IP configurations with a public IP attached directly (count) = 0", Section(run));
     }
 
@@ -88,7 +88,7 @@ public class SecurityNetworkRunTests
         var text = Section(run);
         Assert.Contains("  Security: Partial (1 source denied; 5 sources returned no data; 3 setting checks not checked)", text);
         Assert.Contains("- Network interfaces (Resource Graph): Denied", text);
-        Assert.DoesNotContain("does not meet the condition of V", text);
+        Assert.DoesNotContain("found nothing to flag", text);
         Assert.DoesNotContain("show no allow", text);
         Assert.DoesNotContain("attached directly (count) = 0", text);
         Assert.DoesNotContain("enableIPForwarding = true (count) = 0", text);
@@ -112,7 +112,7 @@ public class SecurityNetworkRunTests
         Assert.Contains("or use Network Watcher > IP flow verify with a source address on the Internet.", text);
         Assert.DoesNotContain("show no allow", text);
         // The line of the conclusion counts no item for it.
-        Assert.Contains("Security: confirmed risk items 0; items that need confirmation 0;", run.Out);
+        Assert.Contains("Security, a separate part: confirmed risk items 0; items that need confirmation 0; setting checks not checked 2;", run.Out);
 
         var json = (await Azure(scene).RunAsync(json: true)).Json().GetProperty("security");
         Assert.Equal(("Complete", 2), (json.GetProperty("status").GetString(), json.GetProperty("settingsNotChecked").GetInt32()));

@@ -81,6 +81,32 @@ internal static partial class SecurityRules
     [GeneratedRegex(@"\A(" + VnetId + @")/subnets/" + Name + @"\z", Options)] private static partial Regex SubnetPath();
     [GeneratedRegex(@"\A(" + NicId + @")/ipConfigurations/" + Name + @"\z", Options)] private static partial Regex IpConfigurationPath();
     [GeneratedRegex(@"\A[A-Za-z][A-Za-z0-9._]{0,79}\z")] private static partial Regex ServiceTagName();
+    // What a public IP is on when that is not a network interface: a child of a resource of Microsoft.Network, or a NAT gateway.
+    [GeneratedRegex(@"\A" + Group + @"/Microsoft\.Network/([A-Za-z]{1,64})/" + Name + "/([A-Za-z]{1,64})/" + Name + @"\z", Options)] private static partial Regex NetworkChildPath();
+    [GeneratedRegex(@"\A" + Group + @"/Microsoft\.Network/natGateways/" + Name + @"\z", Options)] private static partial Regex NatGatewayPath();
+
+    /// <summary>
+    /// The kind of resource a public IP is on, from the type in the ID it names. Only the kind is kept: the ID is
+    /// compared with the forms above and is never printed. A kind that is not in the list is NotNamed.
+    /// </summary>
+    private static PublicIpHolder? HolderOf(JsonElement attached, JsonElement natGateway)
+    {
+        if (attached.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+            return natGateway.ValueKind == JsonValueKind.String && NatGatewayPath().IsMatch(natGateway.GetString()!) ? PublicIpHolder.NatGateway
+                : natGateway.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? null : PublicIpHolder.NotNamed;
+        var match = attached.ValueKind == JsonValueKind.String ? NetworkChildPath().Match(attached.GetString()!) : Match.Empty;
+        // The parent type and the child type have to be the pair in which that kind of resource holds a public IP.
+        // A parent with any other child (a back-end pool of a load balancer, for example) is not named.
+        return !match.Success ? PublicIpHolder.NotNamed : (match.Groups[1].Value.ToLowerInvariant(), match.Groups[2].Value.ToLowerInvariant()) switch
+        {
+            ("azurefirewalls", "azurefirewallipconfigurations") => PublicIpHolder.AzureFirewall,
+            ("bastionhosts", "bastionhostipconfigurations") => PublicIpHolder.Bastion,
+            ("loadbalancers", "frontendipconfigurations") => PublicIpHolder.LoadBalancer,
+            ("applicationgateways", "frontendipconfigurations") => PublicIpHolder.ApplicationGateway,
+            ("virtualnetworkgateways", "ipconfigurations") => PublicIpHolder.VirtualNetworkGateway,
+            _ => PublicIpHolder.NotNamed
+        };
+    }
 
     private const string NsgDoc = "https://learn.microsoft.com/azure/virtual-network/network-security-group-how-it-works";
     private const string ConfirmNsg = "To check it yourself: in the portal, open the network interface > Effective security rules and review the inbound rules of both NSGs, or use Network Watcher > IP flow verify with a source address on the Internet.";
@@ -276,7 +302,10 @@ internal static partial class SecurityRules
         {
             var version = Word(row, "addressVersion", IpVersions) is { State: Known.Yes } word ? word.Index == 0 ? 4 : 6 : 0;
             var address = version != 0 && row.Field("privateAddress") is { ValueKind: JsonValueKind.String } text ? Address(text.GetString()!, version) : null;
-            int? Front(string field) => row.Field(field).ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? 0 : Number(row, field);
+            // The query gives 0 when the IP configuration has no such field and the length when the field is a list.
+            // A count that is null (the field is there and is not a list), that did not come back, or that is not a
+            // number is not 0: whether something is in front is not known.
+            int? Front(string field) => Number(row, field);
             int?[] fronts = [Front("loadBalancerPoolCount"), Front("inboundNatRuleCount"), Front("gatewayPoolCount")];
             return new IpConfiguration($"{id}/ipconfigurations/{row.Field("ipConfigurationName").GetString()}".ToLowerInvariant(), TextSafety.Name(row, "ipConfigurationName"), version, address, Ref.Of(row.Field("subnetId"), SubnetPath()),
                 Ref.Of(row.Field("publicIpId"), PublicIpPath()), fronts.Any(f => f > 0), fronts.All(f => f is not null));
@@ -581,6 +610,8 @@ internal static partial class SecurityRules
         public bool NotOnInterface;
         /// <summary>The public IP that was asked about returned what it is attached to. Without it, it is not known whether it is attached at all.</summary>
         public bool AttachedReturned;
+        /// <summary>For a public IP that is not on a network interface: the kind of resource it is on. Null when it names nothing.</summary>
+        public PublicIpHolder? Holder;
         /// <summary>The IP configuration the public IP that was asked about names, in lowercase. Compared, never printed.</summary>
         public string OwnAttached = "";
         public Dictionary<SourceKind, int> NotUsed = [];
@@ -642,12 +673,13 @@ internal static partial class SecurityRules
                     break;
                 default:
                 {
-                    var (state, _, _) = ItemsOf(net.OwnRows, "itemCount", "itemId", "skuName", "ipConfigurationId");
+                    var (state, _, _) = ItemsOf(net.OwnRows, "itemCount", "itemId", "skuName", "ipConfigurationId", "natGatewayId");
                     var attached = state == Got.Whole ? net.OwnRows[0].Field("ipConfigurationId") : default;
                     var match = attached.ValueKind == JsonValueKind.String ? IpConfigurationPath().Match(attached.GetString()!) : Match.Empty;
                     net.NicListKnown = match.Success;
                     net.NotOnInterface = state == Got.Whole && !match.Success;
                     net.AttachedReturned = attached.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null);
+                    net.Holder = net.NotOnInterface ? HolderOf(attached, net.OwnRows[0].Field("natGatewayId")) : null;
                     net.OwnAttached = match.Success ? match.Value.ToLowerInvariant() : "";
                     net.NicListWhy = state switch
                     {
@@ -1052,9 +1084,10 @@ internal static partial class SecurityRules
         if (net.NotOnInterface)
         {
             // A public IP that did not return what it is attached to is not said to be unattached. What it names when that is something else is not printed.
-            var where = net.AttachedReturned ? SettingField.Known(Fixed.Of("the public IP is attached to"), Fixed.Of("something that is not an IP configuration of a network interface"))
-                : SettingField.Missing(Fixed.Of("the IP configuration the public IP is attached to"));
-            results.AddRange(rules[..2].Select(r => NotRead(r, new(NotCheckedWhy.NotSupported), where)));
+            // The kind of resource is named so that the way to check it is the one of that kind, never the steps of a network interface.
+            var where = net.Holder is { } holder ? SettingField.Known(Fixed.Of("the public IP is attached to"), SecurityOutput.HolderName(holder))
+                : SettingField.Missing(Fixed.Of("what the public IP is attached to"));
+            results.AddRange(rules[..2].Select(r => NotRead(r, new(NotCheckedWhy.NotSupported), where) with { AttachedTo = net.Holder ?? PublicIpHolder.NotReturned }));
         }
         else
         {

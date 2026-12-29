@@ -319,7 +319,7 @@ public class SecurityIntegrationTests
             if (json)
                 Assert.Equal(Sec.Vm, run.Json().GetProperty("query").GetProperty("resourceId").GetString());
             else
-                Assert.Contains("No problem found with vm-app-01", run.Out);
+                Assert.Contains("No availability or operations problem found with vm-app-01", run.Out);
         }
     }
 

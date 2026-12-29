@@ -818,8 +818,7 @@ public class SecurityNetworkTests
             scene.Own.Add(Net.PipRow(Net.Pip(1), "Standard", elsewhere));
             var report = scene.Report();
             Assert.Equal(("NotChecked:NotSupported", "NotChecked:NotSupported"), (Net.Where(report, "V1"), Net.Where(report, "V2")));
-            Assert.Contains(elsewhere is null ? "the IP configuration the public IP is attached to = NotReturned"
-                : "the public IP is attached to = something that is not an IP configuration of a network interface", Sec.Text(report));
+            Assert.Contains(elsewhere is null ? "what the public IP is attached to = NotReturned" : "the public IP is attached to = a load balancer", Sec.Text(report));
         }
         // The network interface it names does not hold it.
         var stale = Scene(Net.Nic(1) + "/ipConfigurations/gone", Net.Allow("*"));

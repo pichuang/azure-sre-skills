@@ -637,7 +637,9 @@ internal static class Triage
         {
             Issue = issue,
             NextSteps = issue.Code == NameResolver.Ambiguous
-                ? [.. OnlyCandidate(command, issue), retry ?? $"Choose one candidate and run again with its resource ID: azops {command} '<resource-id>'"]
+                ? [.. OnlyCandidate(command, issue), retry ?? $"Choose one candidate and run again with its resource ID: azops {command} '<resource-id>'",
+                   .. issue.Candidates.Any(c => NameResolver.Validate(c.Id, new NameFilter()) is not null)
+                       ? new[] { "A candidate whose name has a space, or another character outside letters, digits and . _ - ( ), can't be given to this preview, by name or by resource ID." } : []]
                 : issue.Code == NameResolver.NotFound
                     ? [.. issue.Similar is { Length: > 0 } similar
                            ? new[] { $"These names are only similar to what you typed, and none was used: {string.Join(", ", similar.Select(s => s.Name))}. If you mean one of them, give its full name or resource ID." }
@@ -676,8 +678,9 @@ internal static class TriageOutput
         foreach (var r in report.Resolved.Where(r => r.InputKind == "Name"))
             writer.WriteLine($"Resolved name {Safe(r.Input)} ({r.Match} match): {Safe(r.ResourceId)} | type {Safe(r.Type ?? "-")} | " +
                 $"resource group {Safe(r.ResourceGroup ?? "-")} | subscription {Safe(r.SubscriptionId ?? "-")}");
-        // The security lines are printed after the health conclusion and are not part of it.
-        Section(writer, "Conclusion", [report.Answer, .. report.Conclusion, .. report.Security is { } s ? SecurityOutput.Conclusion(s) : []], bullets: false);
+        // The security line comes right after the answer of the health part, so that "no problem found" is not read
+        // as covering security. It is printed with the conclusion and is not part of the health report.
+        Section(writer, "Conclusion", [report.Answer, .. report.Security is { } s ? SecurityOutput.Conclusion(s) : [], .. report.Conclusion], bullets: false);
         if (report.Issue is { Candidates.Length: > 0 } issue)
         {
             writer.WriteLine($"\nCandidates (showing {issue.Candidates.Length} of {issue.TotalCandidates})");

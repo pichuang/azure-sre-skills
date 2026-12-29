@@ -121,9 +121,9 @@ internal static class Sec
             PolicyNames = new Dictionary<string, SafeText> { [PurgeDefinition] = SafeText.From("Key vaults should have deletion protection enabled") }
         };
 
-    /// <summary>What azops prints for the security part of a report: the two conclusion lines, the Security section and the next steps.</summary>
+    /// <summary>What azops prints for the security part of a report: the conclusion line, the Security section and the next steps.</summary>
     public static string Printed(SecurityReport report) => string.Join('\n',
-        ["Conclusion (the two lines azops adds)", .. SecurityOutput.Conclusion(report).Select(l => "  " + l), "", "Security", .. SecurityOutput.Lines(report).Select(l => "  " + l),
+        ["Conclusion (the line azops adds, the second of the conclusion)", .. SecurityOutput.Conclusion(report).Select(l => "  " + l), "", "Security", .. SecurityOutput.Lines(report).Select(l => "  " + l),
          "", "Next steps (the lines azops adds)", .. SecurityOutput.NextSteps(report).Select(l => "  - " + l)]);
 
     public static string Text(SecurityReport report) => string.Join('\n', SecurityOutput.Lines(report));
@@ -167,7 +167,7 @@ internal static class Sec
             var end = lines.FindIndex(start, l => l is "Next steps" or "Total time");
             lines.RemoveRange(start - 1, (end < 0 ? lines.Count : end) - start);
         }
-        return string.Join('\n', lines.Where(l => !l.StartsWith("  This conclusion covers availability", StringComparison.Ordinal) &&
+        return string.Join('\n', lines.Where(l => !l.StartsWith("  Security, a separate part:", StringComparison.Ordinal) &&
             !l.StartsWith("  Security", StringComparison.Ordinal) && !l.StartsWith("  - Security:", StringComparison.Ordinal) &&
             !Regex.IsMatch(l, @"^  [0-9.]+ s \(time limit")));
     }

@@ -113,7 +113,14 @@ internal enum EvidenceKind
     /// A setting whose value is the opposite of an Unhealthy verdict, shown beside the verdict and not set against it:
     /// the assessments were not read to the end, so the verdict can't be said to be the only one of the check.
     /// </summary>
-    SettingNotCompared
+    SettingNotCompared,
+    /// <summary>
+    /// A setting that the check of the same key does not flag, beside an Unhealthy verdict. The rule can't set its
+    /// value against the verdict (see SettingRule.CanContradict), so the verdict keeps its severity and its class.
+    /// </summary>
+    SettingNotFlagged,
+    /// <summary>The setting of the same check was not read. The line is under Not checked as well.</summary>
+    SettingNotRead
 }
 
 /// <summary>Why a setting that was read needs confirmation instead of being a hit or a no-hit.</summary>
@@ -129,7 +136,22 @@ internal enum SettingNote
     /// <summary>The NSG settings that were read do not decide the flow, or no NSG is at either layer. Each line says which.</summary>
     NsgSettingsNotDecisive,
     /// <summary>An IP configuration is behind a load balancer or an application gateway, whose front end was not read.</summary>
-    FrontEndNotRead
+    FrontEndNotRead,
+    /// <summary>A storage account has public network access off and a firewall whose default action is Allow.</summary>
+    PublicAccessOffDefaultAllows,
+    /// <summary>A key vault has public network access off. Trusted Microsoft services can still be let through.</summary>
+    PublicAccessOff,
+    /// <summary>A key vault's row has public network access on and no firewall setting at all. The firewall is off by default.</summary>
+    FirewallNotReturned
+}
+
+/// <summary>The kinds of resource a public IP can be on that azops names. NotNamed: any other kind. The resource itself is never named.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<PublicIpHolder>))]
+internal enum PublicIpHolder
+{
+    AzureFirewall, Bastion, LoadBalancer, ApplicationGateway, VirtualNetworkGateway, NatGateway, NotNamed,
+    /// <summary>The public IP did not return what it is on. It is not said to be on nothing.</summary>
+    NotReturned
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<NotCheckedWhat>))]
@@ -140,7 +162,9 @@ internal enum NotCheckedWhat
     /// <summary>For a SQL database: its own firewall rules and auditing settings. The setting checks read its server.</summary>
     DatabaseLevelSettings,
     /// <summary>What the network checks never read, said every time they run.</summary>
-    NetworkPathsNotRead
+    NetworkPathsNotRead,
+    /// <summary>For an App Service site or slot: its access restrictions, which no check reads.</summary>
+    AccessRestrictions
 }
 
 /// <summary>The fixed words for "not checked". They are not interchangeable.</summary>
@@ -339,6 +363,8 @@ internal sealed record SettingResult(SettingRule Rule, SettingOutcome Outcome)
     public NotCheckedWhy? Gap { get; init; }
     public int? HttpStatus { get; init; }
     public ErrorCode? Code { get; init; }
+    /// <summary>For a public IP that is not on a network interface: the kind of resource it is on.</summary>
+    public PublicIpHolder? AttachedTo { get; init; }
 }
 
 /// <summary>
@@ -418,6 +444,10 @@ internal sealed record Finding(FindingClass Class, Severity Severity, FindingKin
     /// <summary>A setting check and a Defender assessment have the same name, and it is not confirmed that they are the same check.</summary>
     public bool SameNameUnconfirmed { get; init; }
     [JsonIgnore] public DateTimeOffset? Changed { get; init; }
+    /// <summary>A line under "Checked, none found" or "Not checked" points to this item by its number, so it is always listed.</summary>
+    [JsonIgnore] public bool Pinned { get; init; }
+    /// <summary>Tells the items of Defender apart until they have their numbers.</summary>
+    [JsonIgnore] public int Tag { get; init; }
 }
 
 internal sealed record NotListed(FindingKind Kind, Severity Severity, int Count);
@@ -448,6 +478,9 @@ internal sealed record CheckedNone(CheckedNoneKind Kind)
     public int NotApplicable { get; init; }
     public SettingRule? Rule { get; init; }
     public IReadOnlyList<SettingField>? Fields { get; init; }
+    public SettingNote? Note { get; init; }
+    /// <summary>The number of the item that holds Defender's Unhealthy verdict for the same check, when there is one.</summary>
+    public int? DefenderItem { get; init; }
 }
 internal sealed record NotCheckedItem(NotCheckedWhat What, NotCheckedWhy Why)
 {
@@ -456,6 +489,10 @@ internal sealed record NotCheckedItem(NotCheckedWhat What, NotCheckedWhy Why)
     public ErrorCode? Code { get; init; }
     public SettingRule? Rule { get; init; }
     public IReadOnlyList<SettingField>? Fields { get; init; }
+    /// <summary>The number of the item that holds Defender's Unhealthy verdict for the same check, when there is one.</summary>
+    public int? DefenderItem { get; init; }
+    /// <summary>For a public IP that is not on a network interface: the kind of resource it is on.</summary>
+    public PublicIpHolder? AttachedTo { get; init; }
 }
 internal sealed record RoleSummary(int Total, int Root, int ManagementGroup, int Subscription, int ResourceGroup, int Resource, int ScopeUnrecognized,
     int Users, int Groups, int ServicePrincipals, int OtherPrincipals, int PrincipalUnrecognized,
@@ -916,8 +953,19 @@ internal static partial class SecurityCheck
         var findings = new List<Finding>();
         var merged = new HashSet<Assessment>();
         var demoted = new Dictionary<Assessment, SettingResult>();
-        var unknownUnder = new Dictionary<Assessment, SettingResult>();
         var notCompared = new Dictionary<Assessment, SettingResult>();
+        // A setting that is listed elsewhere (not flagged, not read, or a field that did not come back) while Defender
+        // has an Unhealthy verdict for the check of the same key. The verdict stays an item of its own, with its own
+        // severity and class; the two lines name each other, the item by its number.
+        var beside = new Dictionary<Assessment, (EvidenceKind Kind, SettingResult Result)>();
+        var pointing = new Dictionary<string, Assessment>(StringComparer.Ordinal);
+        void Beside(Assessment? same, EvidenceKind kind, SettingResult result)
+        {
+            if (same is not { State: AssessmentState.Unhealthy })
+                return;
+            beside[same] = (kind, result);
+            pointing[result.Rule.Id] = same;
+        }
         static IReadOnlyList<SettingField>? Shown(SettingResult result) => result.Fields.Count > 0 ? result.Fields : null;
         EvidenceLine Read(EvidenceKind kind, SettingResult result) => new(kind) { Rule = result.Rule, ReadAt = e.ReadAt, Fields = Shown(result), Note = result.Note, Gap = result.Gap };
         var definitionsInPolicy = policy.Where(p => p.State == ComplianceState.NonCompliant && p.DefinitionId.Length > 0)
@@ -991,17 +1039,19 @@ internal static partial class SecurityCheck
                     (assessmentState == SourceState.Complete ? demoted : notCompared)[same] = result;
                     break;
                 case SettingOutcome.NoHit or SettingOutcome.OppositeRead:
-                    none.Add(new(CheckedNoneKind.SettingNoHit) { Rule = rule, Fields = Shown(result) });
+                    none.Add(new(CheckedNoneKind.SettingNoHit) { Rule = rule, Fields = Shown(result), Note = result.Note });
+                    Beside(same, EvidenceKind.SettingNotFlagged, result);
                     break;
                 // The read itself did not happen: that is said under Not checked, with the reason of the read.
                 case SettingOutcome.NotRead:
-                    notChecked.Add(new(NotCheckedWhat.Setting, result.Why ?? NotCheckedWhy.Failed) { Rule = rule, HttpStatus = result.HttpStatus, Code = result.Code, Fields = Shown(result) });
+                    notChecked.Add(new(NotCheckedWhat.Setting, result.Why ?? NotCheckedWhy.Failed) { Rule = rule, HttpStatus = result.HttpStatus, Code = result.Code, Fields = Shown(result), AttachedTo = result.AttachedTo });
+                    Beside(same, EvidenceKind.SettingNotRead, result);
                     break;
-                case SettingOutcome.FieldUnknown when same is { State: AssessmentState.Unhealthy }:
-                    unknownUnder[same] = result;
-                    break;
+                // A field that did not come back is a check that was not made, whatever Defender says about the same
+                // check: it is under Not checked and in the number of the first line, and it is on Defender's item too.
                 default:
                     notChecked.Add(new(NotCheckedWhat.Setting, NotCheckedWhy.FieldUnknown) { Rule = rule, Fields = Shown(result) });
+                    Beside(same, EvidenceKind.SettingFieldUnknown, result);
                     break;
             }
         }
@@ -1012,12 +1062,14 @@ internal static partial class SecurityCheck
             var evidence = new List<EvidenceLine> { Verdict(a) };
             if (contradiction)
                 evidence.Add(Read(EvidenceKind.SettingOpposite, opposite!));
-            if (notCompared.TryGetValue(a, out var beside))
-                evidence.Add(Read(EvidenceKind.SettingNotCompared, beside) with { DefenderGap = Why(assessmentState) });
-            if (unknownUnder.TryGetValue(a, out var unknown))
-                evidence.Add(Read(EvidenceKind.SettingFieldUnknown, unknown));
+            if (notCompared.TryGetValue(a, out var apart))
+                evidence.Add(Read(EvidenceKind.SettingNotCompared, apart) with { DefenderGap = Why(assessmentState) });
+            if (beside.TryGetValue(a, out var other))
+                evidence.Add(other.Kind == EvidenceKind.SettingNotRead ? new(other.Kind) { Rule = other.Result.Rule, Gap = other.Result.Why ?? NotCheckedWhy.Failed }
+                    : Read(other.Kind, other.Result));
             findings.Add(new(Class(a.Severity, contradiction), a.Severity, FindingKind.Defender)
             {
+                Pinned = other.Result is not null, Tag = findings.Count + 1,
                 Name = a.Name, Risk = a.Risk, Changed = a.Changed, Evidence = evidence, Contradiction = contradiction,
                 SameDefinitionElsewhere = a.DefinitionId.Length > 0 && definitionsInPolicy.Contains(a.DefinitionId),
                 SameNameUnconfirmed = hitNames.Contains(a.Name.Value) && !e.Settings.Any(s => s.Outcome == SettingOutcome.Hit &&
@@ -1042,7 +1094,15 @@ internal static partial class SecurityCheck
         var ordered = findings.OrderBy(f => f.Class).ThenBy(f => Rank(f.Severity)).ThenBy(f => f.SettingHit ? 0 : 1)
             .ThenBy(f => Rank(f.Risk)).ThenByDescending(f => f.Changed ?? DateTimeOffset.MinValue).ToArray();
         var free = ListLimit;
-        ordered = ordered.Select((f, i) => f with { Number = i + 1, Listed = f.SettingHit || free-- > 0 }).ToArray();
+        ordered = ordered.Select((f, i) => f with { Number = i + 1, Listed = f.SettingHit || f.Pinned || free-- > 0 }).ToArray();
+        int? ItemOf(SettingRule? rule) => rule is not null && pointing.TryGetValue(rule.Id, out var a) && merged.Contains(a) == false &&
+            beside.TryGetValue(a, out var b) && b.Result.Rule.Id == rule.Id ? ordered.Single(f => f.Tag > 0 && f.Kind == FindingKind.Defender && f.Evidence.Any(x => ReferenceEquals(x.Rule, rule) && x.Kind == b.Kind)).Number : null;
+        for (var i = 0; i < none.Count; i++)
+            if (none[i].Kind == CheckedNoneKind.SettingNoHit)
+                none[i] = none[i] with { DefenderItem = ItemOf(none[i].Rule) };
+        for (var i = 0; i < notChecked.Count; i++)
+            if (notChecked[i].What == NotCheckedWhat.Setting)
+                notChecked[i] = notChecked[i] with { DefenderItem = ItemOf(notChecked[i].Rule) };
         var notListed = ordered.Where(f => !f.Listed).GroupBy(f => (f.Kind, f.Severity))
             .Select(g => new NotListed(g.Key.Kind, g.Key.Severity, g.Count())).ToArray();
 
@@ -1302,13 +1362,16 @@ internal static class SecurityOutput
         return $"Security: {r.Status} ({string.Join("; ", parts)})";
     }
 
-    /// <summary>Two lines for the end of the conclusion. They are printed after it and are not part of the health report.</summary>
+    /// <summary>
+    /// The second line of the conclusion, right after the answer of the health part: what the security part counted.
+    /// It is printed with the conclusion and is not part of the health report.
+    /// </summary>
     public static string[] Conclusion(SecurityReport r) =>
     [
-        Safe.L($"This conclusion covers availability and operations only."),
-        r.Status == SecurityStatus.NotChecked
-            ? Safe.L($"Security was not checked; see Security.")
-            : Safe.L($"Security: confirmed risk items {r.Counts.ConfirmedRisk}; items that need confirmation {r.Counts.NeedsConfirmation}; entries under Not checked {r.NotChecked.Count}. See Security.")
+        (r.Status == SecurityStatus.NotChecked
+            ? Safe.L($"Security, a separate part: it was not checked; see Security.")
+            : Safe.L($"Security, a separate part: confirmed risk items {r.Counts.ConfirmedRisk}; items that need confirmation {r.Counts.NeedsConfirmation}; setting checks not checked {r.SettingsNotChecked}; entries under Not checked {r.NotChecked.Count}. See Security.")) +
+        " The other lines of this conclusion cover availability and operations only."
     ];
 
     public static string[] NextSteps(SecurityReport r)
@@ -1351,6 +1414,7 @@ internal static class SecurityOutput
         NotCheckedWhat.RoleAssignments => Fixed.Of("Role assignments at or above this scope"),
         NotCheckedWhat.TypeSettings => Fixed.Of("Settings of this resource type"),
         NotCheckedWhat.DatabaseLevelSettings => Fixed.Of("Firewall rules and auditing settings of the database itself (the settings above are those of its server)"),
+        NotCheckedWhat.AccessRestrictions => Fixed.Of("Access restrictions (the IP rules of the app and of its SCM site)"),
         NotCheckedWhat.NetworkPathsNotRead => Fixed.Of("Other ways in and other filters: Virtual Network Manager security admin rules, load balancer and application gateway front ends, Azure Firewall DNAT rules, routes, UDP, and scale sets. The NSG lines say what the NSG settings allow, never whether a connection can be made"),
         NotCheckedWhat.GroupMembersEligibleAndDenyAssignments => Fixed.Of("Group members, eligible (PIM) assignments and deny assignments"),
         NotCheckedWhat.ResourceLevelDefenderPlan => Fixed.Of("A Defender plan set on the resource itself"),
@@ -1410,9 +1474,38 @@ internal static class SecurityOutput
         SettingNote.NoMinimumTlsVersion => Fixed.Of("The server sets no minimum TLS version of its own, so azops can't say which versions it accepts. To confirm: in the portal, open the SQL server > Networking > Connectivity > Minimum TLS version."),
         SettingNote.NsgSettingsNotDecisive => Fixed.Of("Each line says what was read: a rule of an NSG that allows part of this or a source azops can't size, or no NSG at all. It is not a statement that the port is open, and not one that it is closed. To confirm: in the portal, open the network interface > Effective security rules, or use Network Watcher > IP flow verify with a source address on the Internet."),
         SettingNote.FrontEndNotRead => Fixed.Of("An IP configuration is in a back-end pool of a load balancer or an application gateway, or has an inbound NAT rule. It may be reached through that front end, which azops did not read. To confirm: review the front end and its rules in the portal."),
+        SettingNote.FirewallNotReturned => Fixed.Of("azops read no firewall setting (networkAcls) for this vault, so this is not a confirmed setting. Public network access is on, and Key Vault documentation says the firewall is off by default; with it off, every network can reach the vault's endpoint (a request still has to be authenticated and authorized). So the firewall is probably off. To confirm: in the portal, open the key vault > Networking, or run: az keyvault show --name <vault-name> --query properties.networkAcls"),
         SettingNote.PerimeterRulesNotRead => Fixed.Of("A network security perimeter decides who can reach the resource, and azops did not read the perimeter's access rules, so it can't say whether the resource is open. To confirm: in the portal, open the resource > Networking, then the network security perimeter it is associated with, and review the inbound access rules."),
         _ => Fixed.Of("azops read no value for purge protection, so this is not a confirmed setting. The field can't be set to false and purge protection is off by default (Key Vault documentation); a vault with it off came back without the field when azops was tested. So it is probably off. To confirm: in the portal, open the key vault > Properties > Purge protection, or run: az keyvault show --name <vault-name> --query properties.enablePurgeProtection")
     };
+
+    // Why a setting that the check does not flag and Defender's Unhealthy verdict for the same check can both be right.
+    private static string Differs(EvidenceLine e) => e.Note == SettingNote.PublicAccessOffDefaultAllows
+        ? "Why they can differ: Azure Storage documents that publicNetworkAccess takes precedence, and that Defender also reports on networkAcls.defaultAction, which is Allow here (https://learn.microsoft.com/azure/storage/common/storage-network-security-limitations#general-guidelines-and-limitations)."
+        : "Why they can differ: Defender evaluates on its own schedule, so its verdict can be older than the setting, and its check can look at more than the fields azops reads" +
+            (e.Rule is { Doc.Length: > 0 } rule ? $" (the setting is described at {Output.SafeText(rule.Doc)})." : ".");
+
+    // Said beside a setting that the check does not flag, about the value itself.
+    private static string About(SettingNote? note) => note == SettingNote.PublicAccessOff
+        ? " Public network access is off, which Key Vault documents as blocking connections from public networks whatever the firewall says. Trusted Microsoft services can still pass when the vault lets them bypass the firewall (networkAcls.bypass), which azops does not read (https://learn.microsoft.com/azure/key-vault/general/network-security)."
+        : "";
+
+    private static string SeeItem(int? item) => item is { } number ? Safe.L($" Defender's verdict for the same check is Unhealthy: see item {number}.") : "";
+
+    // Where to look for a public IP that is not on a network interface. Nothing of a network interface is said.
+    private static (Fixed What, Fixed How) Holder(PublicIpHolder holder) => holder switch
+    {
+        PublicIpHolder.AzureFirewall => (Fixed.Of("an Azure Firewall"), Fixed.Of("What comes in through it is decided by the firewall. To check it yourself: in the portal, open the firewall (or its firewall policy) and review the DNAT rules.")),
+        PublicIpHolder.Bastion => (Fixed.Of("an Azure Bastion host"), Fixed.Of("To check it yourself: in the portal, open the Bastion host and review its configuration, and the NSG of the subnet AzureBastionSubnet if it has one.")),
+        PublicIpHolder.LoadBalancer => (Fixed.Of("a load balancer"), Fixed.Of("To check it yourself: in the portal, open the load balancer and review its inbound NAT rules and load-balancing rules, then the NSGs of the back-end network interfaces and subnets.")),
+        PublicIpHolder.ApplicationGateway => (Fixed.Of("an application gateway"), Fixed.Of("To check it yourself: in the portal, open the application gateway and review its listeners and rules, its web application firewall policy if it has one, and the NSG of its subnet.")),
+        PublicIpHolder.VirtualNetworkGateway => (Fixed.Of("a virtual network gateway (VPN or ExpressRoute)"), Fixed.Of("To check it yourself: in the portal, open the virtual network gateway and review its connections and its point-to-site configuration.")),
+        PublicIpHolder.NatGateway => (Fixed.Of("a NAT gateway"), Fixed.Of("A NAT gateway is for outbound connections. To check it yourself: in the portal, open the NAT gateway and review which subnets use it.")),
+        PublicIpHolder.NotReturned => (Fixed.Of("NotReturned"), Fixed.Of("To check it yourself: in the portal, open the public IP address > Overview > Associated to.")),
+        _ => (Fixed.Of("a kind of resource azops does not name"), Fixed.Of("To check it yourself: in the portal, open the public IP address > Overview > Associated to, and review the rules of that resource."))
+    };
+
+    internal static Fixed HolderName(PublicIpHolder holder) => Holder(holder).What;
 
     // Said on a hit that comes from a read that was not complete: the value was read, the rest is not known.
     private static string Gap(NotCheckedWhy? gap) => gap is { } why
@@ -1435,7 +1528,12 @@ internal static class SecurityOutput
         EvidenceKind.SettingNotCompared => "Setting read this time" + (e.Rule is null ? "" : $" ({Rule(e.Rule)})") + (e.Fields is { Count: > 0 } ? ": " + Fields(e.Fields) : "") +
             Safe.L($". The Defender assessments were not read whole ({e.DefenderGap ?? NotCheckedWhy.Failed}), so azops can't tell that this is the only assessment of the check and does not set the value against the verdict. The severity stays Defender's."),
         EvidenceKind.SettingFieldUnknown => "Setting read this time: the field was not returned or has a value azops does not know" +
-            (e.Rule is null ? "" : $" ({Rule(e.Rule)})") + (e.Fields is { Count: > 0 } ? ": " + Fields(e.Fields) : "") + ", so azops can't judge it from the setting.",
+            (e.Rule is null ? "" : $" ({Rule(e.Rule)})") + (e.Fields is { Count: > 0 } ? ": " + Fields(e.Fields) : "") + ", so azops can't judge it from the setting. It is counted under Not checked.",
+        EvidenceKind.SettingNotFlagged => "Setting read this time" + (e.Rule is null ? "" : $" ({Rule(e.Rule)})") + (e.Fields is { Count: > 0 } ? ": " + Fields(e.Fields) : "") +
+            ". The setting check of azops does not flag this value, and Defender's verdict for the same check is Unhealthy. " + Differs(e) +
+            " azops does not lower Defender's verdict: this item keeps its severity. The setting is also under Checked, none found.",
+        EvidenceKind.SettingNotRead => "The setting of the same check" + (e.Rule is null ? "" : $" ({Rule(e.Rule)})") +
+            Safe.L($" was not read by azops ({e.Gap ?? NotCheckedWhy.Failed}); see Not checked. The verdict on this item is Defender's alone."),
         _ => Safe.L($"Policy state: {e.Compliance ?? ComplianceState.Unrecognized}; assignment \"{e.Assignment}\"; evaluated {e.EvaluatedAt}; read {e.ReadAt}.")
     };
 
@@ -1486,7 +1584,8 @@ internal static class SecurityOutput
                     })));
         }
 
-        var number = 0;
+        // An item keeps the number it has in the JSON, also when items before it are not listed, so that a line that
+        // points to "item 9" points to the same item in both.
         foreach (var (group, title) in new[] { (FindingClass.ConfirmedRisk, Fixed.Of("Confirmed risk")), (FindingClass.NeedsConfirmation, Fixed.Of("Needs confirmation")) })
         {
             var items = r.Findings.Where(f => f.Class == group).ToArray();
@@ -1496,7 +1595,7 @@ internal static class SecurityOutput
                 : Safe.L($"{title} ({items.Length} item{S(items.Length)}, {listed.Length} listed)"));
             foreach (var f in listed)
             {
-                lines.Add(Safe.L($"{++number}. ") + Title(f, number));
+                lines.Add(Safe.L($"{f.Number}. ") + Title(f, f.Number));
                 foreach (var e in f.Evidence)
                     lines.Add("   " + Line(e));
                 if (f.Contradiction)
@@ -1512,6 +1611,8 @@ internal static class SecurityOutput
                 string.Join(", ", r.Counts.NotListed.Select(n => n.Kind == FindingKind.Policy ? Safe.L($"policy state NonCompliant {n.Count}")
                     : Safe.L($"{n.Kind} {n.Severity} {n.Count}"))) +
                 "). The JSON output has every item; in the portal, filter Defender for Cloud recommendations and Policy compliance to this resource.");
+        if (r.Findings.Any(f => f.Listed && f.Evidence.Any(e => e.Risk is { } risk && risk != RiskLevel.NotGiven)))
+            lines.Add("The severity in brackets is the one Defender gives the recommendation; Risk level is Defender's rating of this resource in its environment. The two can differ.");
         if (r.Findings.Any(f => f.Class == FindingClass.ConfirmedRisk))
             lines.Add("Confirmed means the record or the setting is as stated and its severity is High or Critical. It does not mean an attack is possible.");
 
@@ -1523,8 +1624,8 @@ internal static class SecurityOutput
                 {
                     CheckedNoneKind.DefenderNoUnhealthy => Safe.L($"- Defender returned {n.Total} assessment{S(n.Total)} for this resource and none is unhealthy ({n.Healthy} healthy, {n.NotApplicable} not applicable)."),
                     CheckedNoneKind.PolicyAllCompliant => Safe.L($"- All {n.Total} policy state{S(n.Total)} returned for this resource are Compliant."),
-                    _ => "- The setting read this time does not meet the condition of " + (n.Rule is null ? "the rule" : Rule(n.Rule)) +
-                        (n.Fields is { Count: > 0 } ? " (" + Fields(n.Fields) + ")" : "") + ". That is not Defender's verdict."
+                    _ => "- Check " + (n.Rule is null ? "" : Rule(n.Rule) + " ") + "found nothing to flag in the setting read this time" +
+                        (n.Fields is { Count: > 0 } ? " (" + Fields(n.Fields) + ")" : "") + ". That is not Defender's verdict." + About(n.Note) + SeeItem(n.DefenderItem)
                 });
         }
 
@@ -1535,7 +1636,10 @@ internal static class SecurityOutput
                 Safe.L($": {n.Why}") + Error(n.HttpStatus, n.Code) +
                 (n.Count is { } count ? Safe.L($", {count} row{S(count)}") : "") + (n.Fields is { Count: > 0 } ? " (" + Fields(n.Fields) + ")" : "") + Safe.L($". {Meaning(n.Why)}") +
                 // A setting azops did not read comes with the way to look at it by hand. The text is the rule's own.
-                (n is { What: NotCheckedWhat.Setting, Rule.Confirm.Length: > 0 } ? " " + Output.SafeText(n.Rule.Confirm) : ""));
+                (n.AttachedTo is { } holder ? " " + Holder(holder).How.Text
+                    : n is { What: NotCheckedWhat.Setting, Rule.Confirm.Length: > 0 } ? " " + Output.SafeText(n.Rule.Confirm) : "") +
+                (n.What == NotCheckedWhat.AccessRestrictions ? " To check it yourself: in the portal, open the app > Networking > Access restriction (the main site and the SCM site have a list each)." : "") +
+                SeeItem(n.DefenderItem));
 
         lines.Add("Role assignments at or above this scope");
         if (r.RoleAssignments is { } roles)

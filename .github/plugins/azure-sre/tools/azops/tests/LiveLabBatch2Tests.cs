@@ -344,7 +344,7 @@ public partial class TriageTests
         var report = CheckActivity(Act("Microsoft.Authorization/policies/deny/action", "Failed", "p8", "c8", "2026-12-05T04:00:00Z", category: "Policy"));
         Assert.Contains("but: 1 Activity Log row(s) of the Policy category have the status Failed in the last 7d, the latest Microsoft.Authorization/policies/deny/action at 2026-12-05 12:00:00; " + PolicyNote, report.Answer);
         Assert.DoesNotContain("operation(s) failed", report.Answer);
-        Assert.DoesNotContain("No problem found", report.Answer);
+        Assert.DoesNotContain("No availability or operations problem found", report.Answer);
         var details = (CheckDetails)report.Details!;
         Assert.Equal((0, 1), (details.FailedOperations, details.FailedPolicyRows));
         // A Policy row that did not fail is no finding.
